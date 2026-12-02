@@ -1,0 +1,251 @@
+# Architecture
+
+## Motivation and Lean 4 constraints
+
+Iterative proof development across multiple `git worktree` checkouts repeats
+whole-file elaboration costs on every small edit and copies large
+`.lake/packages` trees unless artifacts are shared read-only. Probing Lean 4
+established four structural constraints that shape `lean-fast`:
+
+1. Retaining incremental LSP snapshot trees keeps private anonymous RAM pinned.
+   Running with `snap? := none` and draining `Command.State.snapshotTasks`
+   captures async proof diagnostics without retaining snapshot trees.
+2. Loading any `.olean` twice in one OS process collides on its hashed `mmap`
+   `base_addr` and triggers a large heap relocation fallback.
+3. Cached theorem stubbing must stay invariant under blank-line shifts above a
+   theorem while invalidating on any referenced or transitive `def` body edit,
+   theorem statement edit, physical-line docstring/comment/indentation edit
+   inside the theorem span, `@[simp]` or `instance` change, implicit `@[defeq]`
+   change on `:= rfl` theorems, section `variable` change, identifier
+   shadowing, or `module` visibility change. Stub replay must relocate cached
+   compiler and linter warnings and track kernel `sorryAx` dependencies even
+   when `warn.sorry` is suppressed.
+4. Verification artifacts containing temporary theorem stubs must never enter
+   `<repo>/.lake/build` or mutate a shared dependency checkout.
+
+## Architecture overview
+
+`lean-fast` operates directly with no background server or Unix socket. Each
+invocation launches one-shot worker subprocesses as needed and coordinates with
+concurrent processes across the machine using advisory `flock` lock files under
+`<cacheDir>/tickets/`. When no check is running, zero idle RAM is consumed.
+
+Strict verification defaults are always enabled: kernel typechecking,
+compile-time linters, backend codegen verification, SHA-256 external import
+hashing, and `lakefile.lean` evaluation fallback cannot be toggled off.
+
+## Package layout
+
+The module forms a clean acyclic dependency graph rooted at
+[abstract/leanfast.go](../abstract/leanfast.go):
+
+- `abstract` -- Public Go contract (`abstract/leanfast.go`), depending only on
+  the Go standard library (`context` and `time`). Defines typed path aliases,
+  `MiB`, `HostLimits`, `Config`, the closed 10-value `ErrorKind`, `Failure`,
+  `Severity`, `Diagnostic`, request/result structs, and five entry-point
+  function types: `CheckFn`, `ExecFn`, `FetchDepsFn`, `StatusFn`, and `CleanFn`.
+- `leanfast` (module root: `doc.go`, `leanfast.go`) -- Public implementation
+  package exposing strictly five exported `var` symbols matching `abstract`:
+  `Check`, `Exec`, `FetchDeps`, `Status`, and `Clean`.
+- `cmd/lean-fast` -- Thin CLI (`main.go`, `render.go`) importing only `abstract`
+  and root `leanfast` (no `internal/*` imports). Provides `check`, `exec`,
+  `fetch-deps`, `status`, and `clean` subcommands with text and `--json`
+  formatting (`0` on success, `1` on failed `check`, `2` on usage or
+  operational error, `130` on cancellation, and `0-255` child exit pass-through
+  on `exec`).
+- `internal/check` -- One-shot module check engine behind `Check`. Acquires one
+  zero-RAM shared session lease under `<cacheDir>/tickets/` for the full
+  invocation (blocking exclusive `Clean`/`Exec` runs from mutating the cache
+  mid-check while allowing module cache hits to skip RAM queuing) and acquires
+  at most one per-subprocess check RAM slot around each uncached Lean
+  subprocess (dynamic lakefile evaluation or one-shot worker), releasing the
+  RAM slot as soon as that subprocess exits. Runs uncached modules serially in
+  topological level order, wires `--proof-cache-rpc` over FD 3 to
+  `internal/store`, stages and atomically publishes module CAS entries, reuses
+  persistent `file_stamps` entries for `.lean` headers, toolchain binaries,
+  `lib/lean` trees, external `.olean*`/`.ir*` artifacts, native shared
+  libraries, decoded `.olean` headers, and per-file peak RAM estimates, runs
+  reverse-dependency ripple waves, enforces Linux `RssAnon` watchdogs (with
+  one silent retry at the fixed per-file cap when a dynamically shrunk claim
+  trips the watchdog), forces `LAKE_CACHE_DIR=""`, and runs LRU disk budget
+  eviction under the active session lease. When `ExportOleanDir`
+  (`--export-olean-dir`) is set, forces unstubbed verification (`RequireUnstubbed`)
+  across every resolved module and atomically copies clean `.olean*`/`.ir*`
+  artifacts into the export directory under the active session lease only after
+  all waves pass (pruning stale exported artifacts on `CheckAll` runs, and
+  rejecting paths overlapping `ProjectDir` itself, `.lake`, `.git`, `CacheDir`,
+  `SharedDepsDir`, auto-discovered donor roots, toolchain sysroots, dependency
+  search paths, or non-root source directories).
+- `internal/tickets` -- Cross-process advisory `flock` ticket queue and
+  read-only `host.json` / env limit loader (`LoadHostConfig`, `LoadHostLimits`,
+  `AcquireSession`, `AcquireJobSession`, `Session.AcquireCheck`,
+  `Session.TryAcquireCheck`, `Session.AcquireConcurrencySlot`,
+  `Session.TryAcquireConcurrencySlot`, `AcquireCheck`, `AcquireExclusive`,
+  `TryAcquireExclusive`, `Inspect`). Stale ticket files from crashed processes
+  are automatically released by the kernel and reaped on the next check-in.
+- `internal/memgate` -- Optional Linux client for `memgated` (`Discover`,
+  `InJob`, `Status`, `Claim`, `ClaimUnit`, `WrapUncappedScope`). Auto-discovers
+  `$MEMGATED_SOCKET` or `$XDG_RUNTIME_DIR/memgated.sock` when the systemd user
+  bus and delegated cgroup v2 memory controller are reachable from the caller's
+  environment and the daemon accepts `lean-fast-*` scope names (otherwise, or
+  when `LEAN_FAST_MEMGATE=0` or already nested inside a `memgate.slice` scope
+  via `MEMRUN_JOB`, falls back to local `tickets/`), verifies same-UID peers
+  with `SO_PEERCRED`, and wraps admitted Lean subprocesses in uncapped
+  `memgate.slice` scopes (`MemoryAccounting=yes`, no `MemoryMax`) so shared
+  `.olean` page cache is never reclaimed per worker.
+- `internal/store` -- SQLite-backed cache store at `<cacheDir>/cache.sqlite`
+  (`modernc.org/sqlite`, WAL mode, `auto_vacuum = INCREMENTAL`). Stores
+  `proofs`, `modules`, `worktrees`, `eviction_counters`, and `file_stamps`
+  (including primary-key range scans via `LoadFileStampsByPrefix`).
+  Provides `EnforceBudget` global LRU eviction with 24-hour churn counters,
+  `Clean` (`RemoveProofs`, `RemoveModules`, `RemoveDeadWorktrees`, `Compact`),
+  and strictly read-only `OpenReadOnly` / `StatsOffline` / `DryRunCleanOffline`
+  (using `mode=ro` and `immutable=1` when no pending WAL sidecar is present).
+- `internal/runner` -- Fail-closed subprocess executor behind `Exec`. On Linux,
+  launches capped runs inside transient `systemd-run --user --scope` units with
+  hard `MemoryMax` enforcement and cleans up unit state after completion. Fails
+  closed with `ErrMemoryCapMissing` when hard cap enforcement is requested on an
+  unsupported host. Exports `LEAN_FAST_IN_EXEC=1` to catch and reject nested
+  `exec` calls with `ErrRecursiveExec`.
+- `internal/deps` -- Dependency boundary scanner and archive cache helper behind
+  `FetchDeps`, `DepCacheDiskMiB`, and `TrimDepCache`. Validates/materializes
+  manifest packages via `lake script list`, computes external import roots,
+  fetches remote slices via `lake exe cache get`, optionally prunes non-proof
+  build intermediates, and trims `.ltar` archive caches oldest-mtime first while
+  preserving `leantar-*` helper binaries.
+- `internal/worker` -- Embedded modular Lean 4 worker compiler
+  (`EnsureWorkerBinary`, building cached executable `LFWBIN2` linked against
+  each toolchain's `libleanshared`) and embedded sources under
+  `internal/worker/src/`: `worker_io.c` and
+  `Worker/{Crypto,Hashing,ProofCache,LinterAudit,Elab,Main}.lean`.
+- `internal/workspace` -- Project discovery, strict `.proof-memory.json`
+  validation, read-only git worktree primary checkout auto-discovery (`.git`
+  `commondir`), explicit `donor.json` lookup under `<cacheDir>/worktrees/<key>/`,
+  per-file `.olean` v2 header import parsing (`olean_imports.go`) for transitive
+  external import hashing, and `LFMODCAS6` module CAS key computation.
+- `internal/lakefile` -- Declarative-first `lakefile.toml` and `lakefile.lean`
+  parser with `LoadDeclarative`, unified dynamic hint scanner
+  (`hints.go`, `ScanDynamicHints`), and fallback to `evalViaLean` only when
+  `lakefile.lean` uses unsupported dynamic syntax (`ErrEvalRequired`).
+- `internal/toolchain` -- `lean-toolchain` / `elan` discovery, unsafe
+  environment scrubbing, and strict SHA-256 sysroot hashing (`LFTC3_STRICT`)
+  with optional `fsutil.FileDigestCache` memoization.
+- `internal/leanlex` -- Pure-Go Lean 4 header lexer and ambient-I/O taint
+  analyzer (`IO.FS`, `IO.Process`, `currentDir`, dynamic `IO.getEnv`,
+  `include_*`).
+- `internal/toml` -- Zero-dependency TOML parser for `lakefile.toml`.
+- `internal/fsutil` -- Atomic JSON writer, cross-platform advisory `flock`
+  wrapper (`flock_unix.go` / `flock_other.go`), strict SHA-256 content hashing
+  with bounded in-memory digest cache, optional persistent `FileDigestCache`
+  (`HashOptions`), and `StrictFileStamp` keys.
+
+## On-disk cache layout
+
+Default cache root is `$LEAN_FAST_CACHE_DIR`, else `$XDG_CACHE_HOME/lean-fast/v1`,
+else `~/.cache/lean-fast/v1`.
+
+```text
+<cacheDir>/
+  host.json              Optional host resource limits (read-only)
+  cache.sqlite           SQLite store (proofs, modules, worktrees, counters, file_stamps)
+  tickets/               Advisory flock leases and checkin.lock gate
+  modules/<xx>/<key>/    Content-addressed compiled module bundles (LFMODCAS6)
+  worktrees/<key>/       Per-worktree donor metadata and ephemeral scratch dirs
+  toolchains/<key>/      Compiled native worker binary cached per Lean toolchain
+```
+
+Default dependency archive cache root (`DepCacheDir`) is `$MATHLIB_CACHE_DIR`,
+else `$XDG_CACHE_HOME/mathlib`, else `~/.cache/mathlib`.
+
+`status` and `clean --dry-run` are strictly read-only: they never create missing
+directories, lock files, or SQLite sidecars and operate cleanly on `0500`
+read-only cache trees.
+
+## Workspace planning and transitive `.olean` hashing
+
+`workspace.PlanCheck` builds a topological DAG (`Levels [][]PlannedModule`) with
+strictly read-only search paths for dependency packages so neither
+`<repo>/.lake/build` nor a shared dependency checkout is ever modified. Linked
+`git worktree` checkouts automatically discover their primary checkout via
+`.git` `commondir`; callers can override the source explicitly via
+`CheckRequest.SharedDepsDir` (`--shared-deps` or `LEAN_FAST_DONOR`).
+
+Per-module external environment digests (`ComputeModuleExternalEnvDigestWithCache`)
+decode Lean 4 `.olean` v2 binary headers directly in Go and hash only the
+transitive external import closure actually imported by each module, so
+unrelated external modules do not invalidate cached keys. `readOleanImports`
+reads headers directly from disk; the internal helper `readOleanImportsCached`
+memoizes decoded import lists keyed by `fsutil.StrictFileStamp` and optional
+persistent `OleanImportsCache` (backed by SQLite `file_stamps` in
+`internal/check`).
+
+## Modular Lean worker (`internal/worker`)
+
+`internal/worker` compiles the embedded `Worker/*.lean` sources on cache miss
+under a build lock inside `<cacheDir>/toolchains/<key>/`. Each one-shot worker:
+
+- Enforces one-shot execution: a single `init` followed by a single `check`
+  and `shutdown` per subprocess; duplicate `init` or `check` frames are
+  rejected with an error response rather than mutating process-global state.
+- Reads line-buffered NDJSON commands from `stdin` via `worker_io.c` and writes
+  framed NDJSON responses to the inherited output FD (`--out-fd` / `--out-file`),
+  isolating user `#eval` and `dbg_trace` output via `IO.FS.withIsolatedStreams`.
+- Exchanges `proof_get` / `proof_get_resp` messages over `--proof-cache-rpc` and
+  returns `stored_proofs` inside `check_resp` so the Go store owns durable
+  proof-cache writes.
+- Keys `LFPCv5` theorem records by toolchain digest, external env digest,
+  automation/scope digests, identifier-capture fingerprints, and physical-line
+  spans, relocating compiler and linter diagnostics across blank-line shifts.
+- Retains `snap? := none` in `Elab.lean` and drains `Command.State.snapshotTasks`
+  explicitly.
+- Keeps kernel typechecking and compile-time linters on (`debug.proofAsSorry`
+  is used only when replaying a verified theorem stub).
+
+## Host limits and queue coordination
+
+`HostLimits` is read from `<cacheDir>/host.json` (with env fallbacks
+`LEAN_FAST_CACHE_DISK_MIB`, `LEAN_FAST_TOTAL_RAM_MIB`, and
+`LEAN_FAST_MAX_CONCURRENT`):
+
+- `max_cache_disk_mib`: Global LRU eviction ceiling covering `cache.sqlite`,
+  sidecars, and `modules/`. When `check` evicts entries last used within
+  24 hours, both `CheckResult.EvictedUnder24h` and `StatusResult.EvictedUnder24h`
+  surface the churn count.
+- `max_total_ram_mib`: Shared RAM reservation ceiling enforced across active
+  `check` tickets (`--max-ram-mb` > `.proof-memory.json` > `max_total_ram_mib`).
+  Claims exceeding `max_total_ram_mib` fail fast with `total_ram_exceeded`
+  instead of being silently clamped. For `exec`, `MaxRamMiB == 0` defaults to
+  `max_total_ram_mib`, and requests above it also fail fast before waiting.
+- `max_concurrent_checks`: Upper bound on simultaneous `check` ticket holders.
+- `dynamic_ram_multiplier` (env fallback `LEAN_FAST_DYNAMIC_RAM_MULTIPLIER`,
+  default `2.0`, `0` disables): On Linux (where the `RssAnon` watchdog enforces
+  per-file caps), each uncached module claims
+  `min(max(256 MiB, ceil(multiplier * est)), fixed_cap)` using its prior peak
+  estimate stored in `file_stamps` keyed by repository primary checkout and
+  relative path. After each completed worker run, the estimate updates via
+  `max(peak_mib, ceil(0.9 * prev_est))`; RAM-killed incomplete runs only raise
+  the estimate (never decay a higher prior peak). If a shrunk claim trips the
+  watchdog, the worker releases its small RAM slot (keeping its session lease)
+  before re-acquiring `fixed_cap` and retrying once.
+
+`exec` and `clean` acquire an exclusive ticket after active sessions and checks
+drain (`exec-wait` blocks new sessions and standalone `check` entrants from
+sneaking ahead while allowing already-active sessions to acquire their
+remaining per-file RAM slots and finish without deadlock).
+
+On Linux hosts running `memgated`, `check` and `exec` automatically use
+`memgated` as the machine-wide RAM arbiter instead of `host.json`'s static
+`max_total_ram_mib` (while keeping local `tickets/` for cache exclusivity,
+`max_concurrent_checks`, and offline fallback). Cross-queue lock cycles are
+avoided by taking `memgated` claims before local concurrency slots in `check`,
+never holding an exclusive cache ticket while queued in `memgated` (and
+yielding the claim if active check sessions need `memgated` RAM to drain) in
+`exec`, skipping queued exclusive waiters for nested `MEMRUN_JOB` check
+sessions, and failing fast instead of blocking unboundedly on exclusive cache
+locks inside `MEMRUN_JOB`. Uncached Lean workers and dynamic `lakefile.lean`
+evaluations run in uncapped `memgate.slice` scopes (accounting non-reclaimable
+memory while leaving shared `.olean` page cache uncapped and enforcing private
+`RssAnon` via the watchdog); `exec` runs in a `MemoryMax`-capped
+`memgate.slice` scope with `MEMRUN_JOB` exported so nested `memrun` calls run
+in place. When no explicit per-file or `exec` RAM cap is set, the default cap
+is 90% of `memgated`'s current `max_claim`.

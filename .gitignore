@@ -1,0 +1,7 @@
+/lean-fast
+*.exe
+*.test
+*.out
+coverage.txt
+coverage.html
+.DS_Store

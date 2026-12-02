@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  LEAN_TOOLCHAIN: leanprover/lean4:v4.36.0
+  ELAN_VERSION: v4.4.0
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Cache elan toolchain
+        id: cache-elan
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-${{ runner.os }}-${{ runner.arch }}-${{ env.ELAN_VERSION }}-${{ env.LEAN_TOOLCHAIN }}
+      - if: steps.cache-elan.outputs.cache-hit != 'true'
+        name: Install elan and Lean toolchain
+        env:
+          RUNNER_KEY: ${{ runner.os }}-${{ runner.arch }}
+        run: |
+          case "$RUNNER_KEY" in
+            Linux-X64)
+              target=x86_64-unknown-linux-gnu
+              sha256=0e8250aa2be86c7af929ade68db617af9edc8b9ccf6eaf5ece228250d0d032e2 ;;
+            macOS-ARM64)
+              target=aarch64-apple-darwin
+              sha256=27af24edeace839730e8c9119783f12d5f694327d4771605021ca09db1ab0a87 ;;
+            *) echo "no pinned elan checksum for $RUNNER_KEY" >&2; exit 1 ;;
+          esac
+          archive="elan-$target.tar.gz"
+          tmp="$(mktemp -d)"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$tmp/$archive" \
+            "https://github.com/leanprover/elan/releases/download/$ELAN_VERSION/$archive"
+          (cd "$tmp" && echo "$sha256  $archive" | shasum -a 256 -c -)
+          tar -xzf "$tmp/$archive" -C "$tmp" elan-init
+          "$tmp/elan-init" -y --no-modify-path --default-toolchain "$LEAN_TOOLCHAIN"
+      - name: Add elan to PATH and verify Lean
+        run: |
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/lean" --version
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+        env:
+          LEAN_FAST_REQUIRE_LEAN_TESTS: "1"
+      - if: matrix.os == 'ubuntu-latest'
+        name: Cross-compile darwin/arm64 and freebsd/amd64
+        run: |
+          GOOS=darwin GOARCH=arm64 go build ./...
+          GOOS=freebsd GOARCH=amd64 go build ./...

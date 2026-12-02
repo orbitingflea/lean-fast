@@ -1,0 +1,622 @@
+package check
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync/atomic"
+
+	"github.com/orbitingflea/lean-fast/abstract"
+	"github.com/orbitingflea/lean-fast/internal/fsutil"
+	"github.com/orbitingflea/lean-fast/internal/workspace"
+)
+
+var exportTmpSeq atomic.Uint64
+
+var allExportArtifactSuffixes = []string{
+	".olean",
+	".olean.server",
+	".olean.private",
+	".ir",
+	".ir.sig",
+}
+
+var allowedExportSuffixes = map[string]bool{
+	".olean":         true,
+	".olean.server":  true,
+	".olean.private": true,
+	".ir":            true,
+	".ir.sig":        true,
+}
+
+type plannedModuleExport struct {
+	mod     string
+	dstStem string
+	parts   []plannedPartCopy
+	emitted map[string]bool
+}
+
+type plannedPartCopy struct {
+	src    string
+	dst    string
+	relDst string
+	suffix string
+}
+
+// exportResolvedArtifacts materializes clean, unstubbed `.olean` (and companion
+// `.olean.*`/`.ir*`) files for every module in resolved into exportDir.
+//
+// It validates every module and source artifact up front before touching
+// exportDir, copies each file atomically via a same-directory temporary file
+// and rename, removes stale companion suffixes for each exported module, and
+// when pruneStale is true (CheckAll runs) removes stale exported artifact files
+// left behind by deleted modules without touching unrelated files.
+func exportResolvedArtifacts(
+	ctx context.Context,
+	exportDir string,
+	resolved map[string]workspace.ResolvedModuleArtifact,
+	pruneStale bool,
+) *abstract.Failure {
+	if f := failureFromContext(ctx); f != nil {
+		return f
+	}
+	cleanExport := filepath.Clean(exportDir)
+	if cleanExport == "" {
+		return makeFailure(abstract.ErrInvalidInput, false, "export_olean_dir is empty")
+	}
+
+	mods := make([]string, 0, len(resolved))
+	for mod := range resolved {
+		mods = append(mods, mod)
+	}
+	sort.Strings(mods)
+
+	plans := make([]plannedModuleExport, 0, len(mods))
+	exportedRelPaths := make(map[string]bool, len(mods)*2)
+
+	for _, mod := range mods {
+		art := resolved[mod]
+		if !art.Unstubbed || art.HasStubbedTheorems {
+			return makeFailure(
+				abstract.ErrOther, false,
+				"refusing to export stubbed artifact for module %s", mod,
+			)
+		}
+		if len(art.OleanParts) == 0 || strings.TrimSpace(art.BaseOleanPath) == "" {
+			return makeFailure(
+				abstract.ErrOther, false,
+				"module %s produced no .olean artifacts to export", mod,
+			)
+		}
+		srcBase := filepath.Clean(art.BaseOleanPath)
+		if !strings.HasSuffix(srcBase, ".olean") {
+			return makeFailure(
+				abstract.ErrOther, false,
+				"unexpected base .olean path %q for module %s", art.BaseOleanPath, mod,
+			)
+		}
+		srcStem := strings.TrimSuffix(srcBase, ".olean")
+
+		dstBase := filepath.Clean(workspace.ModuleArtifactBase(cleanExport, mod))
+		relBase, rErr := filepath.Rel(cleanExport, dstBase)
+		if rErr != nil || !workspace.IsCleanSubpath(relBase) {
+			return makeFailure(
+				abstract.ErrInvalidInput, false,
+				"module %s maps outside export_olean_dir %q", mod, cleanExport,
+			)
+		}
+		dstStem := strings.TrimSuffix(dstBase, ".olean")
+
+		srcPaths := make([]string, 0, len(art.OleanParts)+len(art.IRParts))
+		srcPaths = append(srcPaths, art.OleanParts...)
+		srcPaths = append(srcPaths, art.IRParts...)
+
+		emitted := make(map[string]bool, len(srcPaths))
+		parts := make([]plannedPartCopy, 0, len(srcPaths))
+		for _, rawSrc := range srcPaths {
+			src := filepath.Clean(strings.TrimSpace(rawSrc))
+			if src == "" || !strings.HasPrefix(src, srcStem) {
+				return makeFailure(
+					abstract.ErrOther, false,
+					"unexpected artifact path %q for module %s", rawSrc, mod,
+				)
+			}
+			suffix := strings.TrimPrefix(src, srcStem)
+			if !allowedExportSuffixes[suffix] {
+				return makeFailure(
+					abstract.ErrOther, false,
+					"unexpected artifact suffix %q for module %s", suffix, mod,
+				)
+			}
+			if emitted[suffix] {
+				continue
+			}
+			fi, sErr := os.Stat(src)
+			if sErr != nil {
+				return makeFailure(
+					abstract.ErrOther, false,
+					"stat artifact %q for module %s: %v", src, mod, sErr,
+				)
+			}
+			if !fi.Mode().IsRegular() {
+				return makeFailure(
+					abstract.ErrOther, false,
+					"artifact %q for module %s is not a regular file", src, mod,
+				)
+			}
+			dst := dstStem + suffix
+			relDst, relErr := filepath.Rel(cleanExport, dst)
+			if relErr != nil || !workspace.IsCleanSubpath(relDst) {
+				return makeFailure(
+					abstract.ErrInvalidInput, false,
+					"artifact %q for module %s escapes export_olean_dir", dst, mod,
+				)
+			}
+			emitted[suffix] = true
+			relSlash := filepath.ToSlash(relDst)
+			exportedRelPaths[relSlash] = true
+			parts = append(parts, plannedPartCopy{
+				src:    src,
+				dst:    dst,
+				relDst: relSlash,
+				suffix: suffix,
+			})
+		}
+		if !emitted[".olean"] {
+			return makeFailure(
+				abstract.ErrOther, false,
+				"module %s missing primary .olean artifact", mod,
+			)
+		}
+		plans = append(plans, plannedModuleExport{
+			mod:     mod,
+			dstStem: dstStem,
+			parts:   parts,
+			emitted: emitted,
+		})
+	}
+
+	if err := ensureExportRootDir(cleanExport); err != nil {
+		return makeFailure(abstract.ErrInvalidInput, false, "prepare export_olean_dir %q: %v", cleanExport, err)
+	}
+
+	unlockExport, lockErr := fsutil.AcquireDirLock(ctx, cleanExport)
+	if lockErr != nil {
+		if f := failureFromContext(ctx); f != nil {
+			return f
+		}
+		return makeFailure(abstract.ErrOther, false, "lock export_olean_dir %q: %v", cleanExport, lockErr)
+	}
+	defer unlockExport()
+
+	if err := prevalidateExportDestination(ctx, cleanExport, plans, pruneStale); err != nil {
+		if f := failureFromContext(ctx); f != nil {
+			return f
+		}
+		return makeFailure(abstract.ErrOther, false, "validate export_olean_dir %q: %v", cleanExport, err)
+	}
+
+	for _, p := range plans {
+		if f := failureFromContext(ctx); f != nil {
+			return f
+		}
+		relDir, rErr := filepath.Rel(cleanExport, filepath.Dir(p.dstStem+".olean"))
+		if rErr != nil {
+			return makeFailure(abstract.ErrOther, false, "resolve export subdir for %s: %v", p.mod, rErr)
+		}
+		if relDir != "." {
+			if err := mkdirAllNoSymlinks(cleanExport, relDir); err != nil {
+				return makeFailure(abstract.ErrOther, false, "create export dir for %s: %v", p.mod, err)
+			}
+		}
+		for _, part := range p.parts {
+			if f := failureFromContext(ctx); f != nil {
+				return f
+			}
+			if err := copyFileAtomically(part.src, part.dst); err != nil {
+				return makeFailure(abstract.ErrOther, false, "export %s (%s): %v", p.mod, part.suffix, err)
+			}
+		}
+		for _, suffix := range allExportArtifactSuffixes {
+			if p.emitted[suffix] {
+				continue
+			}
+			stale := p.dstStem + suffix
+			lfi, lErr := os.Lstat(stale)
+			if lErr != nil {
+				if errors.Is(lErr, os.ErrNotExist) {
+					continue
+				}
+				return makeFailure(abstract.ErrOther, false, "inspect stale companion %q for %s: %v", stale, p.mod, lErr)
+			}
+			if lfi.Mode()&os.ModeSymlink != 0 {
+				return makeFailure(abstract.ErrOther, false, "refusing to leave symlinked companion %q for %s", stale, p.mod)
+			}
+			if lfi.IsDir() {
+				return makeFailure(abstract.ErrOther, false, "companion artifact path %q for %s is a directory", stale, p.mod)
+			}
+			if !lfi.Mode().IsRegular() {
+				return makeFailure(abstract.ErrOther, false, "companion artifact path %q for %s is not a regular file", stale, p.mod)
+			}
+			if rmErr := os.Remove(stale); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return makeFailure(abstract.ErrOther, false, "remove stale companion %q for %s: %v", stale, p.mod, rmErr)
+			}
+		}
+	}
+
+	if pruneStale {
+		if _, err := pruneStaleExportArtifacts(ctx, cleanExport, cleanExport, exportedRelPaths); err != nil {
+			if f := failureFromContext(ctx); f != nil {
+				return f
+			}
+			return makeFailure(abstract.ErrOther, false, "prune stale exported artifacts in %q: %v", cleanExport, err)
+		}
+	}
+	return nil
+}
+
+func prevalidateExportDestination(
+	ctx context.Context,
+	cleanExport string,
+	plans []plannedModuleExport,
+	pruneStale bool,
+) error {
+	for _, p := range plans {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		relDir, rErr := filepath.Rel(cleanExport, filepath.Dir(p.dstStem+".olean"))
+		if rErr != nil {
+			return fmt.Errorf("resolve export subdir for %s: %w", p.mod, rErr)
+		}
+		if relDir != "." {
+			if err := validateExistingSubdirNoSymlinks(cleanExport, relDir); err != nil {
+				return fmt.Errorf("export subdir for %s: %w", p.mod, err)
+			}
+		}
+		for _, suffix := range allExportArtifactSuffixes {
+			dstPath := p.dstStem + suffix
+			lfi, lErr := os.Lstat(dstPath)
+			if lErr != nil {
+				if errors.Is(lErr, os.ErrNotExist) {
+					continue
+				}
+				return fmt.Errorf("inspect destination %q for %s: %w", dstPath, p.mod, lErr)
+			}
+			if lfi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing symlinked artifact path %q for %s", dstPath, p.mod)
+			}
+			if lfi.IsDir() {
+				return fmt.Errorf("artifact path %q for %s is a directory", dstPath, p.mod)
+			}
+			if !lfi.Mode().IsRegular() {
+				return fmt.Errorf("artifact path %q for %s is not a regular file", dstPath, p.mod)
+			}
+		}
+	}
+	if pruneStale {
+		if err := validateNoSymlinkedExportEntries(ctx, cleanExport); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateExistingSubdirNoSymlinks(rootDir, relSubDir string) error {
+	cleanRel := filepath.Clean(relSubDir)
+	if cleanRel == "." || cleanRel == "" {
+		return nil
+	}
+	if !workspace.IsCleanSubpath(cleanRel) {
+		return fmt.Errorf("subdir %q escapes export root", relSubDir)
+	}
+	cur := rootDir
+	for _, seg := range strings.Split(filepath.ToSlash(cleanRel), "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		lfi, err := os.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if lfi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to traverse symlink %q inside export_olean_dir", cur)
+		}
+		if !lfi.IsDir() {
+			return fmt.Errorf("path %q exists and is not a directory", cur)
+		}
+	}
+	return nil
+}
+
+func checkPruneSymlinkEntry(full, name string) error {
+	if isExportedArtifactFilename(name) {
+		return fmt.Errorf("refusing symlinked artifact %q inside export_olean_dir", full)
+	}
+	st, err := os.Stat(full)
+	if err != nil || st.IsDir() {
+		return fmt.Errorf("refusing symlinked directory or broken symlink %q inside export_olean_dir", full)
+	}
+	return nil
+}
+
+func validateNoSymlinkedExportEntries(ctx context.Context, curDir string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(curDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		name := entry.Name()
+		if isExportTempFilename(name) {
+			continue
+		}
+		full := filepath.Join(curDir, name)
+		typ := entry.Type()
+		if typ&os.ModeSymlink != 0 {
+			if err := checkPruneSymlinkEntry(full, name); err != nil {
+				return err
+			}
+			continue
+		}
+		if typ.IsDir() {
+			if err := validateNoSymlinkedExportEntries(ctx, full); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func ensureExportRootDir(exportDir string) error {
+	cleanExport := filepath.Clean(exportDir)
+	lfi, err := os.Lstat(cleanExport)
+	if err == nil {
+		if lfi.Mode()&os.ModeSymlink != 0 {
+			return errors.New("path must not be a symlink")
+		}
+		if !lfi.IsDir() {
+			return errors.New("path exists and is not a directory")
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	// Find the deepest existing ancestor via os.Lstat and create missing tail
+	// segments via mkdirAllNoSymlinks so symlinks are never silently traversed.
+	existing := filepath.Dir(cleanExport)
+	var base string
+	for {
+		afi, aErr := os.Lstat(existing)
+		if aErr == nil {
+			if afi.Mode()&os.ModeSymlink != 0 {
+				resolved, rErr := filepath.EvalSymlinks(existing)
+				if rErr != nil {
+					return fmt.Errorf("ancestor %q is a broken or dangling symlink: %w", existing, rErr)
+				}
+				rfi, sErr := os.Stat(resolved)
+				if sErr != nil || !rfi.IsDir() {
+					return fmt.Errorf("symlink ancestor %q does not resolve to a directory", existing)
+				}
+				base = filepath.Clean(resolved)
+			} else {
+				if !afi.IsDir() {
+					return fmt.Errorf("ancestor %q exists and is not a directory", existing)
+				}
+				base = existing
+			}
+			break
+		}
+		if !errors.Is(aErr, os.ErrNotExist) {
+			return aErr
+		}
+		next := filepath.Dir(existing)
+		if next == existing {
+			return fmt.Errorf("no existing ancestor directory for %q", cleanExport)
+		}
+		existing = next
+	}
+
+	relTail, rErr := filepath.Rel(existing, cleanExport)
+	if rErr != nil || !workspace.IsCleanSubpath(relTail) {
+		return fmt.Errorf("resolve missing export directory tail for %q", cleanExport)
+	}
+	if err := mkdirAllNoSymlinks(base, relTail); err != nil {
+		return err
+	}
+	lfi, err = os.Lstat(cleanExport)
+	if err != nil {
+		return err
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir() {
+		return errors.New("path is not a real directory")
+	}
+	return nil
+}
+
+func mkdirAllNoSymlinks(rootDir, relSubDir string) error {
+	cleanRel := filepath.Clean(relSubDir)
+	if cleanRel == "." || cleanRel == "" {
+		return nil
+	}
+	if !workspace.IsCleanSubpath(cleanRel) {
+		return fmt.Errorf("subdir %q escapes export root", relSubDir)
+	}
+	cur := rootDir
+	for _, seg := range strings.Split(filepath.ToSlash(cleanRel), "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		lfi, err := os.Lstat(cur)
+		if err == nil {
+			if lfi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing to traverse symlink %q inside export_olean_dir", cur)
+			}
+			if !lfi.IsDir() {
+				return fmt.Errorf("path %q exists and is not a directory", cur)
+			}
+			continue
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if mkErr := os.Mkdir(cur, 0o755); mkErr != nil {
+			if errors.Is(mkErr, os.ErrExist) {
+				reLfi, reErr := os.Lstat(cur)
+				if reErr != nil {
+					return reErr
+				}
+				if reLfi.Mode()&os.ModeSymlink != 0 || !reLfi.IsDir() {
+					return fmt.Errorf("path %q is not a real directory", cur)
+				}
+				continue
+			}
+			return mkErr
+		}
+	}
+	return nil
+}
+
+func copyFileAtomically(srcPath, dstPath string) error {
+	if lfi, err := os.Lstat(dstPath); err == nil {
+		if lfi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to overwrite symlink %q", dstPath)
+		}
+		if lfi.IsDir() {
+			return fmt.Errorf("destination %q is a directory", dstPath)
+		}
+		if !lfi.Mode().IsRegular() {
+			return fmt.Errorf("destination %q is not a regular file", dstPath)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = src.Close()
+	}()
+
+	seq := exportTmpSeq.Add(1)
+	tmpPath := filepath.Join(
+		filepath.Dir(dstPath),
+		fmt.Sprintf(".%s.tmp.%d.%d", filepath.Base(dstPath), os.Getpid(), seq),
+	)
+	dst, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
+		return err
+	}
+	if err := dst.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		return err
+	}
+	cleanupTmp = false
+	return nil
+}
+
+func isExportedArtifactFilename(name string) bool {
+	for _, suf := range allExportArtifactSuffixes {
+		if strings.HasSuffix(name, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+func isExportTempFilename(name string) bool {
+	return strings.HasPrefix(name, ".") && strings.Contains(name, ".tmp.")
+}
+
+func pruneStaleExportArtifacts(ctx context.Context, rootDir, curDir string, keepRel map[string]bool) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	entries, err := os.ReadDir(curDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	prunedAny := false
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return prunedAny, err
+		}
+		name := entry.Name()
+		if isExportTempFilename(name) {
+			continue
+		}
+		full := filepath.Join(curDir, name)
+		typ := entry.Type()
+		if typ&os.ModeSymlink != 0 {
+			if err := checkPruneSymlinkEntry(full, name); err != nil {
+				return prunedAny, err
+			}
+			continue
+		}
+		if typ.IsDir() {
+			childPruned, err := pruneStaleExportArtifacts(ctx, rootDir, full, keepRel)
+			if err != nil {
+				return prunedAny, err
+			}
+			if childPruned {
+				prunedAny = true
+				if subEntries, rErr := os.ReadDir(full); rErr == nil && len(subEntries) == 0 {
+					_ = os.Remove(full)
+				}
+			}
+			continue
+		}
+		if !typ.IsRegular() || !isExportedArtifactFilename(name) {
+			continue
+		}
+		rel, rErr := filepath.Rel(rootDir, full)
+		if rErr != nil || !workspace.IsCleanSubpath(rel) {
+			continue
+		}
+		if !keepRel[filepath.ToSlash(rel)] {
+			if rmErr := os.Remove(full); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return prunedAny, rmErr
+			}
+			prunedAny = true
+		}
+	}
+	return prunedAny, nil
+}
