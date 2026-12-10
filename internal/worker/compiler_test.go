@@ -46,6 +46,20 @@ func TestEmbeddedWorkerSourcesAndKey(t *testing.T) {
 		t.Fatal("Worker/Main.lean must support --proof-cache-rpc")
 	}
 
+	auditSrc, err := embeddedWorkerFS.ReadFile("src/Worker/LinterAudit.lean")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Mathlib.Linter.syntaxBasedLinter",
+		"Mathlib.Linter.numericProjections",
+		"Mathlib.Linter.LongDeclaration.checkLongDeclarations",
+	} {
+		if !strings.Contains(string(auditSrc), want) {
+			t.Fatalf("Worker/LinterAudit.lean must include pure Mathlib command linter %s", want)
+		}
+	}
+
 	tcA := toolchain.Toolchain{
 		RawID:     "leanprover/lean4:v4.36.0-rc2",
 		Sanitized: "leanprover--lean4---v4.36.0-rc2",
