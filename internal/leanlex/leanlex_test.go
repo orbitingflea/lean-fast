@@ -2,6 +2,7 @@ package leanlex
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -369,6 +370,52 @@ end Core
 		a := AnalyzeSource([]byte(tc.src))
 		if !tc.want(a) {
 			t.Errorf("%s: unexpected analysis %+v for %q", tc.name, a, tc.src)
+		}
+	}
+}
+
+func TestInspectsAxiomsMatchesAnalyzeSource(t *testing.T) {
+	// Guard the fast-path prefilter invariant so adding a new token without
+	// "Axioms" cannot silently skip it.
+	for _, tok := range axiomInspectorTokens {
+		if !strings.Contains(tok, "Axioms") {
+			t.Fatalf("axiomInspectorTokens entry %q must contain %q for InspectsAxioms prefilter", tok, "Axioms")
+		}
+	}
+
+	cases := []struct {
+		name string
+		src  string
+		want bool
+	}{
+		{"empty", "", false},
+		{"plain_theorem", "theorem t : True := trivial\n", false},
+		{"print_axioms", "theorem t : True := trivial\n#print axioms t\n", true},
+		{"print_comment_axioms", "#print /- mid -/ axioms t\n", true},
+		{"line_comment_print_axioms", "-- #print axioms t\ntheorem t : True := trivial\n", false},
+		{"block_comment_print_axioms", "/- #print axioms t -/\ntheorem t : True := trivial\n", false},
+		{"string_print_axioms", `def s := "#print axioms t"`, false},
+		{"raw_string_print_axioms", `def s := r#"#print axioms t"#`, false},
+		{"interp_string_code_collect", `def s := s!"{Lean.collectAxioms}"`, true},
+		{"collect_axioms_token", "def f := collectAxioms\n", true},
+		{"CollectAxioms_token", "def f := CollectAxioms.collect\n", true},
+		{"ExportedAxiomsState_token", "def f : ExportedAxiomsState := default\n", true},
+		{"exportedAxiomsExt_token", "def f := exportedAxiomsExt\n", true},
+		{"elabPrintAxioms_token", "def f := elabPrintAxioms\n", true},
+		{"printAxiomsOf_token", "def f := printAxiomsOf\n", true},
+		{"false_substring_axioms", "def myaxioms := 1\n#print myaxioms\n", false},
+		{"false_substring_Axioms", "def helperAxiomsList := 1\n", false},
+	}
+
+	for _, tc := range cases {
+		raw := []byte(tc.src)
+		got := InspectsAxioms(raw)
+		wantAnalyze := AnalyzeSource(raw).InspectsAxioms
+		if got != tc.want {
+			t.Errorf("%s: InspectsAxioms = %v, want %v", tc.name, got, tc.want)
+		}
+		if got != wantAnalyze {
+			t.Errorf("%s: InspectsAxioms (%v) != AnalyzeSource.InspectsAxioms (%v)", tc.name, got, wantAnalyze)
 		}
 	}
 }

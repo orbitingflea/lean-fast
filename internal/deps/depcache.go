@@ -11,8 +11,11 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/orbitingflea/lean-fast/abstract"
@@ -85,7 +88,17 @@ func resolveDepCacheDir(cfg abstract.DirPath, lookup func(string) (string, bool)
 // (0, nil) rather than consulting DefaultDepCacheDir, and an absent directory
 // also returns (0, nil).
 func DepCacheDiskMiB(depCacheDir abstract.DirPath) (abstract.MiB, error) {
-	_, total, err := scanDepCache(context.Background(), string(depCacheDir))
+	return DepCacheDiskMiBContext(context.Background(), depCacheDir)
+}
+
+// DepCacheDiskMiBContext is like DepCacheDiskMiB but honors ctx cancellation
+// and uses parallel exact statting for small caches and bounded stratified
+// sampling for very large caches (> 4096 archive files).
+func DepCacheDiskMiBContext(ctx context.Context, depCacheDir abstract.DirPath) (abstract.MiB, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	total, err := scanDepCacheBytes(ctx, string(depCacheDir))
 	return bytesToMiB(total), err
 }
 
@@ -183,6 +196,289 @@ func trimDepCacheBytes(ctx context.Context, rawDir string, maxBytes int64, dryRu
 		}
 	}
 	return removed, reclaimed, nil
+}
+
+const (
+	depCacheExactFileLimit     = 4096
+	depCacheArchiveSampleCount = 2048
+	depCacheHashSampleCount    = 256
+)
+
+// scanDepCacheBytes computes allocated bytes for dep cache archives without
+// sorting directory entries or allocating per-file metadata structs. Caches up
+// to depCacheExactFileLimit files are stat'd in parallel with exact hardlink
+// deduplication; larger caches use stratified sampling across archive vs hash
+// buckets so status stays sub-100ms even on 100k+ file caches.
+type depCachePathRef struct {
+	dir  string
+	name string
+}
+
+func (r depCachePathRef) fullPath() string {
+	return filepath.Join(r.dir, r.name)
+}
+
+func scanDepCacheBytes(ctx context.Context, rawDir string) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	canon, ok, err := checkDir(rawDir, "dep cache", dirAllowMissing)
+	if err != nil || !ok {
+		return 0, err
+	}
+	archivePaths, hashPaths, err := collectDepCacheArchivePaths(ctx, canon)
+	if err != nil {
+		return 0, err
+	}
+	totalCount := len(archivePaths) + len(hashPaths)
+	if totalCount == 0 {
+		return 0, nil
+	}
+	if totalCount <= depCacheExactFileLimit {
+		all := make([]depCachePathRef, 0, totalCount)
+		all = append(all, archivePaths...)
+		all = append(all, hashPaths...)
+		return statPathsExactAlloc(ctx, all)
+	}
+	archBytes, err := statBucketSampledAlloc(ctx, archivePaths, depCacheArchiveSampleCount)
+	if err != nil {
+		return 0, err
+	}
+	hashBytes, err := statBucketSampledAlloc(ctx, hashPaths, depCacheHashSampleCount)
+	if err != nil {
+		return 0, err
+	}
+	return satAdd(archBytes, hashBytes), nil
+}
+
+func classifyDepCacheArchive(name string) (ok, isHash bool) {
+	if name == "" || name[0] == '.' {
+		return false, false
+	}
+	// Fast path for lowercase names (avoids allocating strings.ToLower on every dirent).
+	if strings.HasSuffix(name, ".ltar") {
+		if len(name) <= len(".ltar") || isLeantarHelper(name) {
+			return false, false
+		}
+		return true, false
+	}
+	if strings.HasSuffix(name, ".ltar.hash") {
+		if len(name) <= len(".ltar.hash") || isLeantarHelper(name) {
+			return false, false
+		}
+		return true, true
+	}
+	if strings.HasSuffix(name, ".part") {
+		if strings.Index(name, ".ltar.") > 0 && !isLeantarHelper(name) {
+			return true, false
+		}
+		return false, false
+	}
+	// Fallback for mixed/uppercase extensions.
+	if !hasUpperASCII(name) {
+		return false, false
+	}
+	low := strings.ToLower(name)
+	if !isDepCacheArchive(low) {
+		return false, false
+	}
+	return true, strings.HasSuffix(low, ".ltar.hash")
+}
+
+func isLeantarHelper(name string) bool {
+	if len(name) < len("leantar") {
+		return false
+	}
+	if !strings.EqualFold(name[:len("leantar")], "leantar") {
+		return false
+	}
+	return len(name) == len("leantar") || name[len("leantar")] == '-' || name[len("leantar")] == '.'
+}
+
+func hasUpperASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			return true
+		}
+	}
+	return false
+}
+
+func collectDepCacheArchivePaths(ctx context.Context, canon string) (archivePaths, hashPaths []depCachePathRef, err error) {
+	queue := []string{canon}
+	for len(queue) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		dir := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+
+		f, oErr := os.Open(dir)
+		if oErr != nil {
+			if errors.Is(oErr, os.ErrNotExist) && dir != canon {
+				continue
+			}
+			return nil, nil, oErr
+		}
+		entries, rErr := f.ReadDir(-1)
+		cErr := f.Close()
+		if rErr != nil {
+			if errors.Is(rErr, os.ErrNotExist) && dir != canon {
+				continue
+			}
+			return nil, nil, rErr
+		}
+		if cErr != nil {
+			return nil, nil, cErr
+		}
+
+		for _, d := range entries {
+			name := d.Name()
+			if name == "" || name[0] == '.' {
+				continue
+			}
+			typ := d.Type()
+			if typ&os.ModeSymlink != 0 {
+				continue
+			}
+			if typ.IsDir() {
+				queue = append(queue, filepath.Join(dir, name))
+				continue
+			}
+			if !typ.IsRegular() {
+				continue
+			}
+			isArch, isHash := classifyDepCacheArchive(name)
+			if !isArch {
+				continue
+			}
+			ref := depCachePathRef{dir: dir, name: name}
+			if isHash {
+				hashPaths = append(hashPaths, ref)
+			} else {
+				archivePaths = append(archivePaths, ref)
+			}
+		}
+	}
+	return archivePaths, hashPaths, nil
+}
+
+func statPathsExactAlloc(ctx context.Context, paths []depCachePathRef) (int64, error) {
+	type multiLinkEntry struct {
+		key   inodeKey
+		alloc int64
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 16 {
+		workers = 16
+	}
+	if workers > len(paths) {
+		workers = len(paths)
+	}
+	if workers < 1 {
+		workers = 1
+	}
+
+	var (
+		nextIdx     atomic.Int64
+		mu          sync.Mutex
+		firstErr    error
+		uniqueTotal int64
+		multiLinks  []multiLinkEntry
+	)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			var localUnique int64
+			var localMulti []multiLinkEntry
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				i := int(nextIdx.Add(1) - 1)
+				if i >= len(paths) {
+					break
+				}
+				info, lErr := os.Lstat(paths[i].fullPath())
+				if errors.Is(lErr, os.ErrNotExist) {
+					continue
+				}
+				if lErr != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = lErr
+					}
+					mu.Unlock()
+					return
+				}
+				if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+					continue
+				}
+				m := fsutil.StatInode(info)
+				if m.Valid && m.Nlink > 1 {
+					localMulti = append(localMulti, multiLinkEntry{
+						key:   inodeKey{dev: m.Dev, ino: m.Ino},
+						alloc: m.AllocBytes,
+					})
+				} else {
+					localUnique = satAdd(localUnique, m.AllocBytes)
+				}
+			}
+			mu.Lock()
+			uniqueTotal = satAdd(uniqueTotal, localUnique)
+			if len(localMulti) > 0 {
+				multiLinks = append(multiLinks, localMulti...)
+			}
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return 0, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	total := uniqueTotal
+	if len(multiLinks) > 0 {
+		seen := make(map[inodeKey]struct{}, len(multiLinks))
+		for _, e := range multiLinks {
+			if _, dup := seen[e.key]; dup {
+				continue
+			}
+			seen[e.key] = struct{}{}
+			total = satAdd(total, e.alloc)
+		}
+	}
+	return total, nil
+}
+
+func statBucketSampledAlloc(ctx context.Context, paths []depCachePathRef, sampleBudget int) (int64, error) {
+	n := len(paths)
+	if n == 0 {
+		return 0, nil
+	}
+	if n <= sampleBudget || sampleBudget <= 0 {
+		return statPathsExactAlloc(ctx, paths)
+	}
+	sample := make([]depCachePathRef, sampleBudget)
+	for i := range sampleBudget {
+		sample[i] = paths[(i*n)/sampleBudget]
+	}
+	sampledBytes, err := statPathsExactAlloc(ctx, sample)
+	if err != nil {
+		return 0, err
+	}
+	est := math.Round(float64(sampledBytes) * (float64(n) / float64(sampleBudget)))
+	if est >= float64(math.MaxInt64) {
+		return math.MaxInt64, nil
+	}
+	if est <= 0 {
+		return 0, nil
+	}
+	return int64(est), nil
 }
 
 func scanDepCache(ctx context.Context, rawDir string) ([]cacheEntry, int64, error) {

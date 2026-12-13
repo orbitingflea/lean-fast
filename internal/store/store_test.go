@@ -2257,5 +2257,68 @@ func TestOfflineReadOnlySnapshotAndDryRun(t *testing.T) {
 		if _, err := DryRunCleanOffline(cctx, t.TempDir(), CleanOptions{}); !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got %v", err)
 		}
+		if _, err := StatusStatsOffline(cctx, t.TempDir()); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from StatusStatsOffline, got %v", err)
+		}
 	})
+}
+
+func TestStatusStatsOfflineFastMetadata(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutProof(ctx, "p1", makeBlob(1, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutProof(ctx, "p2", makeBlob(2, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	// Register two keys pointing to the same rel_dir (should not double-count alloc_bytes)
+	// plus one distinct module bundle.
+	if err := s.RegisterModule(ctx, "m1", "aa/shared", 2*1024*1024); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RegisterModule(ctx, "m2", "aa/shared", 2*1024*1024); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RegisterModule(ctx, "m3", "bb/other", 3*1024*1024); err != nil {
+		t.Fatal(err)
+	}
+	// Populate a large untracked worktree overlay to verify StatusStatsOffline
+	// does not walk worktrees/ or count WorktreesBytes into CacheDiskBytes.
+	wtDir := filepath.Join(dir, WorktreesDirName, "wt1")
+	if err := os.MkdirAll(wtDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, "big.bin"), makeBlob(9, 4*1024*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := StatusStatsOffline(ctx, dir)
+	if err != nil {
+		t.Fatalf("StatusStatsOffline: %v", err)
+	}
+	if st.CachedModules != 3 || st.CachedProofs != 2 {
+		t.Fatalf("counts = (modules=%d, proofs=%d), want (3, 2)", st.CachedModules, st.CachedProofs)
+	}
+	wantModBytes := int64(5 * 1024 * 1024)
+	if st.ModulesBytes != wantModBytes {
+		t.Fatalf("ModulesBytes = %d, want %d (deduplicated by rel_dir)", st.ModulesBytes, wantModBytes)
+	}
+	if st.WorktreesBytes != 0 {
+		t.Fatalf("WorktreesBytes = %d, want 0 (status fast path skips worktrees walk)", st.WorktreesBytes)
+	}
+	if st.CacheDiskBytes != st.DBBytes+wantModBytes || st.DBBytes <= 0 {
+		t.Fatalf("CacheDiskBytes = %d (DB=%d, Mod=%d)", st.CacheDiskBytes, st.DBBytes, st.ModulesBytes)
+	}
+
+	if _, err := StatusStatsOffline(ctx, filepath.Join(t.TempDir(), "absent")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("absent StatusStatsOffline err = %v, want os.ErrNotExist", err)
+	}
 }

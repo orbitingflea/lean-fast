@@ -690,6 +690,23 @@ func StatsOffline(ctx context.Context, cacheDir string) (StoreStats, error) {
 	return s.Stats(ctx)
 }
 
+// StatusStatsOffline returns a fast read-only StoreStats snapshot for status
+// reporting using SQLite metadata instead of walking <cacheDir>/modules/ and
+// <cacheDir>/worktrees/. Only the SQLite database and its -wal/-shm sidecars
+// are stat'd on disk; module footprint is summed from modules.alloc_bytes
+// deduplicated by rel_dir. Returns os.ErrNotExist when cache.sqlite is absent.
+func StatusStatsOffline(ctx context.Context, cacheDir string) (StoreStats, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s, err := OpenReadOnly(ctx, cacheDir)
+	if err != nil {
+		return StoreStats{}, err
+	}
+	defer func() { _ = s.Close() }()
+	return s.readStatusStatsLocked(ctx)
+}
+
 // DryRunCleanOffline previews Clean with DryRun forced on against an existing
 // <cacheDir>/cache.sqlite using a strictly read-only SQLite connection (no
 // directory creation, no chmod, no writer pool, no migration).
@@ -918,6 +935,65 @@ func (s *Store) Stats(ctx context.Context) (StoreStats, error) {
 	defer s.opMu.RUnlock()
 
 	return s.readStatsLocked(ctx)
+}
+
+func (s *Store) readStatusStatsLocked(ctx context.Context) (StoreStats, error) {
+	if err := ctx.Err(); err != nil {
+		return StoreStats{}, err
+	}
+	if err := s.rlock(); err != nil {
+		return StoreStats{}, err
+	}
+	defer s.opMu.RUnlock()
+
+	var out StoreStats
+	dbBytes, err := ComputeAllocBytes(s.dbPath, s.dbPath+"-wal", s.dbPath+"-shm")
+	if err != nil {
+		return StoreStats{}, err
+	}
+	out.DBBytes = dbBytes
+
+	tx, err := s.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return StoreStats{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM modules`).Scan(&out.CachedModules); err != nil {
+		return StoreStats{}, err
+	}
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(alloc_bytes), 0)
+		FROM (SELECT MAX(alloc_bytes) AS alloc_bytes FROM modules GROUP BY rel_dir)
+	`).Scan(&out.ModulesBytes); err != nil {
+		return StoreStats{}, err
+	}
+	out.CacheDiskBytes = out.DBBytes + out.ModulesBytes
+
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM proofs`).Scan(&out.CachedProofs); err != nil {
+		return StoreStats{}, err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM file_stamps`).Scan(&out.CachedFileStamps); err != nil {
+		return StoreStats{}, err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM worktrees`).Scan(&out.TrackedWorktrees); err != nil {
+		return StoreStats{}, err
+	}
+	if err := tx.QueryRowContext(ctx,
+		`SELECT evicted_total, evicted_under_24h FROM eviction_counters WHERE id = 1`,
+	).Scan(&out.EvictedTotal, &out.EvictedUnder24h); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return StoreStats{}, err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT version FROM schema_meta WHERE id = 1`).Scan(&out.SchemaVersion); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return StoreStats{}, err
+	}
+	if err := tx.QueryRowContext(ctx, `PRAGMA auto_vacuum;`).Scan(&out.AutoVacuum); err != nil {
+		return StoreStats{}, err
+	}
+	if err := tx.QueryRowContext(ctx, `PRAGMA journal_mode;`).Scan(&out.JournalMode); err != nil {
+		return StoreStats{}, err
+	}
+	return out, nil
 }
 
 func (s *Store) readStatsLocked(ctx context.Context) (StoreStats, error) {

@@ -663,7 +663,8 @@ func (r *checkRun) executeWave(ctx context.Context, wave int, plan *workspace.Ch
 }
 
 // advance computes the next wave's targets from the reverse dependencies of
-// the modules this wave resolved. It reports whether another wave is needed.
+// the modules this wave resolved. It builds the reverse-dependency index
+// lazily only when at least one resolved module needs downstream inspection.
 func (rip *rippleState) advance(
 	ctx context.Context,
 	revStore *store.Store,
@@ -672,19 +673,26 @@ func (rip *rippleState) advance(
 	waveResolved map[string]workspace.ResolvedModuleArtifact,
 	metrics *stampMetrics,
 ) (bool, *abstract.Failure) {
-	if rip.revDeps == nil {
-		rd, rdErr := buildWorkspaceReverseDepsCached(ctx, revStore, plan.Layout, metrics)
+	var rdErr error
+	buildRevDeps := func() (*workspace.WorkspaceReverseDeps, error) {
+		rd, err := buildWorkspaceReverseDepsCached(ctx, revStore, plan.Layout, metrics)
+		if err != nil {
+			rdErr = err
+			return nil, err
+		}
+		return rd, nil
+	}
+
+	nextTargets, nextMods, nErr := workspace.NextRippleTargetsWithBuilder(
+		plan, preBaseline, waveResolved, &rip.revDeps, rip.promoted, buildRevDeps,
+	)
+	if nErr != nil {
 		if rdErr != nil {
 			if f := failureFromContext(ctx); f != nil {
 				return false, f
 			}
 			return false, makeFailure(abstract.ErrOther, false, "scan reverse dependencies: %v", rdErr)
 		}
-		rip.revDeps = rd
-	}
-
-	nextTargets, nextMods, nErr := workspace.NextRippleTargets(plan, preBaseline, waveResolved, &rip.revDeps, rip.promoted)
-	if nErr != nil {
 		return false, makeFailure(abstract.ErrOther, false, "compute reverse-dep ripple targets: %v", nErr)
 	}
 	if len(nextTargets) == 0 {

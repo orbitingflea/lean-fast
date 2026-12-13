@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -539,5 +540,60 @@ func TestDepCacheErrorClassification(t *testing.T) {
 	_, noEnvErr := resolveDepCacheDir("", mkLookup(nil), noHome)
 	if noEnvErr == nil || errors.Is(noEnvErr, ErrInvalidInput) {
 		t.Fatalf("missing-env err should not match ErrInvalidInput: %v", noEnvErr)
+	}
+}
+
+func TestDepCacheDiskMiBContextSampledLargeCache(t *testing.T) {
+	dir := t.TempDir()
+	// Create > depCacheExactFileLimit (4096) files to exercise the stratified
+	// sampling path across both .ltar archives and .ltar.hash files.
+	const (
+		nArchives = 4200
+		nHashes   = 500
+	)
+	archPayload := bytes.Repeat([]byte("a"), 8192)
+	hashPayload := []byte("0123456789abcdef\n")
+	for i := range nArchives {
+		p := filepath.Join(dir, fmt.Sprintf("%06x.ltar", i))
+		if err := os.WriteFile(p, archPayload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range nHashes {
+		p := filepath.Join(dir, fmt.Sprintf("%06x.ltar.hash", i))
+		if err := os.WriteFile(p, hashPayload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Hidden files and non-archive files must be ignored.
+	if err := os.WriteFile(filepath.Join(dir, ".hidden.ltar"), bytes.Repeat([]byte("h"), 4*1024*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "leantar-bin"), bytes.Repeat([]byte("b"), 4*1024*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, exactTotal, err := scanDepCache(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("scanDepCache: %v", err)
+	}
+	wantMiB := bytesToMiB(exactTotal)
+
+	gotMiB, err := DepCacheDiskMiBContext(context.Background(), abstract.DirPath(dir))
+	if err != nil {
+		t.Fatalf("DepCacheDiskMiBContext: %v", err)
+	}
+	diff := gotMiB - wantMiB
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > 2 {
+		t.Fatalf("sampled DepCacheDiskMiBContext = %d MiB, exact = %d MiB (diff=%d > 2)", gotMiB, wantMiB, diff)
+	}
+
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := DepCacheDiskMiBContext(cctx, abstract.DirPath(dir)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled DepCacheDiskMiBContext err = %v, want context.Canceled", err)
 	}
 }

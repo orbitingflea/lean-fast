@@ -3059,3 +3059,84 @@ func TestPersistentFileStampsCrossSubprocessReuse(t *testing.T) {
 		t.Fatalf("BypassCache must not read or write file_stamps: %+v", r5)
 	}
 }
+
+func TestBuildWorkspaceReverseDepsCachedParallelAndPrefixScan(t *testing.T) {
+	ctx := context.Background()
+	projDir := t.TempDir()
+	cacheDir := t.TempDir()
+
+	// Create 160 modules (> prefixScanThreshold=128) across nested directories to
+	// exercise parallel walkLeanDir, LoadFileStampsByPrefix, and parallel header/axiom scans.
+	const totalFiles = 160
+	srcDir := filepath.Join(projDir, "Pkg")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	baseFile := filepath.Join(srcDir, "Base.lean")
+	if err := os.WriteFile(baseFile, []byte("def baseVal : Nat := 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < totalFiles; i++ {
+		subDir := filepath.Join(srcDir, fmt.Sprintf("Sub%02d", i%8))
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var body string
+		if i%20 == 0 {
+			body = "import Pkg.Base\n#print axioms baseVal\n"
+		} else {
+			body = fmt.Sprintf("import Pkg.Base\ndef v%d : Nat := baseVal + %d\n", i, i)
+		}
+		p := filepath.Join(subDir, fmt.Sprintf("Mod%03d.lean", i))
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	layout := &workspace.ProjectLayout{
+		ProjectRoot: projDir,
+		PackageName: "pkg",
+		SrcDirs:     []string{projDir},
+		Libs: []workspace.LibTargetSpec{{
+			Name:   "Pkg",
+			SrcDir: projDir,
+			Roots:  []string{"Pkg"},
+		}},
+	}
+
+	st, err := store.Open(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Cold scan: misses all 160 files, writes 160 file_stamps.
+	var mCold stampMetrics
+	rdCold, err := buildWorkspaceReverseDepsCached(ctx, st, layout, &mCold)
+	if err != nil {
+		t.Fatalf("cold buildWorkspaceReverseDepsCached: %v", err)
+	}
+	if len(rdCold.RevImporters["Pkg.Base"]) != totalFiles-1 {
+		t.Fatalf("cold RevImporters[Pkg.Base] = %d, want %d", len(rdCold.RevImporters["Pkg.Base"]), totalFiles-1)
+	}
+	wantAxiomInspectors := (totalFiles - 1) / 20
+	if len(rdCold.InspectsAxioms) != wantAxiomInspectors {
+		t.Fatalf("cold InspectsAxioms = %d, want %d", len(rdCold.InspectsAxioms), wantAxiomInspectors)
+	}
+	if mCold.misses != totalFiles || mCold.writes != totalFiles {
+		t.Fatalf("cold metrics = %+v, want misses=%d writes=%d", mCold, totalFiles, totalFiles)
+	}
+
+	// Warm scan via LoadFileStampsByPrefix: 100% cache hits, 0 misses, 0 writes.
+	var mWarm stampMetrics
+	rdWarm, err := buildWorkspaceReverseDepsCached(ctx, st, layout, &mWarm)
+	if err != nil {
+		t.Fatalf("warm buildWorkspaceReverseDepsCached: %v", err)
+	}
+	if mWarm.hits != totalFiles || mWarm.misses != 0 || mWarm.writes != 0 {
+		t.Fatalf("warm metrics = %+v, want hits=%d misses=0 writes=0", mWarm, totalFiles)
+	}
+	if len(rdWarm.RevImporters["Pkg.Base"]) != totalFiles-1 || len(rdWarm.InspectsAxioms) != wantAxiomInspectors {
+		t.Fatalf("warm revdeps mismatch: rev=%d ax=%d", len(rdWarm.RevImporters["Pkg.Base"]), len(rdWarm.InspectsAxioms))
+	}
+}

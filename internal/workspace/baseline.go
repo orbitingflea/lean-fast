@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"sync"
+	"sync/atomic"
 
 	"github.com/orbitingflea/lean-fast/internal/fsutil"
 	"github.com/orbitingflea/lean-fast/internal/leanlex"
@@ -191,31 +194,77 @@ func buildWorkspaceReverseDeps(layout *ProjectLayout) (*WorkspaceReverseDeps, er
 	if err != nil {
 		return nil, err
 	}
+	type scanResult struct {
+		ok         bool
+		mod        string
+		clean      string
+		hdr        ParsedHeader
+		inspectsAx bool
+	}
+	results := make([]scanResult, len(files))
+	if len(files) > 0 {
+		workers := runtime.GOMAXPROCS(0)
+		if workers > 16 {
+			workers = 16
+		}
+		if workers > len(files) {
+			workers = len(files)
+		}
+		if workers < 1 {
+			workers = 1
+		}
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for {
+					i := int(nextIdx.Add(1) - 1)
+					if i >= len(files) {
+						return
+					}
+					clean := filepath.Clean(files[i])
+					mod, _ := MapFileToModule(layout, clean)
+					if mod == "" {
+						continue
+					}
+					src, rErr := os.ReadFile(clean)
+					if rErr != nil {
+						continue
+					}
+					hdr, hErr := leanlex.ScanHeader(src)
+					if hErr != nil {
+						continue
+					}
+					results[i] = scanResult{
+						ok:         true,
+						mod:        mod,
+						clean:      clean,
+						hdr:        hdr,
+						inspectsAx: leanlex.InspectsAxioms(src),
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
 	rev := make(map[string][]WorkspaceModuleNode)
 	seenEdge := make(map[string]map[string]bool)
 	inspects := make(map[string]bool, len(files))
 	headers := make(map[string]ParsedHeader, len(files))
-	for _, f := range files {
-		clean := filepath.Clean(f)
-		src, rErr := os.ReadFile(clean)
-		if rErr != nil {
+	for _, r := range results {
+		if !r.ok {
 			continue
 		}
-		mod, _ := MapFileToModule(layout, clean)
-		if mod == "" {
-			continue
+		if r.inspectsAx {
+			inspects[r.mod] = true
 		}
-		if leanlex.AnalyzeSource(src).InspectsAxioms {
-			inspects[mod] = true
-		}
-		hdr, hErr := leanlex.ScanHeader(src)
-		if hErr != nil {
-			continue
-		}
-		headers[mod] = hdr
-		node := WorkspaceModuleNode{Module: mod, AbsFile: clean}
-		for _, imp := range hdr.Imports {
-			if imp.Module == "" || imp.Module == mod {
+		headers[r.mod] = r.hdr
+		node := WorkspaceModuleNode{Module: r.mod, AbsFile: r.clean}
+		for _, imp := range r.hdr.Imports {
+			if imp.Module == "" || imp.Module == r.mod {
 				continue
 			}
 			mSeen := seenEdge[imp.Module]
@@ -223,8 +272,8 @@ func buildWorkspaceReverseDeps(layout *ProjectLayout) (*WorkspaceReverseDeps, er
 				mSeen = make(map[string]bool)
 				seenEdge[imp.Module] = mSeen
 			}
-			if !mSeen[mod] {
-				mSeen[mod] = true
+			if !mSeen[r.mod] {
+				mSeen[r.mod] = true
 				rev[imp.Module] = append(rev[imp.Module], node)
 			}
 		}
@@ -318,6 +367,19 @@ func NextRippleTargets(
 	revDepsPtr **WorkspaceReverseDeps,
 	alreadyPromoted map[string]bool,
 ) ([]string, []string, error) {
+	return NextRippleTargetsWithBuilder(plan, preBaseline, waveResolved, revDepsPtr, alreadyPromoted, nil)
+}
+
+// NextRippleTargetsWithBuilder behaves like NextRippleTargets while invoking buildRevDeps
+// lazily only when at least one resolved module requires reverse-dependency inspection.
+func NextRippleTargetsWithBuilder(
+	plan *CheckPlan,
+	preBaseline map[string]ModuleBaseline,
+	waveResolved map[string]ResolvedModuleArtifact,
+	revDepsPtr **WorkspaceReverseDeps,
+	alreadyPromoted map[string]bool,
+	buildRevDeps func() (*WorkspaceReverseDeps, error),
+) ([]string, []string, error) {
 	if len(waveResolved) == 0 {
 		return nil, nil, nil
 	}
@@ -327,7 +389,15 @@ func NextRippleTargets(
 		if *revDepsPtr != nil {
 			return *revDepsPtr, nil
 		}
-		rd, err := buildWorkspaceReverseDeps(plan.Layout)
+		var (
+			rd  *WorkspaceReverseDeps
+			err error
+		)
+		if buildRevDeps != nil {
+			rd, err = buildRevDeps()
+		} else {
+			rd, err = buildWorkspaceReverseDeps(plan.Layout)
+		}
 		if err != nil {
 			return nil, err
 		}

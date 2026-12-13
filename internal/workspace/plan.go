@@ -6,12 +6,13 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/orbitingflea/lean-fast/internal/fsutil"
 	"github.com/orbitingflea/lean-fast/internal/lakefile"
@@ -1127,23 +1128,118 @@ func shouldSkipWorkspaceDir(name string) bool {
 }
 
 func walkLeanDir(root string) ([]string, error) {
-	var files []string
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	info, err := os.Lstat(root)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		if filepath.Ext(info.Name()) == ".lean" && info.Name() != "lakefile.lean" {
+			return []string{root}, nil
 		}
-		if d.IsDir() {
-			if path != root && shouldSkipWorkspaceDir(d.Name()) {
-				return filepath.SkipDir
+		return nil, nil
+	}
+
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 16 {
+		workers = 16
+	}
+	if workers < 1 {
+		workers = 1
+	}
+
+	var (
+		mu       sync.Mutex
+		cond     = sync.NewCond(&mu)
+		queue    = []string{root}
+		inFlight int
+		firstErr error
+		files    []string
+	)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			var localFiles []string
+			for {
+				mu.Lock()
+				for len(queue) == 0 && inFlight > 0 && firstErr == nil {
+					cond.Wait()
+				}
+				if firstErr != nil || (len(queue) == 0 && inFlight == 0) {
+					mu.Unlock()
+					break
+				}
+				dir := queue[len(queue)-1]
+				queue = queue[:len(queue)-1]
+				inFlight++
+				mu.Unlock()
+
+				subDirs, dirFiles, dErr := readLeanDirOnce(dir)
+
+				mu.Lock()
+				inFlight--
+				if dErr != nil {
+					if firstErr == nil {
+						firstErr = dErr
+					}
+					queue = nil
+					cond.Broadcast()
+					mu.Unlock()
+					break
+				}
+				localFiles = append(localFiles, dirFiles...)
+				if len(subDirs) > 0 && firstErr == nil {
+					queue = append(queue, subDirs...)
+					cond.Broadcast()
+				} else if len(queue) == 0 && inFlight == 0 {
+					cond.Broadcast()
+				}
+				mu.Unlock()
 			}
-			return nil
+			if len(localFiles) > 0 {
+				mu.Lock()
+				files = append(files, localFiles...)
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
+func readLeanDirOnce(dir string) (subDirs, leanFiles []string, err error) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	entries, readErr := f.ReadDir(-1)
+	closeErr := f.Close()
+	if readErr != nil {
+		return nil, nil, readErr
+	}
+	if closeErr != nil {
+		return nil, nil, closeErr
+	}
+	for _, d := range entries {
+		name := d.Name()
+		if d.IsDir() {
+			if shouldSkipWorkspaceDir(name) {
+				continue
+			}
+			subDirs = append(subDirs, filepath.Join(dir, name))
+			continue
 		}
-		if filepath.Ext(d.Name()) == ".lean" && d.Name() != "lakefile.lean" {
-			files = append(files, path)
+		if filepath.Ext(name) == ".lean" && name != "lakefile.lean" {
+			leanFiles = append(leanFiles, filepath.Join(dir, name))
 		}
-		return nil
-	})
-	return files, err
+	}
+	return subDirs, leanFiles, nil
 }
 
 type gitWorkspaceChanges struct {

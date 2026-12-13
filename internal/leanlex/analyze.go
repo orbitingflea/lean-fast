@@ -1,6 +1,7 @@
 package leanlex
 
 import (
+	"bytes"
 	"sort"
 	"strings"
 )
@@ -219,6 +220,30 @@ func AnalyzeSource(src []byte) SourceAnalysis {
 		}
 	}
 	return out
+}
+
+var (
+	bytesHashPrint = []byte("#print")
+	bytesAxioms    = []byte("axioms")
+	bytesCapAxioms = []byte("Axioms")
+)
+
+// InspectsAxioms reports whether src contains an uncommented, unquoted `#print axioms`
+// directive or a Lean axiom-inspection API token. Its result matches
+// AnalyzeSource(src).InspectsAxioms while avoiding comment/string stripping on files
+// that do not contain candidate substrings.
+func InspectsAxioms(src []byte) bool {
+	if len(src) == 0 {
+		return false
+	}
+	hasPrintAxioms := bytes.Contains(src, bytesHashPrint) && bytes.Contains(src, bytesAxioms)
+	hasAxiomToken := bytes.Contains(src, bytesCapAxioms)
+	if !hasPrintAxioms && !hasAxiomToken {
+		return false
+	}
+	masked := maskStrings(StripCommentsPreserveLines(src))
+	return (containsKeyword(masked, "#print") && containsKeyword(masked, "axioms")) ||
+		containsAnyToken(masked, axiomInspectorTokens)
 }
 
 // maskStrings preserves exact byte offsets into noComments so literal extraction can index both.

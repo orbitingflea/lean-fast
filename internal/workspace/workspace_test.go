@@ -1784,3 +1784,68 @@ func TestDirtyLakefileTriggersPlanCheck(t *testing.T) {
 		t.Fatalf("expected dirty lakefile.lean to promote Lf target, got %+v", plan.Levels)
 	}
 }
+
+func TestNextRippleTargetsWithBuilderLazyOnProofOnlyEdit(t *testing.T) {
+	plan := &CheckPlan{
+		Levels: [][]PlannedModule{{
+			{Module: "Demo.Dep", IsTarget: true},
+		}},
+	}
+	preBaseline := map[string]ModuleBaseline{
+		"Demo.Dep": {
+			OleanExportHash:   "exp-v1",
+			PrivateExportHash: "priv-v1",
+			AxiomDigest:       "ax-v1",
+		},
+		"Demo.User": {
+			UpstreamExportHashes: map[string]string{"Demo.Dep": "exp-v1"},
+			UpstreamAxiomDigests: map[string]string{"Demo.Dep": "ax-v1"},
+		},
+	}
+	// Proof-body-only edit keeps export, private-export, and axiom digests identical:
+	// buildRevDeps MUST NOT be invoked at all.
+	waveSame := map[string]ResolvedModuleArtifact{
+		"Demo.Dep": {
+			Module:            "Demo.Dep",
+			OleanExportHash:   "exp-v1",
+			PrivateExportHash: "priv-v1",
+			AxiomDigest:       "ax-v1",
+		},
+	}
+	var revDeps *WorkspaceReverseDeps
+	buildCalls := 0
+	builder := func() (*WorkspaceReverseDeps, error) {
+		buildCalls++
+		return &WorkspaceReverseDeps{
+			RevImporters: map[string][]WorkspaceModuleNode{
+				"Demo.Dep": {{Module: "Demo.User", AbsFile: "/proj/Demo/User.lean"}},
+			},
+			InspectsAxioms: map[string]bool{},
+			Headers:        map[string]ParsedHeader{},
+		}, nil
+	}
+	files, mods, err := NextRippleTargetsWithBuilder(plan, preBaseline, waveSame, &revDeps, map[string]bool{"Demo.Dep": true}, builder)
+	if err != nil {
+		t.Fatalf("NextRippleTargetsWithBuilder unchanged: %v", err)
+	}
+	if buildCalls != 0 || revDeps != nil || len(files) != 0 || len(mods) != 0 {
+		t.Fatalf("expected lazy skip on proof-only edit: calls=%d revDeps=%v files=%v mods=%v", buildCalls, revDeps, files, mods)
+	}
+
+	// Signature edit changes OleanExportHash: buildRevDeps MUST be invoked once and ripple to Demo.User.
+	waveChanged := map[string]ResolvedModuleArtifact{
+		"Demo.Dep": {
+			Module:            "Demo.Dep",
+			OleanExportHash:   "exp-v2",
+			PrivateExportHash: "priv-v2",
+			AxiomDigest:       "ax-v1",
+		},
+	}
+	files, mods, err = NextRippleTargetsWithBuilder(plan, preBaseline, waveChanged, &revDeps, map[string]bool{"Demo.Dep": true}, builder)
+	if err != nil {
+		t.Fatalf("NextRippleTargetsWithBuilder changed: %v", err)
+	}
+	if buildCalls != 1 || revDeps == nil || !reflect.DeepEqual(mods, []string{"Demo.User"}) || !reflect.DeepEqual(files, []string{"/proj/Demo/User.lean"}) {
+		t.Fatalf("unexpected ripple on export change: calls=%d files=%v mods=%v", buildCalls, files, mods)
+	}
+}

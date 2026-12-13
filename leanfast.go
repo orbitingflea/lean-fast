@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/orbitingflea/lean-fast/abstract"
@@ -284,10 +285,27 @@ func runStatus(ctx context.Context, cfg abstract.Config) abstract.StatusResult {
 		return abstract.StatusResult{Failure: fail}
 	}
 
-	stStats, err := store.StatsOffline(ctx, cacheDir)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return abstract.StatusResult{Failure: classifyStoreError(ctx, "status", err)}
+	var (
+		stStats store.StoreStats
+		stErr   error
+		depMiB  abstract.MiB
+		depErr  error
+		wg      sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		stStats, stErr = store.StatusStatsOffline(ctx, cacheDir)
+	}()
+	go func() {
+		defer wg.Done()
+		depMiB, depErr = deps.DepCacheDiskMiBContext(ctx, depCacheDir)
+	}()
+	wg.Wait()
+
+	if stErr != nil {
+		if !errors.Is(stErr, os.ErrNotExist) {
+			return abstract.StatusResult{Failure: classifyStoreError(ctx, "status", stErr)}
 		}
 	} else {
 		res.CacheDiskMiB = bytesToMiB(stStats.CacheDiskBytes)
@@ -301,9 +319,8 @@ func runStatus(ctx context.Context, cfg abstract.Config) abstract.StatusResult {
 		return abstract.StatusResult{Failure: fail}
 	}
 
-	depMiB, err := deps.DepCacheDiskMiB(depCacheDir)
-	if err != nil {
-		return abstract.StatusResult{Failure: classifyDepsError(ctx, "status", err)}
+	if depErr != nil {
+		return abstract.StatusResult{Failure: classifyDepsError(ctx, "status", depErr)}
 	}
 	res.DepCacheDiskMiB = depMiB
 	return res
