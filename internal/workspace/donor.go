@@ -87,6 +87,76 @@ func manifestPkgLibDir(baseRoot, pkgsRoot string, pkg manifestPackage) string {
 	return filepath.Join(pkgDir, ".lake", "build", "lib", "lean")
 }
 
+// normalizeManifestPkgName strips optional Lean guillemet quoting (e.g. `«my-pkg»` -> `my-pkg`)
+// that Lake writes for root manifest names containing hyphens while omitting in package entries.
+func normalizeManifestPkgName(name string) string {
+	s := strings.TrimSpace(name)
+	if strings.HasPrefix(s, "\u00ab") && strings.HasSuffix(s, "\u00bb") && len(s) > len("\u00ab\u00bb") {
+		s = s[len("\u00ab") : len(s)-len("\u00bb")]
+	}
+	return strings.TrimSpace(s)
+}
+
+func donorRootPackageName(pkgDir string, cachedManifest *manifestInfo) string {
+	if cachedManifest != nil {
+		if n := normalizeManifestPkgName(cachedManifest.Name); n != "" {
+			return n
+		}
+	}
+	if m, err := lakefile.ReadManifest(pkgDir); err == nil && m != nil {
+		if n := normalizeManifestPkgName(m.Name); n != "" {
+			return n
+		}
+	}
+	if cfg, err := lakefile.LoadDeclarative(pkgDir); err == nil && cfg != nil {
+		if n := normalizeManifestPkgName(cfg.PkgName); n != "" {
+			return n
+		}
+	}
+	return ""
+}
+
+// donorRootPkgLibDir resolves `<donorRoot>/<subDir>/.lake/build/lib/lean` when donorRoot itself
+// is a verified checkout of manifest dependency wp (matching package name and git rev or path).
+func donorRootPkgLibDir(projRoot, donorRoot string, donorManifest *manifestInfo, wp manifestPackage) (string, bool) {
+	if donorRoot == "" || donorRoot == projRoot {
+		return "", false
+	}
+	wantName := normalizeManifestPkgName(wp.Name)
+	if wantName == "" {
+		return "", false
+	}
+	pkgDir := donorRoot
+	var pkgManifest *manifestInfo = donorManifest
+	if sub := strings.TrimSpace(wp.SubDir); sub != "" {
+		relSub := filepath.FromSlash(sub)
+		if !IsCleanSubpath(relSub) {
+			return "", false
+		}
+		pkgDir = filepath.Join(donorRoot, relSub)
+		pkgManifest = nil
+	}
+	if donorRootPackageName(pkgDir, pkgManifest) != wantName {
+		return "", false
+	}
+	if wp.Type == "path" {
+		if projRoot == "" {
+			return "", false
+		}
+		wSrc, err1 := toolchain.CanonicalPathAllowMissingTail(manifestPkgSourceDir(projRoot, wp))
+		dSrc, err2 := toolchain.CanonicalPathAllowMissingTail(donorRoot)
+		if err1 != nil || err2 != nil || wSrc != dSrc {
+			return "", false
+		}
+	} else {
+		wantRev := strings.ToLower(strings.TrimSpace(wp.Rev))
+		if wantRev == "" || readGitHeadRev(donorRoot) != wantRev {
+			return "", false
+		}
+	}
+	return filepath.Join(pkgDir, ".lake", "build", "lib", "lean"), true
+}
+
 // manifestPkgMatchesDonor reports whether wt's manifest package wp is revision/path-identical to dp.
 func manifestPkgMatchesDonor(projRoot, donorRoot string, wp, dp manifestPackage) bool {
 	if wp.Type != dp.Type || wp.SubDir != dp.SubDir || wp.ConfigFile != dp.ConfigFile || wp.Scope != dp.Scope || wp.Copy != dp.Copy {
@@ -292,10 +362,17 @@ func resolvePackageSearchDirs(s donorPackageSources) packageSearchDirs {
 					}
 				} else {
 					dp, hasDP := donorPkgs[wp.Name]
-					if !hasDP || !manifestPkgMatchesDonor(projRoot, chosenDonor, wp, dp) {
+					if hasDP && manifestPkgMatchesDonor(projRoot, chosenDonor, wp, dp) {
+						if addSearch(manifestPkgLibDir(chosenDonor, donorPkgsRoot, dp)) {
+							found = true
+						}
+					} else {
 						out.allManifestRevsMatch = false
-					} else if addSearch(manifestPkgLibDir(chosenDonor, donorPkgsRoot, dp)) {
-						found = true
+						if rootLibDir, ok := donorRootPkgLibDir(projRoot, chosenDonor, s.donorManifest, wp); ok {
+							if addSearch(rootLibDir) {
+								found = true
+							}
+						}
 					}
 				}
 			} else if !isPathDirect {
