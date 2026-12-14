@@ -342,7 +342,7 @@ def tryReplayCachedTheorem
   let envPub := preState.env.setExporting true
   let preGen := preState.env.constGen
   for rec in recs do
-    if rec.addedDecls.isEmpty then continue
+    if rec.addedDecls.isEmpty || rec.hasSorry then continue
     if rec.addedDecls.any (fun d => isForeignPrivateDecl mainMod d.name) then continue
     if rec.addedDecls.any (fun d => (envPriv.findAsync? d.name (skipRealize := true)).isSome) then continue
     let mut depsMatch := true
@@ -516,7 +516,7 @@ def buildTheoremCacheRecord?
     (localAxiomOverlay : NameMap (Array Name))
     (axMemoRef : IO.Ref AxiomCollectorState)
     (msgs : Array Message) : BaseIO (Option ProofCacheRecord) := do
-  if addedTop.isEmpty then return none
+  if addedTop.isEmpty || !sorryOwners.isEmpty || msgs.any isSorryMessage then return none
   let some cachedDiags ← dehydrateCachedDiags? ictx anchorByte clampedEnd msgs | return none
   let mut addedSigs : Array AddedDeclSig := #[]
   let mut topNames : NameSet := {}
@@ -578,6 +578,8 @@ def buildTheoremCacheRecord?
   let mut declAxioms : Array (Name × Array Name) := #[]
   for a in addedTop do
     let axs ← collectDeclAxiomsMemo postPriv localAxiomOverlay axMemoRef a.name
+    if axs.contains ``sorryAx then
+      return none
     declAxioms := declAxioms.push (a.name, axs)
 
   let mut depArr : Array (Name × String) := #[]

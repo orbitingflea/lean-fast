@@ -106,6 +106,11 @@ structure ProofCacheRecord where
   sorryDecls : Array Name
   diags      : Array CachedTheoremDiag
 
+def ProofCacheRecord.hasSorry (r : ProofCacheRecord) : Bool :=
+  !r.sorryDecls.isEmpty ||
+  r.diags.any (·.isSorry) ||
+  r.declAxioms.any (fun (_, axs) => axs.contains ``sorryAx)
+
 private def recordToJson (r : ProofCacheRecord) : Json :=
   Json.mkObj [
     ("added", Json.arr <| r.addedDecls.map fun d => Json.mkObj [
@@ -181,7 +186,8 @@ def ProofCache.lookup (pc : ProofCache) (keyHex : String) : IO (Array ProofCache
 def ProofCache.stageRecord (pc : ProofCache) (keyHex : String) (rec : ProofCacheRecord) : IO String := do
   let existing ← pc.lookup keyHex
   let names := rec.addedDecls.map (·.name)
-  let filtered := existing.filter (fun r => r.addedDecls.map (·.name) != names)
+  let filtered := existing.filter fun r =>
+    r.addedDecls.map (·.name) != names && !r.hasSorry
   let updated := (#[rec] ++ filtered).extract 0 4
   pc.mem.atomically do
     let m ← get
