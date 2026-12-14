@@ -1,6 +1,7 @@
 package check
 
 import (
+	"container/heap"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/orbitingflea/lean-fast/abstract"
 	"github.com/orbitingflea/lean-fast/internal/fsutil"
@@ -48,6 +50,95 @@ type plannedPartCopy struct {
 	suffix string
 }
 
+type stringMinHeap []string
+
+func (h stringMinHeap) Len() int           { return len(h) }
+func (h stringMinHeap) Less(i, j int) bool { return h[i] < h[j] }
+func (h stringMinHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *stringMinHeap) Push(x any)        { *h = append(*h, x.(string)) }
+func (h *stringMinHeap) Pop() any {
+	old := *h
+	n := len(old)
+	v := old[n-1]
+	*h = old[:n-1]
+	return v
+}
+
+// orderExportModules returns the module names in resolved in deterministic
+// topological dependency order (dependencies before importers, breaking ties
+// alphabetically) so exported `.olean` mtimes are monotonic with imports.
+func orderExportModules(
+	resolved map[string]workspace.ResolvedModuleArtifact,
+	deps map[string][]string,
+) []string {
+	if len(resolved) <= 1 || len(deps) == 0 {
+		mods := make([]string, 0, len(resolved))
+		for mod := range resolved {
+			mods = append(mods, mod)
+		}
+		sort.Strings(mods)
+		return mods
+	}
+
+	inDegree := make(map[string]int, len(resolved))
+	revAdj := make(map[string][]string, len(resolved))
+	for mod := range resolved {
+		inDegree[mod] = 0
+	}
+	for mod := range resolved {
+		rawDeps := deps[mod]
+		if len(rawDeps) == 0 {
+			continue
+		}
+		seen := make(map[string]bool, len(rawDeps))
+		for _, dep := range rawDeps {
+			if dep == mod || seen[dep] {
+				continue
+			}
+			if _, ok := resolved[dep]; !ok {
+				continue
+			}
+			seen[dep] = true
+			inDegree[mod]++
+			revAdj[dep] = append(revAdj[dep], mod)
+		}
+	}
+
+	ready := &stringMinHeap{}
+	for mod, deg := range inDegree {
+		if deg == 0 {
+			*ready = append(*ready, mod)
+		}
+	}
+	heap.Init(ready)
+
+	ordered := make([]string, 0, len(resolved))
+	emitted := make(map[string]bool, len(resolved))
+	for ready.Len() > 0 {
+		mod := heap.Pop(ready).(string)
+		ordered = append(ordered, mod)
+		emitted[mod] = true
+		for _, child := range revAdj[mod] {
+			inDegree[child]--
+			if inDegree[child] == 0 {
+				heap.Push(ready, child)
+			}
+		}
+	}
+
+	if len(ordered) < len(resolved) {
+		rem := make([]string, 0, len(resolved)-len(ordered))
+		for mod := range resolved {
+			if !emitted[mod] {
+				rem = append(rem, mod)
+			}
+		}
+		sort.Strings(rem)
+		ordered = append(ordered, rem...)
+	}
+	return ordered
+}
+
 // exportResolvedArtifacts materializes clean, unstubbed `.olean` (and companion
 // `.olean.*`/`.ir*`) files for every module in resolved into exportDir.
 //
@@ -62,6 +153,16 @@ func exportResolvedArtifacts(
 	resolved map[string]workspace.ResolvedModuleArtifact,
 	pruneStale bool,
 ) *abstract.Failure {
+	return exportResolvedArtifactsOrdered(ctx, exportDir, resolved, nil, pruneStale)
+}
+
+func exportResolvedArtifactsOrdered(
+	ctx context.Context,
+	exportDir string,
+	resolved map[string]workspace.ResolvedModuleArtifact,
+	deps map[string][]string,
+	pruneStale bool,
+) *abstract.Failure {
 	if f := failureFromContext(ctx); f != nil {
 		return f
 	}
@@ -70,11 +171,7 @@ func exportResolvedArtifacts(
 		return makeFailure(abstract.ErrInvalidInput, false, "export_olean_dir is empty")
 	}
 
-	mods := make([]string, 0, len(resolved))
-	for mod := range resolved {
-		mods = append(mods, mod)
-	}
-	sort.Strings(mods)
+	mods := orderExportModules(resolved, deps)
 
 	plans := make([]plannedModuleExport, 0, len(mods))
 	exportedRelPaths := make(map[string]bool, len(mods)*2)
@@ -201,6 +298,11 @@ func exportResolvedArtifacts(
 		return makeFailure(abstract.ErrOther, false, "validate export_olean_dir %q: %v", cleanExport, err)
 	}
 
+	var modMaxMTime map[string]time.Time
+	if len(deps) > 0 {
+		modMaxMTime = make(map[string]time.Time, len(plans))
+	}
+
 	for _, p := range plans {
 		if f := failureFromContext(ctx); f != nil {
 			return f
@@ -214,6 +316,18 @@ func exportResolvedArtifacts(
 				return makeFailure(abstract.ErrOther, false, "create export dir for %s: %v", p.mod, err)
 			}
 		}
+		var depMTimeFloor time.Time
+		if modMaxMTime != nil {
+			for _, dep := range deps[p.mod] {
+				if dep == p.mod {
+					continue
+				}
+				if dt := modMaxMTime[dep]; dt.After(depMTimeFloor) {
+					depMTimeFloor = dt
+				}
+			}
+		}
+		var ownMaxMTime time.Time
 		for _, part := range p.parts {
 			if f := failureFromContext(ctx); f != nil {
 				return f
@@ -221,6 +335,22 @@ func exportResolvedArtifacts(
 			if err := copyFileAtomically(part.src, part.dst); err != nil {
 				return makeFailure(abstract.ErrOther, false, "export %s (%s): %v", p.mod, part.suffix, err)
 			}
+			if modMaxMTime != nil {
+				if st, sErr := os.Stat(part.dst); sErr == nil {
+					mt := st.ModTime()
+					if !depMTimeFloor.IsZero() && mt.Before(depMTimeFloor) {
+						if cErr := os.Chtimes(part.dst, depMTimeFloor, depMTimeFloor); cErr == nil {
+							mt = depMTimeFloor
+						}
+					}
+					if mt.After(ownMaxMTime) {
+						ownMaxMTime = mt
+					}
+				}
+			}
+		}
+		if modMaxMTime != nil && !ownMaxMTime.IsZero() {
+			modMaxMTime[p.mod] = ownMaxMTime
 		}
 		for _, suffix := range allExportArtifactSuffixes {
 			if p.emitted[suffix] {
