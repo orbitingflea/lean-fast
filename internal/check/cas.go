@@ -1,6 +1,7 @@
 package check
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"sort"
@@ -304,6 +305,8 @@ func (c checkedModule) fastModuleMeta(
 		Unstubbed:            !c.hasStubbed,
 		BackendCompiled:      pm.NeedsBackendCompile,
 		HasStubbedTheorems:   c.hasStubbed,
+		StubbedAuxTracked:    c.hasStubbed,
+		StubbedAuxDecls:      append([]json.RawMessage(nil), resp.StubbedAuxDecls...),
 		TrackedAssets:        pm.TrackedAssets,
 		TrackedEnvVars:       pm.TrackedEnvVars,
 		TrackedInputsDigest:  pm.TrackedInputsDigest,
@@ -339,6 +342,8 @@ func (c checkedModule) resolvedArtifact() workspace.ResolvedModuleArtifact {
 		Unstubbed:            !c.hasStubbed,
 		BackendCompiled:      pm.NeedsBackendCompile,
 		HasStubbedTheorems:   c.hasStubbed,
+		StubbedAuxTracked:    c.hasStubbed,
+		StubbedAuxDecls:      append([]json.RawMessage(nil), resp.StubbedAuxDecls...),
 		SorryCount:           resp.SorryCount,
 		SorryDecls:           append([]string(nil), resp.SorryDecls...),
 		WarningCount:         c.warnCount,

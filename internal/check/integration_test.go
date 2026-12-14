@@ -536,6 +536,209 @@ func TestRealLeanEndToEnd(t *testing.T) {
 		}
 	})
 
+	t.Run("diamond_import_duplicate_aux_proof_caught_when_stubbed", func(t *testing.T) {
+		modASrc := strings.Join([]string{
+			"def anchorA : Nat := 1",
+			"theorem dup (n : Nat) : n + 2 ≤ n + 3 := by",
+			"  have h : n + 1 ≤ n + 2 := by omega",
+			"  omega",
+			"theorem tailA : True := trivial",
+			"",
+		}, "\n")
+		modBSrc := strings.Join([]string{
+			"def anchorB : Nat := 1",
+			"theorem dup (n : Nat) : n + 2 ≤ n + 3 := by",
+			"  have h : n + 10 ≤ n + 20 := by omega",
+			"  omega",
+			"theorem tailB : True := trivial",
+			"",
+		}, "\n")
+		modCSrc := strings.Join([]string{
+			"import Sample.ModA",
+			"import Sample.ModB",
+			"theorem c_ok : True := trivial",
+			"",
+		}, "\n")
+		proj := makeRealLeanProject(t, "diamond-aux", map[string]string{
+			"Sample/ModA.lean": modASrc,
+			"Sample/ModB.lean": modBSrc,
+			"Sample/ModC.lean": modCSrc,
+		})
+		cacheDir := filepath.Join(t.TempDir(), "cache")
+		cfg := abstract.Config{ProjectDir: abstract.DirPath(proj), CacheDir: abstract.DirPath(cacheDir)}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+
+		// Run 1: check ModA and ModB cold to populate theorem proof cache.
+		r1 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/ModA.lean", "Sample/ModB.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !r1.Passed || r1.Failure != nil {
+			t.Fatalf("expected ModA/ModB cold checks to pass, got %+v", r1)
+		}
+
+		// Run 2: edit tailA/tailB so ModA & ModB replay `dup` from theorem cache (stubbed),
+		// then check ModC — MUST catch the diamond duplicate `dup._proof_1_*` collision.
+		time.Sleep(15 * time.Millisecond)
+		if err := os.WriteFile(filepath.Join(proj, "Sample", "ModA.lean"), []byte(strings.ReplaceAll(modASrc, "tailA : True", "tailA2 : True")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(proj, "Sample", "ModB.lean"), []byte(strings.ReplaceAll(modBSrc, "tailB : True", "tailB2 : True")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r2 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/ModC.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if r2.Passed || r2.Failure != nil {
+			t.Fatalf("expected diamond duplicate aux proof conflict to fail ModC cleanly, got %+v", r2)
+		}
+		mA2 := findModuleResult(t, r2, "Sample.ModA")
+		mB2 := findModuleResult(t, r2, "Sample.ModB")
+		if mA2.TheoremsReused == 0 || mB2.TheoremsReused == 0 {
+			t.Fatalf("expected ModA & ModB to still reuse cached `dup` theorem, got ModA=%+v ModB=%+v", mA2, mB2)
+		}
+		mC2 := findModuleResult(t, r2, "Sample.ModC")
+		sawDupErr := false
+		for _, d := range mC2.Diagnostics {
+			if d.Severity == abstract.SeverityError &&
+				strings.Contains(d.Message, "environment already contains") &&
+				strings.Contains(d.Message, "dup._proof_") {
+				sawDupErr = true
+			}
+		}
+		if !sawDupErr {
+			t.Fatalf("expected ModC diagnostic about duplicate dup._proof_*, got %+v", mC2.Diagnostics)
+		}
+
+		// Run 2b: stubbed-vs-unstubbed diamond — edit ModB's dup proof so ModB elaborates
+		// unstubbed (cache miss) while ModA remains stubbed; ModC MUST still catch the collision.
+		time.Sleep(15 * time.Millisecond)
+		modBUnstubbed := strings.ReplaceAll(modBSrc, "n + 10 ≤ n + 20", "n + 11 ≤ n + 21")
+		if err := os.WriteFile(filepath.Join(proj, "Sample", "ModB.lean"), []byte(modBUnstubbed), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r2b := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/ModC.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if r2b.Passed || r2b.Failure != nil {
+			t.Fatalf("expected stubbed-vs-unstubbed diamond conflict to fail ModC cleanly, got %+v", r2b)
+		}
+		mC2b := findModuleResult(t, r2b, "Sample.ModC")
+		sawMixedDupErr := false
+		for _, d := range mC2b.Diagnostics {
+			if d.Severity == abstract.SeverityError &&
+				strings.Contains(d.Message, "environment already contains") &&
+				strings.Contains(d.Message, "dup._proof_") {
+				sawMixedDupErr = true
+			}
+		}
+		if !sawMixedDupErr {
+			t.Fatalf("expected ModC mixed stubbed/unstubbed diagnostic about dup._proof_*, got %+v", mC2b.Diagnostics)
+		}
+
+		// Run 3: make ModB's `dup` private -> ModC MUST now pass cleanly while ModA still reuses `dup`.
+		time.Sleep(15 * time.Millisecond)
+		modBFixed := strings.ReplaceAll(modBSrc, "theorem dup", "private theorem dup")
+		if err := os.WriteFile(filepath.Join(proj, "Sample", "ModB.lean"), []byte(modBFixed), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r3 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/ModC.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !r3.Passed || r3.Failure != nil {
+			t.Fatalf("expected ModC to pass after privatizing ModB.dup, got %+v", r3)
+		}
+	})
+
+	t.Run("cached_theorem_replay_allows_lazy_eq_congr_and_splitter_realization", func(t *testing.T) {
+		defsSrc := strings.Join([]string{
+			"structure Box where",
+			"  val : Nat",
+			"def stepFn : Nat → Nat",
+			"  | 0 => 0",
+			"  | n + 1 => stepFn n + 1",
+			"def optDouble (xs : List (Option Nat)) : List Nat :=",
+			"  xs.filterMap (fun o => match o with | none => none | some x => some (stepFn x))",
+			"",
+		}, "\n")
+		useDefsSrc := strings.Join([]string{
+			"import Sample.Defs",
+			"def useAnchor : Nat := 1",
+			"theorem first_eq_user (n : Nat) (b : Box) :",
+			"    stepFn (n + 1) = stepFn n + 1 ∧ Box.mk b.val = Box.mk b.val ∧",
+			"      optDouble [none, some 0] = [0] := by",
+			"  refine ⟨?_, ?_, ?_⟩",
+			"  · simp [stepFn]",
+			"  · simp [Box.mk.injEq]",
+			"  · simp [optDouble, stepFn]",
+			"theorem second_eq_user (n : Nat) (x : Option Nat) :",
+			"    stepFn (n + 1) = stepFn n + 1 ∧",
+			"      (match x with | none => 0 | some k => stepFn k) ≥ 0 := by",
+			"  refine ⟨by simp [stepFn], ?_⟩",
+			"  split <;> omega",
+			"",
+		}, "\n")
+		downstreamSrc := strings.Join([]string{
+			"import Sample.UseDefs",
+			"theorem downstream_eq_user (n : Nat) : stepFn (n + 1) = stepFn n + 1 := by",
+			"  simp [stepFn]",
+			"",
+		}, "\n")
+		proj := makeRealLeanProject(t, "lazy-eq-replay", map[string]string{
+			"Sample/Defs.lean":       defsSrc,
+			"Sample/UseDefs.lean":    useDefsSrc,
+			"Sample/Downstream.lean": downstreamSrc,
+		})
+		cacheDir := filepath.Join(t.TempDir(), "cache")
+		cfg := abstract.Config{ProjectDir: abstract.DirPath(proj), CacheDir: abstract.DirPath(cacheDir)}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+
+		// Run 1: cold check populates theorem proof cache for first_eq_user (which lazily realizes
+		// stepFn.eq_1/eq_2, Box.mk.congr_simp, and List.filterMap.match_1.eq_*/splitter).
+		r1 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/UseDefs.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !r1.Passed || r1.Failure != nil {
+			t.Fatalf("cold UseDefs check failed: %+v", r1)
+		}
+
+		// Run 2: edit second_eq_user so first_eq_user replays stubbed from theorem proof cache while
+		// second_eq_user elaborates uncached and lazily realizes stepFn.eq_*/congr_simp/splitter.
+		time.Sleep(15 * time.Millisecond)
+		useDefsEdited := strings.ReplaceAll(useDefsSrc,
+			"  split <;> omega",
+			"  have _ : optDouble [none, some 0] = [0] := by simp [optDouble, stepFn]\n  cases x with\n  | none => omega\n  | some k => simp [stepFn]")
+		if err := os.WriteFile(filepath.Join(proj, "Sample", "UseDefs.lean"), []byte(useDefsEdited), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r2 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/UseDefs.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !r2.Passed || r2.Failure != nil {
+			t.Fatalf("warm incremental UseDefs check failed with false reserved-name collision: %+v", r2)
+		}
+		mU2 := findModuleResult(t, r2, "Sample.UseDefs")
+		if mU2.TheoremsReused < 1 {
+			t.Fatalf("expected first_eq_user to be reused from theorem cache, got %+v", mU2)
+		}
+
+		// Run 3: check Downstream importing stubbed UseDefs while lazily realizing stepFn.eq_2.
+		r3 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/Downstream.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !r3.Passed || r3.Failure != nil {
+			t.Fatalf("downstream check importing stubbed UseDefs failed: %+v", r3)
+		}
+	})
+
 	if live := countLiveWorkerProcesses(t, workerBin); live != 0 {
 		t.Fatalf("leaked %d lean-fast-worker processes at end of integration suite", live)
 	}

@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -216,6 +217,8 @@ type FastModuleMeta struct {
 	OleanParts           []string                     `json:"olean_parts"`
 	IRParts              []string                     `json:"ir_parts,omitempty"`
 	HasStubbedTheorems   bool                         `json:"has_stubbed_theorems,omitempty"`
+	StubbedAuxTracked    bool                         `json:"stubbed_own_aux_tracked,omitempty"`
+	StubbedAuxDecls      []json.RawMessage            `json:"stubbed_aux_decls,omitempty"`
 	SorryCount           int                          `json:"sorry_count"`
 	SorryDecls           []string                     `json:"sorry_decls,omitempty"`
 	WarningCount         int                          `json:"warning_count,omitempty"`
@@ -256,10 +259,12 @@ func SaveFastModuleMeta(overlayLib OverlayLibDir, m FastModuleMeta) error {
 
 // LocalArtSpec identifies an upstream local module's concrete `.olean*`/`.ir*` files needed by a check.
 type LocalArtSpec struct {
-	Module             string   `json:"module"`
-	OleanParts         []string `json:"olean_parts"`
-	IRParts            []string `json:"ir_parts"`
-	HasStubbedTheorems bool     `json:"has_stubbed_theorems,omitempty"`
+	Module             string            `json:"module"`
+	OleanParts         []string          `json:"olean_parts"`
+	IRParts            []string          `json:"ir_parts"`
+	HasStubbedTheorems bool              `json:"has_stubbed_theorems,omitempty"`
+	ImportAll          bool              `json:"import_all,omitempty"`
+	StubbedAuxDecls    []json.RawMessage `json:"stubbed_aux_decls,omitempty"`
 }
 
 // ResolvedModuleArtifact represents a cached, donor-linked, or freshly elaborated module output.
@@ -280,6 +285,8 @@ type ResolvedModuleArtifact struct {
 	Unstubbed               bool               `json:"unstubbed,omitempty"`
 	BackendCompiled         bool               `json:"backend_compiled,omitempty"`
 	HasStubbedTheorems      bool               `json:"has_stubbed_theorems,omitempty"`
+	StubbedAuxTracked       bool               `json:"stubbed_own_aux_tracked,omitempty"`
+	StubbedAuxDecls         []json.RawMessage  `json:"stubbed_aux_decls,omitempty"`
 	DonorTraceLoaded        bool               `json:"donor_trace_loaded,omitempty"`
 	DonorRemoteCacheLoaded  bool               `json:"donor_remote_cache_loaded,omitempty"`
 	DonorMayHaveSilentSorry bool               `json:"donor_may_have_silent_sorry,omitempty"`
@@ -424,11 +431,17 @@ func BuildLocalArtsForModule(
 			}
 			iParts = append([]string(nil), art.IRParts[:2]...)
 		}
+		var stubAux []json.RawMessage
+		if st.NeedsData && len(art.StubbedAuxDecls) > 0 {
+			stubAux = append([]json.RawMessage(nil), art.StubbedAuxDecls...)
+		}
 		out = append(out, LocalArtSpec{
 			Module:             m,
 			OleanParts:         oParts,
 			IRParts:            iParts,
 			HasStubbedTheorems: art.HasStubbedTheorems,
+			ImportAll:          st.NeedsData && st.ImportAll,
+			StubbedAuxDecls:    stubAux,
 		})
 	}
 	return out, nil
@@ -585,6 +598,10 @@ func MatchCASArtifact(
 	if len(meta.Diagnostics) > 0 {
 		diags = append([]CachedModuleDiag(nil), meta.Diagnostics...)
 	}
+	var stubAux []json.RawMessage
+	if len(meta.StubbedAuxDecls) > 0 {
+		stubAux = append([]json.RawMessage(nil), meta.StubbedAuxDecls...)
+	}
 	return ResolvedModuleArtifact{
 		Module:               pm.Module,
 		IsModule:             pm.Header.IsModule,
@@ -602,6 +619,8 @@ func MatchCASArtifact(
 		Unstubbed:            meta.Unstubbed,
 		BackendCompiled:      meta.BackendCompiled,
 		HasStubbedTheorems:   meta.HasStubbedTheorems,
+		StubbedAuxTracked:    meta.StubbedAuxTracked,
+		StubbedAuxDecls:      stubAux,
 		SorryCount:           meta.SorryCount,
 		SorryDecls:           sorryDecls,
 		WarningCount:         meta.WarningCount,
@@ -647,12 +666,67 @@ func metaMatchesModule(meta *FastModuleMeta, pm *PlannedModule, resolved map[str
 	if pm.RequireUnstubbed && (!meta.Unstubbed || meta.HasStubbedTheorems) {
 		return false
 	}
+	if meta.HasStubbedTheorems && !meta.StubbedAuxTracked {
+		return false
+	}
+	if hasStubbedAuxConflict(pm, resolved) {
+		return false
+	}
 	if meta.TrackedInputsDigest != pm.TrackedInputsDigest ||
 		!trackedAssetsEqual(meta.TrackedAssets, pm.TrackedAssets) ||
 		!trackedEnvVarsEqual(meta.TrackedEnvVars, pm.TrackedEnvVars) {
 		return false
 	}
 	return meta.OleanExportHash != "" && meta.AxiomDigest != ""
+}
+
+type stubbedAuxSummary struct {
+	Name       json.RawMessage `json:"n"`
+	Levels     json.RawMessage `json:"l"`
+	TypeHex    string          `json:"t"`
+	IsTheorem  bool            `json:"th"`
+	IsExported bool            `json:"ex"`
+}
+
+func hasStubbedAuxConflict(pm *PlannedModule, resolved map[string]ResolvedModuleArtifact) bool {
+	if pm == nil || len(pm.TransitiveDeps) < 2 {
+		return false
+	}
+	type seenEntry struct {
+		mod string
+		aux stubbedAuxSummary
+	}
+	var seen map[string]seenEntry
+	for _, td := range pm.TransitiveDeps {
+		art, ok := resolved[td]
+		if !ok || len(art.StubbedAuxDecls) == 0 {
+			continue
+		}
+		impAll := !pm.Header.IsModule || pm.PrivateExportDeps[td]
+		for _, raw := range art.StubbedAuxDecls {
+			var aux stubbedAuxSummary
+			if err := json.Unmarshal(raw, &aux); err != nil {
+				return true
+			}
+			if pm.Header.IsModule && !impAll && !aux.IsExported {
+				continue
+			}
+			key := string(bytes.TrimSpace(aux.Name))
+			if seen == nil {
+				seen = make(map[string]seenEntry)
+			}
+			if prev, dup := seen[key]; dup && prev.mod != td {
+				if !aux.IsTheorem || !prev.aux.IsTheorem ||
+					aux.TypeHex != prev.aux.TypeHex ||
+					!bytes.Equal(bytes.TrimSpace(aux.Levels), bytes.TrimSpace(prev.aux.Levels)) {
+					return true
+				}
+			} else if !dup {
+				seen[key] = seenEntry{mod: td, aux: aux}
+			}
+		}
+	}
+	return false
 }
 
 func trackedAssetsEqual(a, b map[string]TrackedAssetStamp) bool {
