@@ -46,6 +46,14 @@ func TestEmbeddedWorkerSourcesAndKey(t *testing.T) {
 		t.Fatal("Worker/Main.lean must support --proof-cache-rpc")
 	}
 
+	auditSrc, err := embeddedWorkerFS.ReadFile("src/Worker/LinterAudit.lean")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(auditSrc), "verifyAuditedHeaderStatefulOnly") {
+		t.Fatal("Worker/LinterAudit.lean must define verifyAuditedHeaderStatefulOnly")
+	}
+
 	tcA := toolchain.Toolchain{
 		RawID:     "leanprover/lean4:v4.36.0-rc2",
 		Sanitized: "leanprover--lean4---v4.36.0-rc2",

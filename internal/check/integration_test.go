@@ -536,6 +536,219 @@ func TestRealLeanEndToEnd(t *testing.T) {
 		}
 	})
 
+	t.Run("stateful_linter_header_pigeonhole_and_fail_closed", func(t *testing.T) {
+		compileExternalMod := func(projDir, pkgDirName, relSrc, src string) {
+			t.Helper()
+			pkgRoot := filepath.Join(projDir, ".lake", "packages", pkgDirName)
+			srcPath := filepath.Join(pkgRoot, filepath.FromSlash(relSrc))
+			libRoot := filepath.Join(pkgRoot, ".lake", "build", "lib", "lean")
+			oleanPath := filepath.Join(libRoot, filepath.FromSlash(strings.TrimSuffix(relSrc, ".lean")+".olean"))
+			if err := os.MkdirAll(filepath.Dir(srcPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Dir(oleanPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(tc.Sysroot.BinLean(), "-R", pkgRoot, "-o", oleanPath, srcPath)
+			cmd.Dir = pkgRoot
+			cmd.Env = toolchain.StripUnsafeToolchainEnv(os.Environ(), nil)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("compile external %s failed: %v\n%s", relSrc, err, string(out))
+			}
+		}
+
+		headerMod := strings.Join([]string{
+			"module",
+			"public meta import Lean",
+			"meta section",
+			"open Lean Elab Command",
+			"namespace Mathlib.Linter.Style.Header",
+			"def headerLinter (stx : Syntax) : CommandElabM Unit := do",
+			"  if !stx.isOfKind ``Parser.Command.moduleDoc then",
+			"    logWarningAt stx \"synthetic header warning\"",
+			"initialize",
+			"  _ ← registerStatefulLinter (τ := Unit) (init := true) (post := fun stx atStart _ _ _ => do",
+			"    if !atStart then",
+			"      return false",
+			"    if stx.isOfKind ``Parser.Command.set_option then",
+			"      return true",
+			"    headerLinter stx",
+			"    return false)",
+			"end Mathlib.Linter.Style.Header",
+			"",
+		}, "\n")
+		extraMod := strings.Join([]string{
+			"module",
+			"public meta import Lean",
+			"meta section",
+			"open Lean Elab Command",
+			"namespace ExtraPkg.ExtraStateful",
+			"initialize",
+			"  _ ← registerStatefulLinter (τ := Unit) (init := (0 : Nat)) (post := fun _ n _ _ _ => pure (n + 1))",
+			"end ExtraPkg.ExtraStateful",
+			"",
+		}, "\n")
+		manifest := `{"name":"sample","lakeDir":".lake","packagesDir":".lake/packages","packages":[{"name":"mathlib","rev":"test-hdr-1","type":"git","url":"https://example.invalid/mathlib"},{"name":"extrapkg","rev":"test-ext-1","type":"git","url":"https://example.invalid/extrapkg"}]}`
+		baseBody := "theorem t1 : True := trivial\ntheorem t2 : 1 + 1 = 2 := rfl\ntheorem t3 : 2 + 2 = 4 := rfl\n"
+		proj := makeRealLeanProject(t, "stateful-header", map[string]string{
+			"lake-manifest.json":     manifest,
+			"Sample/UseHeader.lean":  "import Mathlib.Tactic.Linter.Header\n" + baseBody,
+			"Sample/UseBoth.lean":    "import Mathlib.Tactic.Linter.Header\nimport ExtraPkg.ExtraStateful\n" + baseBody,
+			"Sample/UseUnknown.lean": "import ExtraPkg.ExtraStateful\n" + baseBody,
+		})
+		compileExternalMod(proj, "mathlib", "Mathlib/Tactic/Linter/Header.lean", headerMod)
+		compileExternalMod(proj, "extrapkg", "ExtraPkg/ExtraStateful.lean", extraMod)
+
+		cacheDir := filepath.Join(t.TempDir(), "cache")
+		cfg := abstract.Config{ProjectDir: abstract.DirPath(proj), CacheDir: abstract.DirPath(cacheDir)}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+
+		// 1. Audited Mathlib.Tactic.Linter.Header alone: preserves headerLinter warning on cmd 1
+		//    and reuses cached proofs for theorems t2 & t3 after appending t4.
+		r1 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/UseHeader.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !r1.Passed || r1.Failure != nil {
+			t.Fatalf("UseHeader run 1 failed: %+v", r1)
+		}
+		m1 := findModuleResult(t, r1, "Sample.UseHeader")
+		hasHeaderWarn := func(m abstract.ModuleResult) bool {
+			for _, d := range m.Diagnostics {
+				if d.Severity == abstract.SeverityWarning && strings.Contains(d.Message, "synthetic header warning") {
+					return true
+				}
+			}
+			return false
+		}
+		if !hasHeaderWarn(m1) {
+			t.Fatalf("UseHeader run 1 missing header warning: %+v", m1.Diagnostics)
+		}
+
+		useHeaderPath := filepath.Join(proj, "Sample", "UseHeader.lean")
+		time.Sleep(15 * time.Millisecond)
+		if err := os.WriteFile(useHeaderPath, []byte("import Mathlib.Tactic.Linter.Header\n"+baseBody+"theorem t4 : 3 + 3 = 6 := rfl\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r2 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/UseHeader.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !r2.Passed || r2.Failure != nil {
+			t.Fatalf("UseHeader run 2 failed: %+v", r2)
+		}
+		m2 := findModuleResult(t, r2, "Sample.UseHeader")
+		if !hasHeaderWarn(m2) {
+			t.Fatalf("UseHeader run 2 lost header warning on first post-header cmd: %+v", m2.Diagnostics)
+		}
+		if m2.TheoremsReused < 2 {
+			t.Fatalf("UseHeader run 2 expected TheoremsReused >= 2 with audited Header stateful linter, got %+v", m2)
+		}
+
+		// Under the module system, ordinary imports hide the private initializer.
+		// Preserve the warning on the first command and reuse later proofs.
+		const moduleHeader = "module\nimport Mathlib.Tactic.Linter.Header\n"
+		for i, suffix := range []string{"", "theorem t4 : 3 + 3 = 6 := rfl\n"} {
+			if err := os.WriteFile(useHeaderPath, []byte(moduleHeader+baseBody+suffix), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			r := Check(ctx, cfg, abstract.CheckRequest{
+				Targets:         []abstract.FilePath{"Sample/UseHeader.lean"},
+				SkipReverseDeps: true,
+			}, withWorkerBinary(workerBin))
+			if !r.Passed || r.Failure != nil {
+				t.Fatalf("module import run %d failed: %+v", i, r)
+			}
+			m := findModuleResult(t, r, "Sample.UseHeader")
+			if !hasHeaderWarn(m) || (i == 1 && m.TheoremsReused < 2) {
+				t.Fatalf("module import run %d expected header warning and reuse on edit: %+v", i, m)
+			}
+		}
+
+		// 2. Audited Header + a second unknown stateful linter (count == 2), or unknown alone:
+		//    MUST fail closed (0 reused).
+		for _, tcCase := range []struct {
+			name   string
+			rel    string
+			mod    abstract.ModuleName
+			header string
+		}{
+			{"header_plus_unknown", "Sample/UseBoth.lean", "Sample.UseBoth", "import Mathlib.Tactic.Linter.Header\nimport ExtraPkg.ExtraStateful\n"},
+			{"unknown_only", "Sample/UseUnknown.lean", "Sample.UseUnknown", "import ExtraPkg.ExtraStateful\n"},
+		} {
+			c1 := Check(ctx, cfg, abstract.CheckRequest{
+				Targets:         []abstract.FilePath{abstract.FilePath(tcCase.rel)},
+				SkipReverseDeps: true,
+			}, withWorkerBinary(workerBin))
+			if !c1.Passed || c1.Failure != nil {
+				t.Fatalf("%s run 1 failed: %+v", tcCase.name, c1)
+			}
+			time.Sleep(15 * time.Millisecond)
+			if err := os.WriteFile(filepath.Join(proj, filepath.FromSlash(tcCase.rel)), []byte(tcCase.header+baseBody+"theorem t4 : 3 + 3 = 6 := rfl\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			c2 := Check(ctx, cfg, abstract.CheckRequest{
+				Targets:         []abstract.FilePath{abstract.FilePath(tcCase.rel)},
+				SkipReverseDeps: true,
+			}, withWorkerBinary(workerBin))
+			if !c2.Passed || c2.Failure != nil {
+				t.Fatalf("%s run 2 failed: %+v", tcCase.name, c2)
+			}
+			mc2 := findModuleResult(t, c2, tcCase.mod)
+			if mc2.TheoremsReused != 0 {
+				t.Fatalf("%s MUST fail closed with TheoremsReused=0, got %+v", tcCase.name, mc2)
+			}
+		}
+
+		// 3. Spoofed Mathlib.Tactic.Linter.Header with non-Bool state: MUST fail closed (0 reused).
+		spoofHeader := strings.Join([]string{
+			"module",
+			"public meta import Lean",
+			"meta section",
+			"open Lean Elab Command",
+			"namespace Mathlib.Linter.Style.Header",
+			"def headerLinter (_ : Syntax) : CommandElabM Unit := pure ()",
+			"initialize",
+			"  _ ← registerStatefulLinter (τ := Unit) (init := (0 : Nat)) (post := fun stx n _ _ _ => do headerLinter stx; pure (n + 1))",
+			"end Mathlib.Linter.Style.Header",
+			"",
+		}, "\n")
+		spoofManifest := `{"name":"sample","lakeDir":".lake","packagesDir":".lake/packages","packages":[{"name":"mathlib","rev":"test-spoof-1","type":"git","url":"https://example.invalid/mathlib"}]}`
+		spoofProj := makeRealLeanProject(t, "spoof-header", map[string]string{
+			"lake-manifest.json":   spoofManifest,
+			"Sample/UseSpoof.lean": moduleHeader + baseBody,
+		})
+		compileExternalMod(spoofProj, "mathlib", "Mathlib/Tactic/Linter/Header.lean", spoofHeader)
+		spoofCache := filepath.Join(t.TempDir(), "spoof-cache")
+		spoofCfg := abstract.Config{ProjectDir: abstract.DirPath(spoofProj), CacheDir: abstract.DirPath(spoofCache)}
+		s1 := Check(ctx, spoofCfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/UseSpoof.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !s1.Passed || s1.Failure != nil {
+			t.Fatalf("spoof run 1 failed: %+v", s1)
+		}
+		time.Sleep(15 * time.Millisecond)
+		if err := os.WriteFile(filepath.Join(spoofProj, "Sample", "UseSpoof.lean"), []byte(moduleHeader+baseBody+"theorem t4 : 3 + 3 = 6 := rfl\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		s2 := Check(ctx, spoofCfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/UseSpoof.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !s2.Passed || s2.Failure != nil {
+			t.Fatalf("spoof run 2 failed: %+v", s2)
+		}
+		ms2 := findModuleResult(t, s2, "Sample.UseSpoof")
+		if ms2.TheoremsReused != 0 {
+			t.Fatalf("spoofed Header stateful linter MUST fail closed with TheoremsReused=0, got %+v", ms2)
+		}
+	})
+
 	if live := countLiveWorkerProcesses(t, workerBin); live != 0 {
 		t.Fatalf("leaked %d lean-fast-worker processes at end of integration suite", live)
 	}

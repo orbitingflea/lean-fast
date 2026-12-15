@@ -173,6 +173,7 @@ private def linterBaseline (warm : WarmState) : LinterBaseline :=
     coreCmdLinters := warm.coreCmdLinters
     initCmdLinters := warm.initCmdLinters
     initStatefulCount := warm.initStatefulCount
+    auditedHeaderStatefulOnly := warm.auditedHeaderStatefulOnly
     initModLinters := warm.initModLinters
   }
 
@@ -710,6 +711,7 @@ private def runInit (j : Json) : IO (Option WarmState × Json) := do
     -- `checkDeprecatedImports` against the real `HeaderSyntax` and resolved `exploreOpts`.
     let coreCmdLinters : NameSet :=
       (← Command.lintersRef.get).foldl (fun s l => s.insert (canonicalLinterName l.name)) {}
+    let preHeaderStatefulCount := (← Command.statefulLintersRef.get).size
     let preOptDecls ← getOptionDecls
     let (preOpts, _) := resolveSemanticOpts preOptDecls true Options.empty rawSemOpts
     let initOpts := preOpts.setBool `linter.deprecated.module false
@@ -733,6 +735,8 @@ private def runInit (j : Json) : IO (Option WarmState × Json) := do
     let initCmdLinters : NameSet :=
       (← Command.lintersRef.get).foldl (fun s l => s.insert (canonicalLinterName l.name)) {}
     let initStatefulCount := (← Command.statefulLintersRef.get).size
+    let auditedHeaderStatefulOnly ←
+      verifyAuditedHeaderStatefulOnly baseEnv artsMap preHeaderStatefulCount initStatefulCount
     let initModLinters : NameSet :=
       (← Command.moduleLintersRef.get).foldl (fun s m => s.insert m.name) {}
     let optDecls ← getOptionDecls
@@ -753,6 +757,7 @@ private def runInit (j : Json) : IO (Option WarmState × Json) := do
       coreCmdLinters := coreCmdLinters
       initCmdLinters := initCmdLinters
       initStatefulCount := initStatefulCount
+      auditedHeaderStatefulOnly := auditedHeaderStatefulOnly
       initModLinters := initModLinters
     }
     return (some warm, Json.mkObj [

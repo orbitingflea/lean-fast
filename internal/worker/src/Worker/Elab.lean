@@ -880,10 +880,11 @@ structure WarmState where
   resolvedSemOpts   : Options
   semOptErrors      : Array String
   stubSuppress      : Array (Name × DataValue)
-  coreCmdLinters    : NameSet
-  initCmdLinters    : NameSet
-  initStatefulCount : Nat
-  initModLinters    : NameSet
+  coreCmdLinters            : NameSet
+  initCmdLinters            : NameSet
+  initStatefulCount         : Nat
+  auditedHeaderStatefulOnly : Bool := false
+  initModLinters            : NameSet
 
 
 structure DeferredMiss where
