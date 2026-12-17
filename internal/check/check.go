@@ -906,9 +906,10 @@ func (w *waveExecContext) executePlan(
 			if !depsOK {
 				allOK = false
 				mods = append(mods, abstract.ModuleResult{
-					Module: abstract.ModuleName(pm.Module),
-					File:   abstract.FilePath(dispFile),
-					Passed: false,
+					Module:  abstract.ModuleName(pm.Module),
+					File:    abstract.FilePath(dispFile),
+					Passed:  false,
+					Skipped: true,
 					Diagnostics: []abstract.Diagnostic{{
 						File:     abstract.FilePath(dispFile),
 						Line:     1,

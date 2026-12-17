@@ -193,8 +193,12 @@ func writeCheckJSON(w io.Writer, res abstract.CheckResult) {
 }
 
 func writeCheckHuman(stdout, stderr io.Writer, res abstract.CheckResult) {
-	var hits, failed, reused, total int
+	var hits, failed, skipped, reused, total int
 	for _, m := range res.Modules {
+		if m.Skipped {
+			skipped++
+			continue
+		}
 		if m.ModuleCacheHit {
 			hits++
 		}
@@ -216,6 +220,9 @@ func writeCheckHuman(stdout, stderr io.Writer, res abstract.CheckResult) {
 			"lean-fast: warning: %d cache entry(s) evicted within 24h; max_cache_disk_mib in host.json may be too small\n",
 			res.EvictedUnder24h)
 	}
+	if skipped > 0 {
+		_, _ = fmt.Fprintf(stderr, "lean-fast: skipped %d module(s) because an upstream dependency failed\n", skipped)
+	}
 	if res.Failure != nil {
 		_, _ = fmt.Fprintf(stderr, "lean-fast: check failed [%s]: %s\n", res.Failure.Kind, res.Failure.Message)
 		return
@@ -226,7 +233,7 @@ func writeCheckHuman(stdout, stderr io.Writer, res abstract.CheckResult) {
 			len(res.Modules), hits, reused, total, elapsed)
 		return
 	}
-	_, _ = fmt.Fprintf(stderr, "fail: %d/%d module(s) failed (%s)\n", failed, len(res.Modules), elapsed)
+	_, _ = fmt.Fprintf(stderr, "fail: %d/%d module(s) failed (%s)\n", failed, len(res.Modules)-skipped, elapsed)
 }
 
 func writeExecJSON(w io.Writer, res abstract.ExecResult) {
