@@ -639,10 +639,17 @@ type externalModuleRecord struct {
 }
 
 type cachedSeedDigest struct {
-	digest       Hash256
-	skipped      []string
-	visited      map[string]struct{}
-	visitedRoots map[string]bool
+	digest  Hash256
+	skipped []string
+}
+
+func containsString(xs []string, target string) bool {
+	for _, x := range xs {
+		if x == target {
+			return true
+		}
+	}
+	return false
 }
 
 func moduleFirstSegment(mod string) string {
@@ -660,7 +667,7 @@ func moduleFirstSegment(mod string) string {
 	return segs[0]
 }
 
-func (e *cachedSeedDigest) matches(localMods map[string]bool) bool {
+func (c *externalImportCache) matchesSeedDigest(e *cachedSeedDigest, localMods map[string]bool) bool {
 	for _, m := range e.skipped {
 		if !localMods[m] {
 			return false
@@ -669,32 +676,23 @@ func (e *cachedSeedDigest) matches(localMods map[string]bool) bool {
 	if len(localMods) == 0 {
 		return true
 	}
-	if len(localMods) <= len(e.visited) {
-		lastMissRoot := ""
-		for m, ok := range localMods {
-			if !ok {
-				continue
-			}
-			// Fast prefix check when the previous local module's top-level root missed visitedRoots.
-			if lastMissRoot != "" && len(m) > len(lastMissRoot) && m[len(lastMissRoot)] == '.' && m[:len(lastMissRoot)] == lastMissRoot {
-				continue
-			}
-			root := moduleFirstSegment(m)
-			if !e.visitedRoots[root] {
-				if strings.IndexByte(root, 0xc2) < 0 {
-					lastMissRoot = root
-				}
-				continue
-			}
-			if _, hit := e.visited[m]; hit {
-				return false
-			}
+	lastMissRoot := ""
+	for m, ok := range localMods {
+		if !ok {
+			continue
 		}
-	} else {
-		for m := range e.visited {
-			if localMods[m] {
-				return false
+		if lastMissRoot != "" && len(m) > len(lastMissRoot) && m[len(lastMissRoot)] == '.' && m[:len(lastMissRoot)] == lastMissRoot {
+			continue
+		}
+		root := moduleFirstSegment(m)
+		if !c.seenRoots[root] {
+			if strings.IndexByte(root, 0xc2) < 0 {
+				lastMissRoot = root
 			}
+			continue
+		}
+		if _, hit := c.mods[m]; hit && !containsString(e.skipped, m) {
+			return false
 		}
 	}
 	return true
@@ -722,6 +720,7 @@ type externalImportCache struct {
 	dirEnts   map[string]map[string]struct{}
 
 	mods          map[string]externalModuleRecord
+	seenRoots     map[string]bool
 	natLibs       map[string][]externalPartHash
 	fullTree      map[string]Hash256
 	nativeErr     map[string]error
@@ -846,6 +845,7 @@ func newExternalImportCache(
 		srcRootsBy:      srcRootsBy,
 		dirEnts:         dirEnts,
 		mods:            make(map[string]externalModuleRecord),
+		seenRoots:       make(map[string]bool, 16),
 		natLibs:         make(map[string][]externalPartHash),
 		fullTree:        make(map[string]Hash256),
 		nativeErr:       make(map[string]error),
@@ -1236,7 +1236,7 @@ func (c *externalImportCache) computeDigest(tc Toolchain, seedModules []string, 
 	cacheKey := c.seedCacheKey(tc, seedModules, localMods)
 	if entries := c.digestBySeeds[cacheKey]; len(entries) > 0 {
 		for i := range entries {
-			if entries[i].matches(localMods) {
+			if c.matchesSeedDigest(&entries[i], localMods) {
 				return entries[i].digest, nil
 			}
 		}
@@ -1463,17 +1463,14 @@ func (c *externalImportCache) computeDigestUncached(
 				return Hash256{}, cachedSeedDigest{}, resErrs[i]
 			}
 			c.mods[pm.mod] = resolved[i]
+			c.seenRoots[moduleFirstSegment(pm.mod)] = true
 			recordVisited(pm.mod, resolved[i])
 		}
 	}
 
 	names := make([]string, 0, len(visited))
-	visitedSet := make(map[string]struct{}, len(visited))
-	visitedRoots := make(map[string]bool, 8)
 	for m := range visited {
 		names = append(names, m)
-		visitedSet[m] = struct{}{}
-		visitedRoots[moduleFirstSegment(m)] = true
 	}
 	sort.Strings(names)
 
@@ -1536,10 +1533,8 @@ func (c *externalImportCache) computeDigestUncached(
 	var out Hash256
 	copy(out[:], h.Sum(nil))
 	entry := cachedSeedDigest{
-		digest:       out,
-		skipped:      skipped,
-		visited:      visitedSet,
-		visitedRoots: visitedRoots,
+		digest:  out,
+		skipped: skipped,
 	}
 	return out, entry, nil
 }
