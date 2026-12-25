@@ -23,7 +23,7 @@ sources:
     title: Theorem stub hashing and invalidation (lines 354-356)
   - id: check-tests
     resource: ../internal/check/integration_test.go
-    title: Stub invalidation and no-pollution tests (lines 252, 417, 465; see also export_test.go:904)
+    title: Theorem reuse, proof-edit isolation, and no-pollution tests (lines 252, 417, 465; see also export_test.go:904)
   - id: olean-imports
     resource: ../internal/workspace/olean_imports.go
     title: Transitive .olean v2 header import parsing and readOleanImportsWithCache (line 73)
@@ -41,19 +41,14 @@ whole-file elaboration costs on every small edit and copies large
 `.lake/packages` trees unless artifacts are shared read-only. Probing Lean 4
 established four structural constraints that shape `lean-fast`:
 
-1. Retaining incremental LSP snapshot trees keeps private anonymous RAM pinned.
-   Running with `snap? := none` and draining `Command.State.snapshotTasks`
-   captures async proof diagnostics without retaining snapshot trees.[^worker-elab]
+1. Running with `snap? := none` and draining `Command.State.snapshotTasks`
+   captures async proof diagnostics without retaining incremental LSP snapshot
+   trees.[^worker-elab]
 2. Loading any `.olean` twice in one OS process collides on its hashed `mmap`
-   `base_addr` and triggers a large heap relocation fallback.[^worker-main][^lean4-module-cpp]
-3. Cached theorem stubbing must stay invariant under blank-line shifts above a
-   theorem while invalidating on any referenced or transitive `def` body edit,
-   theorem statement edit, physical-line docstring/comment/indentation edit
-   inside the theorem span, `@[simp]` or `instance` change, implicit `@[defeq]`
-   change on `:= rfl` theorems, section `variable` change, identifier
-   shadowing, or `module` visibility change. Stub replay must relocate cached
-   compiler and linter warnings and track kernel `sorryAx` dependencies even
-   when `warn.sorry` is suppressed.[^worker-hashing][^check-tests]
+   `base_addr` and triggers a heap relocation fallback.[^worker-main][^lean4-module-cpp]
+3. Cached theorem stubbing hashes theorem statements, referenced definitions,
+   and implicit `@[defeq]` / `:= rfl` dependencies[^worker-hashing] so proof-only
+   edits reuse unchanged theorems without rippling to reverse dependencies.[^check-tests]
 4. Verification artifacts containing temporary theorem stubs must never enter
    `<repo>/.lake/build` or mutate a shared dependency checkout.[^check-tests]
 
