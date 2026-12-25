@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -165,5 +166,431 @@ func TestSweepDeadWorktreesSkipsLivePIDTempDirs(t *testing.T) {
 		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("live PID temp dir %s past max age was not removed: err=%v", dir, err)
 		}
+	}
+}
+
+func TestOldestCandidatesBatchUsesLRUIndexes(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	rows, err := s.readDB.Query("EXPLAIN QUERY PLAN "+oldestCandidatesQuery, evictTxBatchLimit)
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var details []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		details = append(details, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(details, "\n")
+	if !strings.Contains(joined, "USING INDEX idx_modules_lru") {
+		t.Fatalf("batch query plan does not use idx_modules_lru:\n%s", joined)
+	}
+	if !strings.Contains(joined, "USING INDEX idx_proofs_lru") {
+		t.Fatalf("batch query plan does not use idx_proofs_lru:\n%s", joined)
+	}
+	if n := strings.Count(joined, "TEMP B-TREE"); n > 1 {
+		t.Fatalf("expected at most 1 outer temp B-tree, got %d:\n%s", n, joined)
+	}
+}
+
+func TestEnforceBudgetBatchedMixedLRUOrderAnd24hCounters(t *testing.T) {
+	ctx := context.Background()
+	const nowUnix = int64(20_000_000)
+	const day = int64(86400)
+	clk := newFakeClock(nowUnix)
+
+	s, err := Open(t.TempDir(), WithNow(clk.Now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	// Seed 360 interleaved modules and proofs (> evictTxBatchLimit=256) spanning
+	// >24h old, exact 24h boundary, <24h recent, and future clock skew.
+	type seededItem struct {
+		kind     string
+		key      string
+		under24h bool
+	}
+	const total = 360
+	items := make([]seededItem, 0, total)
+	for i := 0; i < total; i++ {
+		var ts int64
+		switch {
+		case i < 120:
+			ts = nowUnix - day - 3600 + int64(i) // strictly >24h old
+		case i == 120:
+			ts = nowUnix - day // exact 24h boundary: NOT under 24h
+		case i < total-10:
+			ts = nowUnix - day + 1 + int64(i-121) // strictly <24h
+		default:
+			ts = nowUnix + 100 + int64(i) // future clock skew -> clamped to 0 (<24h)
+		}
+		clk.Set(ts)
+		under := (nowUnix - ts) < day
+		if i%2 == 0 {
+			key := fmt.Sprintf("m-%04d", i)
+			rel := fmt.Sprintf("%02x/%s", i%16, key)
+			alloc := writeModuleBundle(t, s, rel, uint64(i+1), 8*1024)
+			if err := s.RegisterModule(ctx, key, rel, alloc); err != nil {
+				t.Fatal(err)
+			}
+			items = append(items, seededItem{kind: "module", key: key, under24h: under})
+		} else {
+			key := fmt.Sprintf("p-%04d", i)
+			if err := s.PutProof(ctx, key, makeBlob(uint64(i+1), 8*1024)); err != nil {
+				t.Fatal(err)
+			}
+			items = append(items, seededItem{kind: "proof", key: key, under24h: under})
+		}
+	}
+	if err := s.walCheckpointTruncate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := s.liveDiskBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Evict roughly 80% (~290+ entries, crossing multiple batches).
+	budget := before / 5
+	rep, err := s.EnforceBudget(ctx, budget, time.Unix(nowUnix, 0).UTC())
+	if err != nil {
+		t.Fatalf("EnforceBudget: %v", err)
+	}
+	if rep.DiskBytesAfter > budget {
+		t.Fatalf("DiskBytesAfter = %d, want <= %d", rep.DiskBytesAfter, budget)
+	}
+	if rep.EvictedCount <= evictTxBatchLimit {
+		t.Fatalf("expected multi-batch eviction (> %d), got %d", evictTxBatchLimit, rep.EvictedCount)
+	}
+
+	var wantMods, wantProofs, wantUnder24h int
+	for i, it := range items {
+		evicted := i < rep.EvictedCount
+		if evicted {
+			if it.kind == "module" {
+				wantMods++
+			} else {
+				wantProofs++
+			}
+			if it.under24h {
+				wantUnder24h++
+			}
+		}
+		if it.kind == "module" {
+			ok, err := s.HasModule(ctx, it.key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok == evicted {
+				t.Fatalf("LRU order violation at index %d (%s): has=%v wantEvicted=%v", i, it.key, ok, evicted)
+			}
+		} else {
+			_, hit, err := s.GetProof(ctx, it.key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hit == evicted {
+				t.Fatalf("LRU order violation at index %d (%s): hit=%v wantEvicted=%v", i, it.key, hit, evicted)
+			}
+		}
+	}
+	if rep.EvictedModules != wantMods || rep.EvictedProofs != wantProofs || rep.EvictedUnder24h != wantUnder24h {
+		t.Fatalf("counts = (mods=%d proofs=%d under24h=%d), want (%d, %d, %d)",
+			rep.EvictedModules, rep.EvictedProofs, rep.EvictedUnder24h, wantMods, wantProofs, wantUnder24h)
+	}
+	st, err := s.Stats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.EvictedTotal != rep.EvictedCount || st.EvictedUnder24h != wantUnder24h {
+		t.Fatalf("persisted stats = (%d, %d), want (%d, %d)", st.EvictedTotal, st.EvictedUnder24h, rep.EvictedCount, wantUnder24h)
+	}
+}
+
+func TestEnforceBudgetBatchHardlinkedInodesConverge(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX hardlinks require Unix")
+	}
+	ctx := context.Background()
+	clk := newFakeClock(30_000_000)
+	s, err := Open(t.TempDir(), WithNow(clk.Now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	// 12 oldest modules all hardlinked to one 128 KiB inode, followed by 2 newer
+	// independent 128 KiB modules. Unlinking the first 11 modules frees 0 bytes;
+	// only removing the 12th actually frees the shared inode.
+	var firstFile string
+	for i := 0; i < 12; i++ {
+		clk.Advance(time.Minute)
+		rel := fmt.Sprintf("shared/m%02d", i)
+		dir, err := s.ModuleDir(rel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(dir, "shared.olean")
+		if i == 0 {
+			if err := os.WriteFile(dst, makeBlob(77, 128*1024), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			firstFile = dst
+		} else {
+			if err := os.Link(firstFile, dst); err != nil {
+				t.Fatal(err)
+			}
+		}
+		alloc, err := ComputeAllocBytes(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.RegisterModule(ctx, fmt.Sprintf("hl-%02d", i), rel, alloc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		clk.Advance(time.Minute)
+		rel := fmt.Sprintf("uniq/u%02d", i)
+		alloc := writeModuleBundle(t, s, rel, uint64(200+i), 128*1024)
+		if err := s.RegisterModule(ctx, fmt.Sprintf("uniq-%02d", i), rel, alloc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.walCheckpointTruncate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := s.liveDiskBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Budget drops just the one 128 KiB shared inode while keeping both uniq modules.
+	budget := before - 64*1024
+	rep, err := s.EnforceBudget(ctx, budget, clk.Now())
+	if err != nil {
+		t.Fatalf("EnforceBudget: %v", err)
+	}
+	if rep.DiskBytesAfter > budget {
+		t.Fatalf("DiskBytesAfter = %d > budget %d", rep.DiskBytesAfter, budget)
+	}
+	if rep.EvictedModules != 12 {
+		t.Fatalf("EvictedModules = %d, want 12 (all shared links, 0 uniq overshoot)", rep.EvictedModules)
+	}
+	for i := 0; i < 2; i++ {
+		if ok, err := s.HasModule(ctx, fmt.Sprintf("uniq-%02d", i)); err != nil || !ok {
+			t.Fatalf("uniq-%02d was over-evicted: ok=%v err=%v", i, ok, err)
+		}
+	}
+}
+
+func TestEnforceBudgetBatchOverlappingRelDirsAndRollback(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock(40_000_000)
+	s, err := Open(t.TempDir(), WithNow(clk.Now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	// 1. Duplicate rel_dir pair: both evicted in one batch -> dir removed.
+	dupAlloc := writeModuleBundle(t, s, "dup/mod", 1, 32*1024)
+	if err := s.RegisterModule(ctx, "dup-1", "dup/mod", dupAlloc); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Minute)
+	if err := s.RegisterModule(ctx, "dup-2", "dup/mod", dupAlloc); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Child older than parent: both evicted in one batch -> whole parent tree removed.
+	clk.Advance(time.Minute)
+	cpParentAlloc := writeModuleBundle(t, s, "cp", 2, 32*1024)
+	cpChildAlloc := writeModuleBundle(t, s, "cp/sub", 3, 32*1024)
+	if err := s.RegisterModule(ctx, "cp-child", "cp/sub", cpChildAlloc); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Minute)
+	if err := s.RegisterModule(ctx, "cp-parent", "cp", cpParentAlloc+cpChildAlloc); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Parent older than surviving child: parent evicted, child kept intact on disk.
+	clk.Advance(time.Minute)
+	pcParentAlloc := writeModuleBundle(t, s, "pc", 4, 32*1024)
+	pcChildAlloc := writeModuleBundle(t, s, "pc/sub", 5, 32*1024)
+	if err := s.RegisterModule(ctx, "pc-parent", "pc", pcParentAlloc+pcChildAlloc); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(10 * time.Minute)
+	if err := s.RegisterModule(ctx, "pc-child", "pc/sub", pcChildAlloc); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.walCheckpointTruncate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Budget keeps pc/sub (and pc's un-removed parent file) while forcing dup-1..pc-parent out.
+	before, err := s.liveDiskBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := before - dupAlloc - cpParentAlloc - cpChildAlloc + 4096
+	rep, err := s.EnforceBudget(ctx, budget, clk.Now())
+	if err != nil {
+		t.Fatalf("EnforceBudget: %v", err)
+	}
+	if rep.DiskBytesAfter > budget {
+		t.Fatalf("DiskBytesAfter = %d > budget %d", rep.DiskBytesAfter, budget)
+	}
+	if _, err := os.Stat(filepath.Join(s.ModulesDir(), "dup", "mod")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("duplicate rel_dir was not removed after both keys evicted: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.ModulesDir(), "cp")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("child-then-parent tree was not removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.ModulesDir(), "pc", "sub", "module.olean")); err != nil {
+		t.Fatalf("surviving child pc/sub lost when parent evicted: %v", err)
+	}
+
+	// 4. Atomic batch rollback: valid candidate followed by tampered rel_dir in
+	//    the same batch must restore the valid candidate's staged directory.
+	clk.Advance(time.Minute)
+	validAlloc := writeModuleBundle(t, s, "rb/valid", 6, 32*1024)
+	if err := s.RegisterModule(ctx, "rb-valid", "rb/valid", validAlloc); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.writeDB.ExecContext(ctx,
+		`INSERT INTO modules (key, rel_dir, alloc_bytes, last_used_unix, created_unix) VALUES (?, ?, ?, ?, ?)`,
+		"rb-bad", "../escape", 32*1024, clk.Now().Unix()+1, clk.Now().Unix()+1,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnforceBudget(ctx, 1, clk.Now()); !errors.Is(err, ErrPathEscape) {
+		t.Fatalf("EnforceBudget with tampered rel_dir err = %v, want ErrPathEscape", err)
+	}
+	if ok, err := s.HasModule(ctx, "rb-valid"); err != nil || !ok {
+		t.Fatalf("rb-valid row was not rolled back: ok=%v err=%v", ok, err)
+	}
+	if _, err := os.Stat(filepath.Join(s.ModulesDir(), "rb", "valid", "module.olean")); err != nil {
+		t.Fatalf("rb-valid staged dir was not restored on batch rollback: %v", err)
+	}
+}
+
+type cancelAfterTrashSeqCtx struct {
+	context.Context
+	cancel    context.CancelFunc
+	store     *Store
+	targetSeq uint64
+}
+
+func (c *cancelAfterTrashSeqCtx) Err() error {
+	if c.store.trashSeq.Load() >= c.targetSeq {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestEnforceBudgetMidEvictionCancelAndRecover(t *testing.T) {
+	base := context.Background()
+	clk := newFakeClock(50_000_000)
+	s, err := Open(t.TempDir(), WithNow(clk.Now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	// Seed 400 modules (> evictTxBatchLimit=256) so Batch 1 commits 256 modules
+	// and Batch 2 cancels mid-batch, exercising both partial-commit reporting and
+	// atomic mid-batch rollback of staged renames.
+	const total = 400
+	var oneAlloc int64
+	for i := 0; i < total; i++ {
+		clk.Advance(time.Second)
+		rel := fmt.Sprintf("%02x/m%04d", i%16, i)
+		alloc := writeModuleBundle(t, s, rel, uint64(i+1), 8*1024)
+		if i == 0 {
+			oneAlloc = alloc
+		}
+		if err := s.RegisterModule(base, fmt.Sprintf("m-%04d", i), rel, alloc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.walCheckpointTruncate(base); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.liveDiskBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := before - 350*oneAlloc
+
+	inner, cancel := context.WithCancel(base)
+	defer cancel()
+	// Cancel after Batch 1 commits (256 staged) and Batch 2 has staged 20 modules.
+	cancelCtx := &cancelAfterTrashSeqCtx{
+		Context:   inner,
+		cancel:    cancel,
+		store:     s,
+		targetSeq: uint64(evictTxBatchLimit + 20),
+	}
+
+	rep1, err1 := s.EnforceBudget(cancelCtx, budget, clk.Now())
+	if !errors.Is(err1, context.Canceled) {
+		t.Fatalf("EnforceBudget err = %v, want context.Canceled", err1)
+	}
+	if rep1.EvictedCount != evictTxBatchLimit {
+		t.Fatalf("partial EvictedCount = %d, want %d (Batch 1 committed, Batch 2 rolled back)", rep1.EvictedCount, evictTxBatchLimit)
+	}
+
+	// Verify no tmp.del.* left behind and every remaining DB row still exists on disk.
+	entries, err := os.ReadDir(s.ModulesDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "tmp.del.") {
+			t.Fatalf("leaked staged dir %q after mid-batch cancellation", e.Name())
+		}
+	}
+	for i := rep1.EvictedCount; i < total; i++ {
+		rel := fmt.Sprintf("%02x/m%04d", i%16, i)
+		if _, err := os.Stat(filepath.Join(s.ModulesDir(), filepath.FromSlash(rel), "module.olean")); err != nil {
+			t.Fatalf("surviving/rolled-back module %s missing on disk: %v", rel, err)
+		}
+	}
+
+	// Recovery pass with fresh context must converge cleanly to <= budget.
+	rep2, err2 := s.EnforceBudget(base, budget, clk.Now())
+	if err2 != nil {
+		t.Fatalf("recovery EnforceBudget: %v", err2)
+	}
+	if rep2.DiskBytesAfter > budget {
+		t.Fatalf("recovery DiskBytesAfter = %d > budget %d", rep2.DiskBytesAfter, budget)
+	}
+	st, err := s.Stats(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.EvictedTotal != rep1.EvictedCount+rep2.EvictedCount {
+		t.Fatalf("persisted EvictedTotal = %d, want %d", st.EvictedTotal, rep1.EvictedCount+rep2.EvictedCount)
 	}
 }
