@@ -83,9 +83,6 @@ type ProjectLayout struct {
 	Libs                 []LibTargetSpec
 	PkgWeakArgOpts       []LeanOption
 	PkgMoreArgOpts       []LeanOption
-	PkgWeakMaxMemoryMB   int64
-	PkgMoreMaxMemoryMB   int64
-	MaxMemoryMB          int64
 	PkgLeanOpts          []LeanOption
 	SemanticOpts         []LeanOption
 	Toolchain            Toolchain
@@ -122,7 +119,6 @@ type ModuleSetupSpec struct {
 	SemanticOpts         []LeanOption `json:"semantic_opts,omitempty"`
 	Dynlibs              []string     `json:"dynlibs,omitempty"`
 	Plugins              []string     `json:"plugins,omitempty"`
-	MaxMemoryMB          int64        `json:"max_memory_mb,omitempty"`
 }
 
 // discoverProject discovers a project workspace using default fail-closed options.
@@ -280,9 +276,6 @@ func discoverProjectWithOptions(ctx context.Context, cacheRoot, worktreeOrFile, 
 		Libs:                 cfg.Libs,
 		PkgWeakArgOpts:       cfg.PkgWeakArgOpts,
 		PkgMoreArgOpts:       cfg.PkgMoreArgOpts,
-		PkgWeakMaxMemoryMB:   cfg.PkgWeakMaxMemoryMB,
-		PkgMoreMaxMemoryMB:   cfg.PkgMoreMaxMemoryMB,
-		MaxMemoryMB:          cfg.PkgMaxMemoryMB,
 		PkgLeanOpts:          cfg.PkgLeanOpts,
 		SemanticOpts:         cfg.SemanticOpts,
 		Toolchain:            tc,
@@ -321,7 +314,6 @@ func (p *ProjectLayout) SetupSpecForFile(absFile string) ModuleSetupSpec {
 			SemanticOpts:         lakefile.FoldLeanOptions(cliOpts, setupOpts),
 			Dynlibs:              mergeCleanStringLists(p.PkgDynlibs, lib.Dynlibs),
 			Plugins:              mergeCleanStringLists(p.PkgPlugins, lib.Plugins),
-			MaxMemoryMB:          lib.MaxMemoryMB,
 		}
 	}
 	bt := lakefile.EffectiveBuildType(p.PkgBuildType, "")
@@ -338,7 +330,6 @@ func (p *ProjectLayout) SetupSpecForFile(absFile string) ModuleSetupSpec {
 		SemanticOpts:         lakefile.FoldLeanOptions(cliOpts, setupOpts),
 		Dynlibs:              mergeCleanStringLists(p.PkgDynlibs),
 		Plugins:              mergeCleanStringLists(p.PkgPlugins),
-		MaxMemoryMB:          p.MaxMemoryMB,
 	}
 }
 

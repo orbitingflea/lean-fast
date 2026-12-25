@@ -2,8 +2,6 @@ package lakefile
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,8 +10,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 
+	"github.com/orbitingflea/lean-fast/internal/leanlex"
 	"github.com/orbitingflea/lean-fast/internal/toml"
 	"github.com/orbitingflea/lean-fast/internal/toolchain"
 )
@@ -28,10 +26,6 @@ type LibTargetSpec struct {
 	WeakArgOpts          []LeanOption `json:"weak_arg_opts,omitempty"`
 	MoreArgOpts          []LeanOption `json:"more_arg_opts,omitempty"`
 	LeanOpts             []LeanOption `json:"lean_opts,omitempty"`
-	SemanticOpts         []LeanOption `json:"semantic_opts,omitempty"`
-	WeakMaxMemoryMB      int64        `json:"weak_max_memory_mb,omitempty"`
-	MoreMaxMemoryMB      int64        `json:"more_max_memory_mb,omitempty"`
-	MaxMemoryMB          int64        `json:"max_memory_mb,omitempty"`
 	BuildType            string       `json:"build_type,omitempty"`
 	PrecompileModules    bool         `json:"precompile_modules,omitempty"`
 	Dynlibs              []string     `json:"dynlibs,omitempty"`
@@ -58,9 +52,6 @@ type Config struct {
 	PkgMoreArgOpts       []LeanOption
 	PkgLeanOpts          []LeanOption
 	SemanticOpts         []LeanOption
-	PkgWeakMaxMemoryMB   int64
-	PkgMoreMaxMemoryMB   int64
-	PkgMaxMemoryMB       int64
 	Libs                 []LibTargetSpec
 }
 
@@ -104,19 +95,6 @@ type EvalHooks struct {
 type LoadOptions struct {
 	ClientEnv map[string]string
 	EvalHooks *EvalHooks
-}
-
-type staticCacheKey struct {
-	path     string
-	kind     string
-	fileHash string
-}
-
-const maxStaticCacheEntries = 512
-
-var staticCache struct {
-	mu sync.Mutex
-	m  map[staticCacheKey]Config
 }
 
 // FindLakeProjectRoot walks upward from startDir looking for `lakefile.lean` (preferred over
@@ -163,13 +141,6 @@ func LoadDeclarative(dir string) (*Config, error) {
 		return nil, errors.New("load lakefile: empty directory path")
 	}
 	cleanDir := filepath.Clean(trimmed)
-	dirInfo, err := os.Stat(cleanDir)
-	if err != nil {
-		return nil, fmt.Errorf("stat lakefile dir %s: %w", cleanDir, err)
-	}
-	if !dirInfo.IsDir() {
-		return nil, fmt.Errorf("lakefile path %s is not a directory", cleanDir)
-	}
 
 	candidates := []struct {
 		name string
@@ -202,26 +173,10 @@ func LoadDeclarative(dir string) (*Config, error) {
 }
 
 func loadStatic(projRoot, lakePath, kind string) (Config, error) {
-	if kind != "lean" && kind != "toml" {
-		return Config{}, fmt.Errorf("unknown lakefile kind %q", kind)
-	}
 	data, err := os.ReadFile(lakePath)
 	if err != nil {
 		return Config{}, err
 	}
-	cachePath := filepath.Clean(lakePath)
-	if absPath, aErr := filepath.Abs(cachePath); aErr == nil {
-		cachePath = absPath
-	}
-	sum := sha256.Sum256(data)
-	key := staticCacheKey{path: cachePath, kind: kind, fileHash: hex.EncodeToString(sum[:])}
-	staticCache.mu.Lock()
-	cached, hit := staticCache.m[key]
-	staticCache.mu.Unlock()
-	if hit {
-		return cloneConfigForRoot(cached, projRoot), nil
-	}
-
 	var cfg Config
 	if kind == "lean" {
 		cfg, err = parseDeclarativeLean(projRoot, data)
@@ -231,14 +186,6 @@ func loadStatic(projRoot, lakePath, kind string) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("parse %s: %w", lakePath, err)
 	}
-	staticCache.mu.Lock()
-	if staticCache.m == nil {
-		staticCache.m = make(map[staticCacheKey]Config)
-	} else if _, exists := staticCache.m[key]; !exists && len(staticCache.m) >= maxStaticCacheEntries {
-		staticCache.m = make(map[staticCacheKey]Config)
-	}
-	staticCache.m[key] = cloneConfigForRoot(cfg, projRoot)
-	staticCache.mu.Unlock()
 	return cfg, nil
 }
 
@@ -301,26 +248,16 @@ func parseTOMLConfig(projRoot string, data []byte) (Config, error) {
 		return Config{}, err
 	}
 	out.DefaultTargets = cleanTargetNames(defTargets)
-	pkgWeakArgs, err := parseTOMLStringArrayField(doc, "weakLeanArgs")
-	if err != nil {
-		return Config{}, err
-	}
-	weakRes, err := extractLeanArgs(pkgWeakArgs, "package.weakLeanArgs")
+	weakRes, err := parseTOMLLeanArgs(doc, "weakLeanArgs", "package.weakLeanArgs")
 	if err != nil {
 		return Config{}, err
 	}
 	out.PkgWeakArgOpts = weakRes.Opts
-	out.PkgWeakMaxMemoryMB = weakRes.MaxMemoryMB
-	pkgMoreArgs, err := parseTOMLStringArrayField(doc, "moreLeanArgs")
-	if err != nil {
-		return Config{}, err
-	}
-	moreRes, err := extractLeanArgs(pkgMoreArgs, "package.moreLeanArgs")
+	moreRes, err := parseTOMLLeanArgs(doc, "moreLeanArgs", "package.moreLeanArgs")
 	if err != nil {
 		return Config{}, err
 	}
 	out.PkgMoreArgOpts = moreRes.Opts
-	out.PkgMoreMaxMemoryMB = moreRes.MaxMemoryMB
 	out.PkgDynlibs = append(weakRes.Dynlibs, moreRes.Dynlibs...)
 	out.PkgPlugins = append(weakRes.Plugins, moreRes.Plugins...)
 	out.PkgLeanOpts, err = parseTOMLLeanOptionsField(doc, "leanOptions")
@@ -363,19 +300,11 @@ func parseTOMLConfig(projRoot string, data []byte) (Config, error) {
 				return Config{}, err
 			}
 			globs := cleanModList(rawGlobs)
-			weakArgs, err := parseTOMLStringArrayField(lm, "weakLeanArgs")
+			weakLibRes, err := parseTOMLLeanArgs(lm, "weakLeanArgs", "lean_lib."+name+".weakLeanArgs")
 			if err != nil {
 				return Config{}, err
 			}
-			weakLibRes, err := extractLeanArgs(weakArgs, "lean_lib."+name+".weakLeanArgs")
-			if err != nil {
-				return Config{}, err
-			}
-			moreArgs, err := parseTOMLStringArrayField(lm, "moreLeanArgs")
-			if err != nil {
-				return Config{}, err
-			}
-			moreLibRes, err := extractLeanArgs(moreArgs, "lean_lib."+name+".moreLeanArgs")
+			moreLibRes, err := parseTOMLLeanArgs(lm, "moreLeanArgs", "lean_lib."+name+".moreLeanArgs")
 			if err != nil {
 				return Config{}, err
 			}
@@ -393,8 +322,6 @@ func parseTOMLConfig(projRoot string, data []byte) (Config, error) {
 				WeakArgOpts:          weakLibRes.Opts,
 				MoreArgOpts:          moreLibRes.Opts,
 				LeanOpts:             libOpts,
-				WeakMaxMemoryMB:      weakLibRes.MaxMemoryMB,
-				MoreMaxMemoryMB:      moreLibRes.MaxMemoryMB,
 				BuildType:            libBT,
 				PrecompileModules:    precompileLib,
 				Dynlibs:              append(weakLibRes.Dynlibs, moreLibRes.Dynlibs...),
@@ -429,19 +356,11 @@ func parseTOMLConfig(projRoot string, data []byte) (Config, error) {
 			if rootMod == "" {
 				rootMod = name
 			}
-			weakArgs, err := parseTOMLStringArrayField(em, "weakLeanArgs")
+			weakExeRes, err := parseTOMLLeanArgs(em, "weakLeanArgs", "lean_exe."+name+".weakLeanArgs")
 			if err != nil {
 				return Config{}, err
 			}
-			weakExeRes, err := extractLeanArgs(weakArgs, "lean_exe."+name+".weakLeanArgs")
-			if err != nil {
-				return Config{}, err
-			}
-			moreArgs, err := parseTOMLStringArrayField(em, "moreLeanArgs")
-			if err != nil {
-				return Config{}, err
-			}
-			moreExeRes, err := extractLeanArgs(moreArgs, "lean_exe."+name+".moreLeanArgs")
+			moreExeRes, err := parseTOMLLeanArgs(em, "moreLeanArgs", "lean_exe."+name+".moreLeanArgs")
 			if err != nil {
 				return Config{}, err
 			}
@@ -458,8 +377,6 @@ func parseTOMLConfig(projRoot string, data []byte) (Config, error) {
 				WeakArgOpts:          weakExeRes.Opts,
 				MoreArgOpts:          moreExeRes.Opts,
 				LeanOpts:             exeOpts,
-				WeakMaxMemoryMB:      weakExeRes.MaxMemoryMB,
-				MoreMaxMemoryMB:      moreExeRes.MaxMemoryMB,
 				BuildType:            exeBT,
 				Dynlibs:              append(weakExeRes.Dynlibs, moreExeRes.Dynlibs...),
 				Plugins:              append(weakExeRes.Plugins, moreExeRes.Plugins...),
@@ -472,6 +389,14 @@ func parseTOMLConfig(projRoot string, data []byte) (Config, error) {
 
 	FinalizeConfig(&out, projRoot)
 	return out, nil
+}
+
+func parseTOMLLeanArgs(m map[string]any, key, fieldName string) (extractedLeanArgs, error) {
+	args, err := parseTOMLStringArrayField(m, key)
+	if err != nil {
+		return extractedLeanArgs{}, err
+	}
+	return extractLeanArgs(args, fieldName)
 }
 
 func parseTOMLStringArrayField(m map[string]any, key string) ([]string, error) {
@@ -520,11 +445,6 @@ func decodeTOMLLeanOptionScalar(name string, v any) (LeanOption, error) {
 			return LeanOption{}, fmt.Errorf("lean option %q expected string, boolean, or nonnegative integer, got %d", name, tv)
 		}
 		scalar = tv
-	case int:
-		if tv < 0 {
-			return LeanOption{}, fmt.Errorf("lean option %q expected string, boolean, or nonnegative integer, got %d", name, tv)
-		}
-		scalar = int64(tv)
 	default:
 		return LeanOption{}, fmt.Errorf("lean option %q expected string, boolean, or nonnegative integer, got %T", name, v)
 	}
@@ -618,10 +538,5 @@ func formatTOMLOptionKeySegment(seg string) string {
 	if strings.HasPrefix(seg, "«") && strings.HasSuffix(seg, "»") && len(seg) >= len("«»") {
 		return seg
 	}
-	for _, r := range seg {
-		if r == '.' || r == ' ' || r == '\t' {
-			return "«" + seg + "»"
-		}
-	}
-	return seg
+	return leanlex.FormatModuleSegments([]string{seg})
 }

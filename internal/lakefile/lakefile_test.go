@@ -2,7 +2,6 @@ package lakefile
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"math"
 	"os"
@@ -14,36 +13,14 @@ import (
 	"github.com/orbitingflea/lean-fast/internal/toolchain"
 )
 
-func TestFoldAndSemanticOptionsHashUnified(t *testing.T) {
-	cfg := Config{
-		PkgName:        "p",
-		PkgBuildType:   "release",
-		PkgWeakArgOpts: []LeanOption{{Name: "weak.linter.a", Value: true}},
-		Libs: []LibTargetSpec{
-			{
-				Name:      "Dbg",
-				BuildType: "debug",
-				LeanOpts:  []LeanOption{{Name: "autoImplicit", Value: false}},
-			},
-		},
+func TestNormalizeAndWeakOptionNames(t *testing.T) {
+	if isWeakOptionName("weak.") {
+		t.Fatal("isWeakOptionName(\"weak.\") = true, want false")
 	}
-	proj := t.TempDir()
-	FinalizeConfig(&cfg, proj)
-	want := []LeanOption{
-		{Name: "weak.linter.a", Value: true},
-		{Name: "autoImplicit", Value: false},
-		{Name: "debugAssertions", Value: true},
+	if !isWeakOptionName("weak.linter.foo") {
+		t.Fatal("isWeakOptionName(\"weak.linter.foo\") = false, want true")
 	}
-	if !reflect.DeepEqual(cfg.Libs[0].SemanticOpts, want) {
-		t.Fatalf("lib SemanticOpts = %#v, want %#v", cfg.Libs[0].SemanticOpts, want)
-	}
-	if canon, weak := splitWeakOptionName("weak."); canon != "weak." || weak {
-		t.Fatalf("splitWeakOptionName(\"weak.\") = (%q, %v)", canon, weak)
-	}
-	if canon, weak := splitWeakOptionName("weak.linter.foo"); canon != "linter.foo" || !weak {
-		t.Fatalf("splitWeakOptionName(\"weak.linter.foo\") = (%q, %v)", canon, weak)
-	}
-	for _, v := range []any{int(4), int64(4), uint64(4), json.Number("4"), float64(4)} {
+	for _, v := range []any{int(4), int64(4), uint32(4), float64(4)} {
 		norm, err := normalizeLeanOption(LeanOption{Name: "n", Value: v})
 		if err != nil || norm.Value != int64(4) {
 			t.Fatalf("normalizeLeanOption(%T(%v)) = (%#v, %v), want int64(4)", v, v, norm.Value, err)
@@ -54,7 +31,6 @@ func TestFoldAndSemanticOptionsHashUnified(t *testing.T) {
 		{Name: "bad\x00name", Value: true},
 		{Name: "frac", Value: float64(1.5)},
 		{Name: "overflow", Value: uint64(math.MaxUint64)},
-		{Name: "jsonfrac", Value: json.Number("2.25")},
 		{Name: "slice", Value: []string{"no"}},
 	} {
 		if _, err := normalizeLeanOption(bad); err == nil {
@@ -78,17 +54,17 @@ func TestHashEvalLakeEnvIncludesNonPrefixedKeys(t *testing.T) {
 }
 
 func TestLakefileExtractLeanArgsRuntimeFlags(t *testing.T) {
-	t.Run("valid runtime flags and -M parsing", func(t *testing.T) {
+	t.Run("valid runtime flags", func(t *testing.T) {
 		cases := []struct {
 			name     string
 			args     []string
-			wantMem  int64
 			wantOpts []LeanOption
 		}{
-			{name: "two-token -M", args: []string{"-M", "2048"}, wantMem: 2048},
-			{name: "two-token --memory", args: []string{"--memory", "2048"}, wantMem: 2048},
-			{name: "attached -M2048", args: []string{"-M2048"}, wantMem: 2048},
-			{name: "eq --memory=2048", args: []string{"--memory=2048"}, wantMem: 2048},
+			{name: "two-token -M", args: []string{"-M", "2048"}},
+			{name: "two-token --memory", args: []string{"--memory", "2048"}},
+			{name: "attached -M2048", args: []string{"-M2048"}},
+			{name: "eq --memory=2048", args: []string{"--memory=2048"}},
+			{name: "zero -M 0", args: []string{"-M", "0"}},
 			{name: "two-token --threads", args: []string{"--threads", "4"}},
 			{name: "eq --threads=4", args: []string{"--threads=4"}},
 			{name: "two-token -j", args: []string{"-j", "4"}},
@@ -102,7 +78,7 @@ func TestLakefileExtractLeanArgsRuntimeFlags(t *testing.T) {
 			{name: "two-token -s", args: []string{"-s", "8192"}},
 			{name: "attached -s8192", args: []string{"-s8192"}},
 			{
-				name: "mixed with -D and last -M wins",
+				name: "mixed with -D",
 				args: []string{
 					"-M", "1024",
 					"--threads", "4",
@@ -112,18 +88,7 @@ func TestLakefileExtractLeanArgsRuntimeFlags(t *testing.T) {
 					"-s", "8192",
 					"--memory=4096",
 				},
-				wantMem:  4096,
 				wantOpts: []LeanOption{{Name: "autoImplicit", Value: false}},
-			},
-			{
-				name:    "-M 0 clears previous -M",
-				args:    []string{"-M", "2048", "--memory=0"},
-				wantMem: 0,
-			},
-			{
-				name:    "positive -M after 0 wins",
-				args:    []string{"--memory=0", "-M2048"},
-				wantMem: 2048,
 			},
 		}
 		for _, tc := range cases {
@@ -131,9 +96,6 @@ func TestLakefileExtractLeanArgsRuntimeFlags(t *testing.T) {
 				got, err := extractLeanArgs(tc.args, "moreLeanArgs")
 				if err != nil {
 					t.Fatalf("ExtractLeanArgs(%v) unexpected error: %v", tc.args, err)
-				}
-				if got.MaxMemoryMB != tc.wantMem {
-					t.Fatalf("ExtractLeanArgs(%v) MaxMemoryMB = %d, want %d", tc.args, got.MaxMemoryMB, tc.wantMem)
 				}
 				if !reflect.DeepEqual(got.Opts, tc.wantOpts) {
 					t.Fatalf("ExtractLeanArgs(%v) Opts = %#v, want %#v", tc.args, got.Opts, tc.wantOpts)
@@ -193,121 +155,7 @@ func TestLakefileExtractLeanArgsRuntimeFlags(t *testing.T) {
 		}
 	})
 
-	t.Run("FinalizeConfig memory precedence", func(t *testing.T) {
-		proj := t.TempDir()
-		cfg := Config{
-			PkgName:            "pkg",
-			PkgWeakMaxMemoryMB: 1024,
-			PkgMoreMaxMemoryMB: 2048,
-			Libs: []LibTargetSpec{
-				{Name: "InheritPkgMore", WeakMaxMemoryMB: 1536},
-				{Name: "OverrideLibMore", WeakMaxMemoryMB: 1536, MoreMaxMemoryMB: 3072},
-			},
-		}
-		FinalizeConfig(&cfg, proj)
-		if cfg.PkgMaxMemoryMB != 2048 {
-			t.Fatalf("PkgMaxMemoryMB = %d, want 2048", cfg.PkgMaxMemoryMB)
-		}
-		if cfg.Libs[0].MaxMemoryMB != 2048 {
-			t.Fatalf("Libs[0].MaxMemoryMB = %d, want 2048 (pkg.more overrides lib.weak)", cfg.Libs[0].MaxMemoryMB)
-		}
-		if cfg.Libs[1].MaxMemoryMB != 3072 {
-			t.Fatalf("Libs[1].MaxMemoryMB = %d, want 3072 (lib.more overrides pkg.more)", cfg.Libs[1].MaxMemoryMB)
-		}
-
-		defaultCfg := Config{
-			PkgName:            "defpkg",
-			PkgWeakMaxMemoryMB: 1024,
-		}
-		FinalizeConfig(&defaultCfg, proj)
-		if defaultCfg.PkgMaxMemoryMB != 1024 || len(defaultCfg.Libs) != 1 || defaultCfg.Libs[0].MaxMemoryMB != 1024 {
-			t.Fatalf("default lib memory mismatch: %+v", defaultCfg)
-		}
-	})
-
-	t.Run("TOML loader precedence and cache clone", func(t *testing.T) {
-		proj := t.TempDir()
-		tomlCfg := `name = "memtoml"
-weakLeanArgs = ["-M", "1024", "--threads", "4"]
-moreLeanArgs = ["--memory=2048", "--timeout", "100000"]
-
-[[lean_lib]]
-name = "LibWeak"
-weakLeanArgs = ["-M1536", "--tstack", "8192"]
-
-[[lean_lib]]
-name = "LibMore"
-weakLeanArgs = ["-M", "1536"]
-moreLeanArgs = ["-M", "3072", "-s", "8192"]
-
-[[lean_exe]]
-name = "ExeMore"
-moreLeanArgs = ["--memory", "4096"]
-`
-		lakePath := filepath.Join(proj, "lakefile.toml")
-		if err := os.WriteFile(lakePath, []byte(tomlCfg), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		for pass := 0; pass < 2; pass++ {
-			cfg, err := Load(context.Background(), toolchain.Toolchain{}, proj, lakePath, "toml", LoadOptions{})
-			if err != nil {
-				t.Fatalf("TOML Load pass %d failed: %v", pass, err)
-			}
-			if cfg.PkgMaxMemoryMB != 2048 {
-				t.Fatalf("pass %d PkgMaxMemoryMB = %d, want 2048", pass, cfg.PkgMaxMemoryMB)
-			}
-			if len(cfg.Libs) != 3 {
-				t.Fatalf("pass %d len(Libs) = %d, want 3", pass, len(cfg.Libs))
-			}
-			if cfg.Libs[0].MaxMemoryMB != 2048 || cfg.Libs[1].MaxMemoryMB != 3072 || cfg.Libs[2].MaxMemoryMB != 4096 {
-				t.Fatalf("pass %d lib MaxMemoryMBs = [%d %d %d], want [2048 3072 4096]",
-					pass, cfg.Libs[0].MaxMemoryMB, cfg.Libs[1].MaxMemoryMB, cfg.Libs[2].MaxMemoryMB)
-			}
-		}
-	})
-
-	t.Run("declarative loader precedence and cache clone", func(t *testing.T) {
-		proj := t.TempDir()
-		leanCfg := `import Lake
-open Lake DSL
-
-package memdecl where
-  weakLeanArgs := #["-M", "1024", "--threads", "4"]
-  moreLeanArgs := #["--memory=2048", "--tstack=8192"]
-
-lean_lib LibWeak where
-  weakLeanArgs := #["-M1536"]
-
-lean_lib LibMore where
-  weakLeanArgs := #["-M", "1536"]
-  moreLeanArgs := #["-M", "3072", "--timeout", "100000"]
-
-lean_exe ExeMore where
-  moreLeanArgs := #["--memory", "4096", "-s", "8192"]
-`
-		cfg, err := parseDeclarativeLean(proj, []byte(leanCfg))
-		if err != nil {
-			t.Fatalf("parseDeclarativeLean failed: %v", err)
-		}
-		for pass := 0; pass < 2; pass++ {
-			got := cfg
-			if pass == 1 {
-				got = cloneConfigForRoot(cfg, proj)
-			}
-			if got.PkgMaxMemoryMB != 2048 {
-				t.Fatalf("pass %d PkgMaxMemoryMB = %d, want 2048", pass, got.PkgMaxMemoryMB)
-			}
-			if len(got.Libs) != 3 {
-				t.Fatalf("pass %d len(Libs) = %d, want 3", pass, len(got.Libs))
-			}
-			if got.Libs[0].MaxMemoryMB != 2048 || got.Libs[1].MaxMemoryMB != 3072 || got.Libs[2].MaxMemoryMB != 4096 {
-				t.Fatalf("pass %d lib MaxMemoryMBs = [%d %d %d], want [2048 3072 4096]",
-					pass, got.Libs[0].MaxMemoryMB, got.Libs[1].MaxMemoryMB, got.Libs[2].MaxMemoryMB)
-			}
-		}
-	})
-
-	t.Run("eval config builder and cloneConfigForRoot", func(t *testing.T) {
+	t.Run("eval config builder", func(t *testing.T) {
 		proj := t.TempDir()
 		evalRes := evalResultJSON{
 			PkgName:     "memeval",
@@ -319,21 +167,16 @@ lean_exe ExeMore where
 				{Name: "LibWeak", SrcDir: ".", Roots: []string{"LibWeak"}, WeakArgs: []string{"-M1536"}},
 				{Name: "LibMore", SrcDir: ".", Roots: []string{"LibMore"}, WeakArgs: []string{"-M1536"}, MoreArgs: []string{"-M", "3072", "-s", "8192"}},
 			},
-			Exes: []evalExeJSON{
-				{Name: "ExeMore", SrcDir: ".", Root: "ExeMore", MoreArgs: []string{"--memory", "4096"}},
+			Exes: []evalLibJSON{
+				{Name: "ExeMore", SrcDir: ".", Roots: []string{"ExeMore"}, MoreArgs: []string{"--memory", "4096"}},
 			},
 		}
 		cfg, err := buildConfigFromEval(proj, evalRes)
 		if err != nil {
 			t.Fatalf("buildConfigFromEval failed: %v", err)
 		}
-		cloned := cloneConfigForRoot(cfg, proj)
-		if cloned.PkgMaxMemoryMB != 2048 || cloned.PkgWeakMaxMemoryMB != 1024 || cloned.PkgMoreMaxMemoryMB != 2048 {
-			t.Fatalf("cloned pkg memory fields = (%d, %d, %d), want (1024, 2048, 2048)",
-				cloned.PkgWeakMaxMemoryMB, cloned.PkgMoreMaxMemoryMB, cloned.PkgMaxMemoryMB)
-		}
-		if len(cloned.Libs) != 3 || cloned.Libs[0].MaxMemoryMB != 2048 || cloned.Libs[1].MaxMemoryMB != 3072 || cloned.Libs[2].MaxMemoryMB != 4096 {
-			t.Fatalf("cloned lib memory mismatch: %+v", cloned.Libs)
+		if len(cfg.Libs) != 3 || !cfg.Libs[2].IsExe || !reflect.DeepEqual(cfg.Libs[2].Roots, []string{"ExeMore"}) {
+			t.Fatalf("eval libs mismatch: %+v", cfg.Libs)
 		}
 	})
 
@@ -485,8 +328,8 @@ lean_lib LibOverride where
 			t.Fatalf("unexpected EvalHooks telemetry: acquired=%d released=%d pid=%d file=%q finished=%v",
 				acquired, released, trackedPID, trackedFile, finished)
 		}
-		if cfg.PkgMaxMemoryMB != 2048 || len(cfg.Libs) != 2 || cfg.Libs[0].MaxMemoryMB != 2048 || cfg.Libs[1].MaxMemoryMB != 3072 {
-			t.Fatalf("live eval memory mismatch: pkg=%d libs=%+v", cfg.PkgMaxMemoryMB, cfg.Libs)
+		if len(cfg.Libs) != 2 {
+			t.Fatalf("live eval len(Libs) = %d, want 2", len(cfg.Libs))
 		}
 		if cfg.PkgBuildType != "debug" {
 			t.Fatalf("live eval PkgBuildType = %q, want debug", cfg.PkgBuildType)
@@ -521,7 +364,7 @@ lean_lib LibOverride where
 		if err != nil {
 			t.Fatalf("cached live eval Load failed: %v", err)
 		}
-		if acquired != 1 || cfgCached.PkgMaxMemoryMB != 2048 || cfgCached.Libs[1].MaxMemoryMB != 3072 {
+		if acquired != 1 || len(cfgCached.Libs) != 2 || cfgCached.PkgBuildType != "debug" {
 			t.Fatalf("unexpected cached eval result: acquired=%d cfg=%+v", acquired, cfgCached)
 		}
 	})
@@ -577,7 +420,7 @@ func resolveInstalledTestToolchain(t *testing.T) (toolchain.Toolchain, bool) {
 	return tc, true
 }
 
-func TestLakefileGlobParityWithLake(t *testing.T) {
+func TestDeclarativeGlobParsing(t *testing.T) {
 	// Per Lake/Config/Glob.lean:
 	//   .one n           => "n"
 	//   .submodules n    => "n.+" (matches submodules only, not n)
@@ -599,39 +442,24 @@ lean_lib Literal where
   roots := #[]
   globs := #[.one ` + "`Single" + `, Glob.one ` + "`SingleAlt" + `]
 `
-	proj := t.TempDir()
-	lakePath := filepath.Join(proj, "lakefile.lean")
-	if err := os.WriteFile(lakePath, []byte(src), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	assertGlobs := func(label string, cfg Config) {
-		t.Helper()
-		byLib := make(map[string][]string, len(cfg.Libs))
-		for _, lib := range cfg.Libs {
-			byLib[lib.Name] = lib.Globs
-		}
-		want := map[string][]string{
-			"SubOnly": {"SubOnly.+", "SubOnlyAlt.+", "SubMacro.+"},
-			"AndSub":  {"AndSub.*", "AndSubAlt.*", "AndMacro.*"},
-			"Literal": {"Single", "SingleAlt"},
-		}
-		for name, wantGlobs := range want {
-			if !reflect.DeepEqual(byLib[name], wantGlobs) {
-				t.Fatalf("%s: lib %s globs = %#v, want %#v", label, name, byLib[name], wantGlobs)
-			}
-		}
-	}
-
-	rawLake, err := os.ReadFile(lakePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	declCfg, err := parseDeclarativeLean(proj, rawLake)
+	declCfg, err := parseDeclarativeLean(t.TempDir(), []byte(src))
 	if err != nil {
 		t.Fatalf("parseDeclarativeLean: %v", err)
 	}
-	assertGlobs("declarative", declCfg)
+	byLib := make(map[string][]string, len(declCfg.Libs))
+	for _, lib := range declCfg.Libs {
+		byLib[lib.Name] = lib.Globs
+	}
+	want := map[string][]string{
+		"SubOnly": {"SubOnly.+", "SubOnlyAlt.+", "SubMacro.+"},
+		"AndSub":  {"AndSub.*", "AndSubAlt.*", "AndMacro.*"},
+		"Literal": {"Single", "SingleAlt"},
+	}
+	for name, wantGlobs := range want {
+		if !reflect.DeepEqual(byLib[name], wantGlobs) {
+			t.Fatalf("lib %s globs = %#v, want %#v", name, byLib[name], wantGlobs)
+		}
+	}
 }
 
 func TestDeclarativeFirstZeroSubprocessAndDynamicFallback(t *testing.T) {
@@ -848,17 +676,6 @@ root = "Cache.Main"
 		}
 		if !cfg.Libs[1].IsExe || cfg.Libs[1].Name != "cache" {
 			t.Fatalf("Libs[1] = %+v, want exe cache", cfg.Libs[1])
-		}
-
-		// Verify mutating returned slices does not corrupt static cache entries.
-		cfg.Requires[0] = "corrupted"
-		cfg.Libs[0].Name = "Corrupted"
-		again, err := LoadDeclarative(dir)
-		if err != nil {
-			t.Fatalf("LoadDeclarative repeat: %v", err)
-		}
-		if again.Requires[0] != "batteries" || again.Libs[0].Name != "Demo" {
-			t.Fatalf("cache was mutated by caller: req=%v lib=%q", again.Requires, again.Libs[0].Name)
 		}
 	})
 

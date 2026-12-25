@@ -28,7 +28,6 @@ type evalOptJSON struct {
 type evalResultJSON struct {
 	PkgName              string        `json:"pkg_name"`
 	SrcDir               string        `json:"src_dir"`
-	PackagesDir          string        `json:"packages_dir"`
 	BuildType            string        `json:"build_type"`
 	PrecompileModules    bool          `json:"precompile_modules"`
 	RequiresModuleSystem bool          `json:"requires_module_system"`
@@ -40,7 +39,7 @@ type evalResultJSON struct {
 	ExternLibs           []string      `json:"extern_libs"`
 	DefaultTargets       []string      `json:"default_targets"`
 	Libs                 []evalLibJSON `json:"libs"`
-	Exes                 []evalExeJSON `json:"exes"`
+	Exes                 []evalLibJSON `json:"exes"`
 }
 
 type evalLibJSON struct {
@@ -57,18 +56,6 @@ type evalLibJSON struct {
 	LeanOptions          []evalOptJSON `json:"lean_options"`
 }
 
-type evalExeJSON struct {
-	Name                 string        `json:"name"`
-	SrcDir               string        `json:"src_dir"`
-	Root                 string        `json:"root"`
-	BuildType            string        `json:"build_type"`
-	RequiresModuleSystem bool          `json:"requires_module_system"`
-	AllowNonModules      bool          `json:"allow_non_modules"`
-	WeakArgs             []string      `json:"weak_args"`
-	MoreArgs             []string      `json:"more_args"`
-	LeanOptions          []evalOptJSON `json:"lean_options"`
-}
-
 type evalCacheKey struct {
 	fileHash string
 	depsHash string
@@ -78,7 +65,7 @@ type evalCacheKey struct {
 
 var evalCache struct {
 	mu sync.Mutex
-	m  map[evalCacheKey]Config
+	m  map[evalCacheKey]evalResultJSON
 }
 
 const lakeEvalScript = `
@@ -130,7 +117,6 @@ private def lfGlobStr : Glob → String
   let j := Json.mkObj [
     ("pkg_name", Json.str r.prettyName),
     ("src_dir", Json.str r.config.srcDir.toString),
-    ("packages_dir", Json.str r.config.packagesDir.toString),
     ("build_type", Json.str (toString r.buildType)),
     ("precompile_modules", Json.bool r.config.precompileModules),
     ("requires_module_system", Json.bool r.config.requiresModuleSystem),
@@ -157,7 +143,7 @@ private def lfGlobStr : Glob → String
     ("exes", Json.arr <| r.leanExes.map fun e => Json.mkObj [
       ("name", Json.str e.name.toString),
       ("src_dir", Json.str e.config.srcDir.toString),
-      ("root", Json.str e.config.root.toString),
+      ("roots", toJson #[e.config.root.toString]),
       ("build_type", Json.str (toString e.toLeanLib.buildType)),
       ("requires_module_system", Json.bool e.config.toLeanConfig.requiresModuleSystem),
       ("allow_non_modules", Json.bool e.config.toLeanConfig.allowNonModules),
@@ -186,7 +172,7 @@ func evalViaLean(ctx context.Context, tc toolchain.Toolchain, projRoot, lakePath
 	cached, ok := evalCache.m[key]
 	evalCache.mu.Unlock()
 	if ok {
-		return cloneConfigForRoot(cached, projRoot), nil
+		return buildConfigFromEval(projRoot, cached)
 	}
 
 	tmpDir, err := os.MkdirTemp("", "lean-fast-lakeeval-*")
@@ -203,14 +189,11 @@ func evalViaLean(ctx context.Context, tc toolchain.Toolchain, projRoot, lakePath
 		if ent.Name() == ".lake" {
 			continue
 		}
-		_ = os.Symlink(filepath.Join(projRoot, ent.Name()), filepath.Join(tmpDir, ent.Name()))
-	}
-	tmpCfg := filepath.Join(tmpDir, "lakefile.lean")
-	if _, err := os.Lstat(tmpCfg); err != nil {
-		if err := os.WriteFile(tmpCfg, data, 0o600); err != nil {
+		if err := os.Symlink(filepath.Join(projRoot, ent.Name()), filepath.Join(tmpDir, ent.Name())); err != nil {
 			return Config{}, err
 		}
 	}
+	tmpCfg := filepath.Join(tmpDir, "lakefile.lean")
 
 	var args []string
 	shlibName := "libLake_shared.so"
@@ -294,9 +277,9 @@ func evalViaLean(ctx context.Context, tc toolchain.Toolchain, projRoot, lakePath
 
 	evalCache.mu.Lock()
 	if evalCache.m == nil {
-		evalCache.m = make(map[evalCacheKey]Config)
+		evalCache.m = make(map[evalCacheKey]evalResultJSON)
 	}
-	evalCache.m[key] = cloneConfigForRoot(cfg, projRoot)
+	evalCache.m[key] = evalRes
 	evalCache.mu.Unlock()
 	return cfg, nil
 }
@@ -304,7 +287,7 @@ func evalViaLean(ctx context.Context, tc toolchain.Toolchain, projRoot, lakePath
 // hashLakeHelperImports hashes any local helper `.lean` files transitively imported by lakefile.lean
 // inside projRoot so edits to local lakefile support modules invalidate evalCache.
 func hashLakeHelperImports(projRoot string, lakeData []byte) string {
-	visited := make(map[string]bool)
+	contents := make(map[string][]byte)
 	var files []string
 	var scanImports func(src []byte)
 	scanImports = func(src []byte) {
@@ -321,14 +304,14 @@ func hashLakeHelperImports(projRoot string, lakeData []byte) string {
 				continue
 			}
 			cand := filepath.Join(append([]string{projRoot}, segs...)...) + ".lean"
-			if visited[cand] {
+			if _, seen := contents[cand]; seen {
 				continue
 			}
 			data, rErr := os.ReadFile(cand)
 			if rErr != nil {
 				continue
 			}
-			visited[cand] = true
+			contents[cand] = data
 			files = append(files, cand)
 			scanImports(data)
 		}
@@ -342,81 +325,25 @@ func hashLakeHelperImports(projRoot string, lakeData []byte) string {
 	for _, f := range files {
 		rel, _ := filepath.Rel(projRoot, f)
 		fsutil.WriteFramed(h, []byte(filepath.ToSlash(rel)))
-		if sum, err := fsutil.StrictHashFile(f); err == nil {
-			fsutil.WriteFramed(h, sum[:])
-		} else {
-			fsutil.WriteFramed(h, []byte(err.Error()))
-		}
+		sum := sha256.Sum256(contents[f])
+		fsutil.WriteFramed(h, sum[:])
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 
 func hashEvalLakeEnv(clientEnv map[string]string) fsutil.Hash256 {
 	h := sha256.New()
-	if clientEnv != nil {
-		keys := make([]string, 0, len(clientEnv))
-		for k := range clientEnv {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			fsutil.WriteFramed(h, []byte(k))
-			fsutil.WriteFramed(h, []byte(clientEnv[k]))
-		}
+	keys := make([]string, 0, len(clientEnv))
+	for k := range clientEnv {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		fsutil.WriteFramed(h, []byte(k))
+		fsutil.WriteFramed(h, []byte(clientEnv[k]))
 	}
 	var out fsutil.Hash256
 	copy(out[:], h.Sum(nil))
-	return out
-}
-
-func cloneConfigForRoot(src Config, projRoot string) Config {
-	out := Config{
-		PkgName:              src.PkgName,
-		PkgSrcDir:            src.PkgSrcDir,
-		PkgBuildType:         src.PkgBuildType,
-		PrecompileModules:    src.PrecompileModules,
-		RequiresModuleSystem: src.RequiresModuleSystem,
-		AllowNonModules:      src.AllowNonModules,
-		Requires:             append([]string(nil), src.Requires...),
-		ExternLibs:           append([]string(nil), src.ExternLibs...),
-		PkgDynlibs:           append([]string(nil), src.PkgDynlibs...),
-		PkgPlugins:           append([]string(nil), src.PkgPlugins...),
-		DefaultTargets:       append([]string(nil), src.DefaultTargets...),
-		PkgWeakArgOpts:       append([]LeanOption(nil), src.PkgWeakArgOpts...),
-		PkgMoreArgOpts:       append([]LeanOption(nil), src.PkgMoreArgOpts...),
-		PkgLeanOpts:          append([]LeanOption(nil), src.PkgLeanOpts...),
-		SemanticOpts:         append([]LeanOption(nil), src.SemanticOpts...),
-		PkgWeakMaxMemoryMB:   src.PkgWeakMaxMemoryMB,
-		PkgMoreMaxMemoryMB:   src.PkgMoreMaxMemoryMB,
-		PkgMaxMemoryMB:       src.PkgMaxMemoryMB,
-	}
-	if len(src.Libs) > 0 {
-		out.Libs = make([]LibTargetSpec, len(src.Libs))
-		for i, l := range src.Libs {
-			nl := LibTargetSpec{
-				Name:                 l.Name,
-				RelSrcDir:            l.RelSrcDir,
-				Roots:                append([]string(nil), l.Roots...),
-				Globs:                append([]string(nil), l.Globs...),
-				WeakArgOpts:          append([]LeanOption(nil), l.WeakArgOpts...),
-				MoreArgOpts:          append([]LeanOption(nil), l.MoreArgOpts...),
-				LeanOpts:             append([]LeanOption(nil), l.LeanOpts...),
-				SemanticOpts:         append([]LeanOption(nil), l.SemanticOpts...),
-				WeakMaxMemoryMB:      l.WeakMaxMemoryMB,
-				MoreMaxMemoryMB:      l.MoreMaxMemoryMB,
-				MaxMemoryMB:          l.MaxMemoryMB,
-				BuildType:            l.BuildType,
-				PrecompileModules:    l.PrecompileModules,
-				Dynlibs:              append([]string(nil), l.Dynlibs...),
-				Plugins:              append([]string(nil), l.Plugins...),
-				RequiresModuleSystem: l.RequiresModuleSystem,
-				AllowNonModules:      l.AllowNonModules,
-				IsExe:                l.IsExe,
-			}
-			nl.SrcDir = ResolveSubPath(projRoot, l.RelSrcDir)
-			out.Libs[i] = nl
-		}
-	}
 	return out
 }
 
@@ -441,7 +368,6 @@ func buildConfigFromEval(projRoot string, evalRes evalResultJSON) (Config, error
 		return Config{}, err
 	}
 	out.PkgWeakArgOpts = pkgWeak.Opts
-	out.PkgWeakMaxMemoryMB = pkgWeak.MaxMemoryMB
 	out.PkgDynlibs = append(out.PkgDynlibs, pkgWeak.Dynlibs...)
 	out.PkgPlugins = append(out.PkgPlugins, pkgWeak.Plugins...)
 	pkgMore, err := extractLeanArgs(evalRes.PkgMoreArgs, "package.moreLeanArgs")
@@ -449,7 +375,6 @@ func buildConfigFromEval(projRoot string, evalRes evalResultJSON) (Config, error
 		return Config{}, err
 	}
 	out.PkgMoreArgOpts = pkgMore.Opts
-	out.PkgMoreMaxMemoryMB = pkgMore.MaxMemoryMB
 	out.PkgDynlibs = append(out.PkgDynlibs, pkgMore.Dynlibs...)
 	out.PkgPlugins = append(out.PkgPlugins, pkgMore.Plugins...)
 
@@ -458,82 +383,64 @@ func buildConfigFromEval(projRoot string, evalRes evalResultJSON) (Config, error
 		return Config{}, err
 	}
 
-	for _, lib := range evalRes.Libs {
-		wRes, err := extractLeanArgs(lib.WeakArgs, "lean_lib."+lib.Name+".weakLeanArgs")
-		if err != nil {
-			return Config{}, err
-		}
-		mRes, err := extractLeanArgs(lib.MoreArgs, "lean_lib."+lib.Name+".moreLeanArgs")
-		if err != nil {
-			return Config{}, err
-		}
-		lOpts, err := decodeEvalLeanOpts(lib.LeanOptions)
-		if err != nil {
-			return Config{}, err
-		}
-		bt, err := normalizeBuildType(lib.BuildType)
-		if err != nil {
-			return Config{}, err
-		}
-		out.Libs = append(out.Libs, LibTargetSpec{
-			Name:                 lib.Name,
-			RelSrcDir:            strings.TrimSpace(lib.SrcDir),
-			Roots:                cleanModList(lib.Roots),
-			Globs:                cleanModList(lib.Globs),
-			WeakArgOpts:          wRes.Opts,
-			MoreArgOpts:          mRes.Opts,
-			LeanOpts:             lOpts,
-			WeakMaxMemoryMB:      wRes.MaxMemoryMB,
-			MoreMaxMemoryMB:      mRes.MaxMemoryMB,
-			BuildType:            bt,
-			PrecompileModules:    lib.PrecompileModules,
-			Dynlibs:              append(wRes.Dynlibs, mRes.Dynlibs...),
-			Plugins:              append(wRes.Plugins, mRes.Plugins...),
-			RequiresModuleSystem: lib.RequiresModuleSystem,
-			AllowNonModules:      lib.AllowNonModules,
-		})
+	if err := appendEvalTargets(&out, evalRes.Libs, false); err != nil {
+		return Config{}, err
 	}
-	for _, exe := range evalRes.Exes {
-		wRes, err := extractLeanArgs(exe.WeakArgs, "lean_exe."+exe.Name+".weakLeanArgs")
-		if err != nil {
-			return Config{}, err
-		}
-		mRes, err := extractLeanArgs(exe.MoreArgs, "lean_exe."+exe.Name+".moreLeanArgs")
-		if err != nil {
-			return Config{}, err
-		}
-		lOpts, err := decodeEvalLeanOpts(exe.LeanOptions)
-		if err != nil {
-			return Config{}, err
-		}
-		bt, err := normalizeBuildType(exe.BuildType)
-		if err != nil {
-			return Config{}, err
-		}
-		rootMod := strings.TrimSpace(exe.Root)
-		if rootMod == "" {
-			rootMod = exe.Name
-		}
-		out.Libs = append(out.Libs, LibTargetSpec{
-			Name:                 exe.Name,
-			RelSrcDir:            strings.TrimSpace(exe.SrcDir),
-			Roots:                cleanModList([]string{rootMod}),
-			WeakArgOpts:          wRes.Opts,
-			MoreArgOpts:          mRes.Opts,
-			LeanOpts:             lOpts,
-			WeakMaxMemoryMB:      wRes.MaxMemoryMB,
-			MoreMaxMemoryMB:      mRes.MaxMemoryMB,
-			BuildType:            bt,
-			Dynlibs:              append(wRes.Dynlibs, mRes.Dynlibs...),
-			Plugins:              append(wRes.Plugins, mRes.Plugins...),
-			RequiresModuleSystem: exe.RequiresModuleSystem,
-			AllowNonModules:      exe.AllowNonModules,
-			IsExe:                true,
-		})
+	if err := appendEvalTargets(&out, evalRes.Exes, true); err != nil {
+		return Config{}, err
 	}
 
 	FinalizeConfig(&out, projRoot)
 	return out, nil
+}
+
+func appendEvalTargets(out *Config, targets []evalLibJSON, isExe bool) error {
+	prefix := "lean_lib."
+	if isExe {
+		prefix = "lean_exe."
+	}
+	for _, t := range targets {
+		wRes, err := extractLeanArgs(t.WeakArgs, prefix+t.Name+".weakLeanArgs")
+		if err != nil {
+			return err
+		}
+		mRes, err := extractLeanArgs(t.MoreArgs, prefix+t.Name+".moreLeanArgs")
+		if err != nil {
+			return err
+		}
+		lOpts, err := decodeEvalLeanOpts(t.LeanOptions)
+		if err != nil {
+			return err
+		}
+		bt, err := normalizeBuildType(t.BuildType)
+		if err != nil {
+			return err
+		}
+		roots := cleanModList(t.Roots)
+		if isExe && len(roots) == 0 && t.Name != "" {
+			roots = cleanModList([]string{t.Name})
+		}
+		spec := LibTargetSpec{
+			Name:                 t.Name,
+			RelSrcDir:            strings.TrimSpace(t.SrcDir),
+			Roots:                roots,
+			WeakArgOpts:          wRes.Opts,
+			MoreArgOpts:          mRes.Opts,
+			LeanOpts:             lOpts,
+			BuildType:            bt,
+			Dynlibs:              append(wRes.Dynlibs, mRes.Dynlibs...),
+			Plugins:              append(wRes.Plugins, mRes.Plugins...),
+			RequiresModuleSystem: t.RequiresModuleSystem,
+			AllowNonModules:      t.AllowNonModules,
+			IsExe:                isExe,
+		}
+		if !isExe {
+			spec.Globs = cleanModList(t.Globs)
+			spec.PrecompileModules = t.PrecompileModules
+		}
+		out.Libs = append(out.Libs, spec)
+	}
+	return nil
 }
 
 func decodeEvalLeanOpts(raw []evalOptJSON) ([]LeanOption, error) {

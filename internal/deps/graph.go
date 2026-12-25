@@ -441,7 +441,7 @@ func declaresCacheExe(cfg lakefile.Config) bool {
 }
 
 func isCacheHost(manifestName string, cfg lakefile.Config, h lakefile.DynamicHints) bool {
-	return declaresCacheExe(cfg) || h.HasCacheExe ||
+	return declaresCacheExe(cfg) || len(h.CacheExes) > 0 ||
 		isMathlibName(manifestName) || isMathlibName(cfg.PkgName)
 }
 

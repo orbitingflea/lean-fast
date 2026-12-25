@@ -23,13 +23,12 @@ type DynamicCacheExe struct {
 // `lakefile.lean` when LoadDeclarative returns ErrEvalRequired (or for an
 // explicit non-default `.lean` config file).
 type DynamicHints struct {
-	PkgName     string
-	PkgSrcDir   string
-	Requires    []string
-	LibSrcDirs  []string
-	LibNames    []string
-	HasCacheExe bool
-	CacheExes   []DynamicCacheExe
+	PkgName    string
+	PkgSrcDir  string
+	Requires   []string
+	LibSrcDirs []string
+	LibNames   []string
+	CacheExes  []DynamicCacheExe
 }
 
 func isCacheTargetName(s string) bool {
@@ -184,7 +183,6 @@ func ScanDynamicHints(data []byte) DynamicHints {
 			}
 		case "lean_exe":
 			if name, body, ok := splitLakeDecl(rest); ok && isCacheTargetName(name) {
-				h.HasCacheExe = true
 				sd, root := scanBodyFields(body, true)
 				h.CacheExes = append(h.CacheExes, DynamicCacheExe{Root: root, SrcDir: sd})
 			}
