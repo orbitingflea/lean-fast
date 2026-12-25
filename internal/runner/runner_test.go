@@ -150,6 +150,19 @@ func TestHelperProcess(t *testing.T) {
 			os.Exit(42)
 		}
 		os.Exit(res.ExitCode)
+	case "tty-capture-read":
+		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
+			Command:       "sh",
+			Args:          []string{"-c", "cat"},
+			Timeout:       2 * time.Second,
+			CaptureOutput: true,
+		})
+		if res.Failure != nil {
+			fmt.Fprintf(os.Stderr, "TTY_FAIL=%s:%s\n", res.Failure.Kind, res.Failure.Message)
+			os.Exit(42)
+		}
+		fmt.Fprintf(os.Stdout, "CAPTURED=%q\n", string(res.Stdout))
+		os.Exit(res.ExitCode)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown helper mode %q\n", mode)
 		os.Exit(99)
@@ -727,6 +740,34 @@ func TestUncappedCaptureStreamingAndBounds(t *testing.T) {
 		}
 		if res.Elapsed <= 0 {
 			t.Fatalf("expected positive Elapsed, got %s", res.Elapsed)
+		}
+	})
+
+	t.Run("captured mode forwards stdin", func(t *testing.T) {
+		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
+			Command:       "sh",
+			Args:          []string{"-c", "cat"},
+			CaptureOutput: true,
+		}, WithStdio(strings.NewReader("piped-in\n"), nil, nil))
+		if res.Failure != nil || res.ExitCode != 0 {
+			t.Fatalf("got code=%d failure=%+v", res.ExitCode, res.Failure)
+		}
+		if string(res.Stdout) != "piped-in\n" {
+			t.Fatalf("stdout=%q, want %q", string(res.Stdout), "piped-in\n")
+		}
+	})
+
+	t.Run("captured mode with nil stdin gets EOF", func(t *testing.T) {
+		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
+			Command:       "sh",
+			Args:          []string{"-c", "cat"},
+			CaptureOutput: true,
+		}, WithStdio(nil, nil, nil))
+		if res.Failure != nil || res.ExitCode != 0 {
+			t.Fatalf("got code=%d failure=%+v", res.ExitCode, res.Failure)
+		}
+		if len(res.Stdout) != 0 {
+			t.Fatalf("stdout=%q, want empty", string(res.Stdout))
 		}
 	})
 

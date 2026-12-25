@@ -163,8 +163,10 @@ func WithMaxCaptureBytes(limit int) Option {
 	}
 }
 
-// WithStdio overrides the live stdin/stdout/stderr used when CaptureOutput is
-// false (defaulting to os.Stdin, os.Stdout, os.Stderr).
+// WithStdio overrides stdin, and overrides live stdout/stderr when
+// CaptureOutput is false (defaulting to os.Stdin, os.Stdout, os.Stderr). In
+// capture mode, a controlling terminal stdin is left disconnected (/dev/null)
+// so backgrounded children cannot stop on SIGTTIN.
 func WithStdio(stdin io.Reader, stdout, stderr io.Writer) Option {
 	return func(o *options) {
 		o.hasStdio = true
@@ -474,6 +476,9 @@ const (
 
 func attachStdio(cmd *exec.Cmd, p runParams) (stdoutBuf, stderrBuf *limitedBuffer) {
 	if p.captureOutput {
+		if !isControllingTTY(p.stdin) {
+			cmd.Stdin = p.stdin
+		}
 		stdoutBuf = newLimitedBuffer(p.maxCaptureBytes)
 		stderrBuf = newLimitedBuffer(p.maxCaptureBytes)
 		cmd.Stdout = stdoutBuf

@@ -962,6 +962,21 @@ sys.exit(rc)
 		})
 	}
 
+	t.Run("capture_mode_controlling_tty_avoids_SIGTTIN", func(t *testing.T) {
+		capDriver := strings.Replace(driver, `"tty-read"`, `"tty-capture-read"`, 1)
+		capDriver = strings.Replace(capDriver, "time.sleep(0.15)\nos.write(master, b\"hello-pty\\n\")\n", "", 1)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, py, "-c", capDriver, exe, "0")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("PTY capture driver failed (%v): output=%q", err, string(out))
+		}
+		if !strings.Contains(string(out), `CAPTURED=""`) {
+			t.Fatalf("expected empty captured stdin on controlling TTY, got %q", string(out))
+		}
+	})
+
 	ctrlZDriver := `
 import fcntl, os, pty, select, signal, subprocess, sys, termios, time
 exe, ram = sys.argv[1], sys.argv[2]
