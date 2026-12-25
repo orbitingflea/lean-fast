@@ -438,18 +438,20 @@ func parseWhereFields(body, owner string) ([]whereField, error) {
 		seen[name] = true
 		baseIndent := leadingSpaces(lines[i])
 		valLines := []string{rhs}
+		var bal delimBalance
+		bal.feedLine(rhs)
 		for i+1 < len(lines) {
 			nextRaw := lines[i+1]
 			nextTrim := strings.TrimSpace(nextRaw)
 			if nextTrim == "" {
-				if !balancedDelims(strings.Join(valLines, "\n")) {
+				if !bal.balanced() {
 					valLines = append(valLines, "")
+					bal.feedLine("")
 				}
 				i++
 				continue
 			}
-			curBalanced := balancedDelims(strings.Join(valLines, "\n"))
-			if curBalanced && leadingSpaces(nextRaw) <= baseIndent {
+			if bal.balanced() && leadingSpaces(nextRaw) <= baseIndent {
 				if _, _, isAssign := splitFieldAssignLine(nextTrim); isAssign {
 					break
 				}
@@ -457,9 +459,10 @@ func parseWhereFields(body, owner string) ([]whereField, error) {
 			}
 			i++
 			valLines = append(valLines, nextRaw)
+			bal.feedLine(nextRaw)
 		}
 		expr := strings.TrimSpace(strings.Join(valLines, "\n"))
-		if expr == "" || !balancedDelims(expr) {
+		if expr == "" || !bal.balanced() {
 			return nil, fmt.Errorf("%w: malformed expression for %s.%s", ErrEvalRequired, owner, name)
 		}
 		out = append(out, whereField{name: name, expr: expr})
@@ -699,10 +702,16 @@ func splitTopLevelBlocks(stripped string) []string {
 	lines := strings.Split(stripped, "\n")
 	var blocks []string
 	var cur []string
+	var bal delimBalance
+	onlyAttrs := true
+	attrChecked := 0
 	flush := func() {
 		if len(cur) > 0 {
 			blocks = append(blocks, strings.Join(cur, "\n"))
 			cur = nil
+			bal = delimBalance{}
+			onlyAttrs = true
+			attrChecked = 0
 		}
 	}
 	for _, line := range lines {
@@ -710,36 +719,51 @@ func splitTopLevelBlocks(stripped string) []string {
 		if trim == "" {
 			if len(cur) > 0 {
 				cur = append(cur, "")
+				bal.feedLine("")
 			}
 			continue
 		}
 		indented := len(line) > 0 && (line[0] == ' ' || line[0] == '\t')
-		if !indented && !declContinues(cur, trim) {
+		if !indented && !declContinues(cur, trim, &bal, &onlyAttrs, &attrChecked) {
 			flush()
 		}
 		cur = append(cur, line)
+		bal.feedLine(line)
 	}
 	flush()
 	return blocks
 }
 
-func declContinues(cur []string, nextTrim string) bool {
+func declContinues(cur []string, nextTrim string, bal *delimBalance, onlyAttrs *bool, attrChecked *int) bool {
 	if len(cur) == 0 {
 		return false
 	}
 	if strings.HasPrefix(nextTrim, "|") || strings.HasPrefix(nextTrim, "where") || strings.HasPrefix(nextTrim, "]") {
 		return true
 	}
-	joined := strings.Join(cur, "\n")
-	if !balancedDelims(joined) {
+	if !bal.balanced() {
 		return true
 	}
-	firstTrim := strings.TrimSpace(cur[0])
-	if !strings.HasPrefix(firstTrim, "@[") {
+	if !*onlyAttrs {
+		return false
+	}
+	for *attrChecked < len(cur) && strings.TrimSpace(cur[*attrChecked]) == "" {
+		*attrChecked++
+	}
+	if *attrChecked >= len(cur) {
+		return true
+	}
+	if !strings.HasPrefix(strings.TrimSpace(cur[*attrChecked]), "@[") {
+		*onlyAttrs = false
 		return false
 	}
 	// Only continue if every accumulated line so far is still inside leading `@[...]` attribute(s).
-	return stripLeadingAttrs(joined) == ""
+	if stripLeadingAttrs(strings.Join(cur[*attrChecked:], "\n")) == "" {
+		*attrChecked = len(cur)
+		return true
+	}
+	*onlyAttrs = false
+	return false
 }
 
 func stripLeadingAttrs(s string) string {
@@ -756,52 +780,81 @@ func stripLeadingAttrs(s string) string {
 	}
 }
 
-func balancedDelims(s string) bool {
-	depth := 0
-	inStr := false
+type delimBalance struct {
+	depth      int
+	inStr      bool
+	pendingEsc bool
+	underflow  bool
+	hasLines   bool
+}
+
+func (d *delimBalance) feed(s string) {
+	if d.underflow {
+		return
+	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if inStr {
+		if d.inStr {
+			if d.pendingEsc {
+				d.pendingEsc = false
+				continue
+			}
 			if c == '\\' {
-				if i+1 >= len(s) {
-					return false
-				}
-				i++
+				d.pendingEsc = true
 				continue
 			}
 			if c == '"' {
-				inStr = false
+				d.inStr = false
 			}
 			continue
 		}
 		if c == 0xE2 && i+2 < len(s) && s[i+1] == 0x9F {
 			if s[i+2] == 0xA8 {
-				depth++
+				d.depth++
 				i += 2
 				continue
 			}
 			if s[i+2] == 0xA9 {
-				if depth == 0 {
-					return false
+				if d.depth == 0 {
+					d.underflow = true
+					return
 				}
-				depth--
+				d.depth--
 				i += 2
 				continue
 			}
 		}
 		switch c {
 		case '"':
-			inStr = true
+			d.inStr = true
 		case '(', '[', '{':
-			depth++
+			d.depth++
 		case ')', ']', '}':
-			if depth == 0 {
-				return false
+			if d.depth == 0 {
+				d.underflow = true
+				return
 			}
-			depth--
+			d.depth--
 		}
 	}
-	return depth == 0 && !inStr
+}
+
+func (d *delimBalance) feedLine(line string) {
+	if d.hasLines && d.pendingEsc {
+		d.pendingEsc = false
+	}
+	d.hasLines = true
+	d.feed(line)
+}
+
+func (d *delimBalance) balanced() bool {
+	return !d.underflow && d.depth == 0 && !d.inStr
+}
+
+func balancedDelims(s string) bool {
+	var d delimBalance
+	d.feed(s)
+	return d.balanced()
 }
 
 func findMatchingBracket(s string, openIdx int, openChar, closeChar byte) int {
