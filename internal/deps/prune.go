@@ -14,16 +14,6 @@ import (
 	"github.com/orbitingflea/lean-fast/internal/lakefile"
 )
 
-// Deny-list checked ahead of expendableSuffixes so required proof, IR, trace,
-// native lib, JS widget, archive, and sidecar files can never be pruned.
-var protectedSuffixes = []string{
-	".olean", ".olean.hash", ".olean.server", ".olean.server.hash",
-	".olean.private", ".olean.private.hash",
-	".ir", ".ir.hash", ".ir.sig", ".ir.sig.hash", ".trace", ".trace.hash",
-	".so", ".so.hash", ".dylib", ".dylib.hash", ".dll", ".dll.hash",
-	".a", ".a.hash", ".ltar", ".ltar.hash", ".js", ".js.map", ".wasm",
-}
-
 // Opt-in expendable intermediates inside external package `.lake/build` dirs
 // (longest first for exact stem derivation). Under Lake v4.36
 // (`Module.checkArtifactsExist`), a subsequent `lake build` re-unpacks or
@@ -37,12 +27,6 @@ var expendableSuffixes = []string{
 func matchExpendable(base string) (string, bool) {
 	if base == "" || base[0] == '.' {
 		return "", false
-	}
-	low := strings.ToLower(base)
-	for _, s := range protectedSuffixes {
-		if strings.HasSuffix(low, s) {
-			return "", false
-		}
 	}
 	for _, s := range expendableSuffixes {
 		if strings.HasSuffix(base, s) && len(base) > len(s) {
@@ -97,20 +81,14 @@ func pruneNonProofFiles(ctx context.Context, projRoot string, idx *projectIndex,
 	type cand struct {
 		path  string
 		inode inodeKey
+		nlink uint64
 		has   bool
 		alloc int64
 	}
 	var cands []cand
-	kept := map[inodeKey]struct{}{}
-	nlinks := map[inodeKey]uint64{}
 	for _, root := range buildDirs {
 		rules := protByDir[canonPath(root)]
 		err = walkRealDirs(ctx, root, nil, func(p string, info fs.FileInfo) error {
-			m := fsutil.StatInode(info)
-			k := inodeKey{m.Dev, m.Ino}
-			if m.Valid && m.Nlink > nlinks[k] {
-				nlinks[k] = m.Nlink
-			}
 			suf, ok := matchExpendable(filepath.Base(p))
 			rel, rErr := filepath.Rel(root, p)
 			relSlash := filepath.ToSlash(rel)
@@ -122,12 +100,10 @@ func pruneNonProofFiles(ctx context.Context, projRoot string, idx *projectIndex,
 				}
 			}
 			if !ok || rErr != nil || strings.HasPrefix(relSlash, "bin/") || matchesRule(rules, stem) {
-				if m.Valid {
-					kept[k] = struct{}{}
-				}
 				return nil
 			}
-			cands = append(cands, cand{p, k, m.Valid, m.AllocBytes})
+			m := fsutil.StatInode(info)
+			cands = append(cands, cand{p, inodeKey{m.Dev, m.Ino}, m.Nlink, m.Valid, m.AllocBytes})
 			return nil
 		})
 		if err != nil {
@@ -151,10 +127,8 @@ func pruneNonProofFiles(ctx context.Context, projRoot string, idx *projectIndex,
 			reclaimed = satAdd(reclaimed, c.alloc)
 		} else {
 			unlinked[c.inode]++
-			if _, live := kept[c.inode]; !live {
-				if n := nlinks[c.inode]; n > 0 && unlinked[c.inode] == n {
-					reclaimed = satAdd(reclaimed, c.alloc)
-				}
+			if c.nlink > 0 && unlinked[c.inode] == c.nlink {
+				reclaimed = satAdd(reclaimed, c.alloc)
 			}
 		}
 	}
@@ -172,7 +146,7 @@ func matchesRule(rules []string, stem string) bool {
 
 func pkgBuildDir(pkgDir string) string {
 	if m, err := lakefile.ReadManifest(pkgDir); err == nil && m != nil && strings.TrimSpace(m.LakeDir) != "" {
-		return filepath.Join(subPath(pkgDir, m.LakeDir), "build")
+		return filepath.Join(lakefile.ResolveSubPath(pkgDir, strings.TrimSpace(m.LakeDir)), "build")
 	}
 	return filepath.Join(pkgDir, ".lake", "build")
 }
@@ -294,6 +268,22 @@ func collectCacheProtected(ctx context.Context, idx *projectIndex) map[string][]
 			enqTree(sd, []string{"Cache"})
 		}
 	}
+	protectExeNS := func(p *pkgInfo, segs []string, stem string) ([]string, bool) {
+		nsSegs := segs
+		if len(segs) > 1 {
+			nsSegs = segs[:len(segs)-1]
+		}
+		ns := strings.Join(nsSegs, "/")
+		if !otherLibOwns(p.cfg, p.hints.LibNames, ns) {
+			addRule(p, ns)
+			addRule(p, ns+"/")
+			return nsSegs, true
+		}
+		if len(segs) > 1 {
+			addRule(p, stem+"/")
+		}
+		return nil, false
+	}
 	for _, p := range pkgs {
 		if declaresCacheExe(p.cfg) {
 			for _, l := range p.cfg.Libs {
@@ -313,21 +303,10 @@ func collectCacheProtected(ctx context.Context, idx *projectIndex) map[string][]
 					stem := strings.Join(segs, "/")
 					if !strings.HasSuffix(spec, ".+") {
 						addRule(p, stem)
-						if l.SrcDir != "" {
-							enq(filepath.Join(l.SrcDir, rel))
-						}
+						enq(filepath.Join(l.SrcDir, rel))
 					}
 					if l.IsExe {
-						ns := segs[0]
-						if len(segs) > 1 {
-							ns = strings.Join(segs[:len(segs)-1], "/")
-						}
-						if !otherLibOwns(p.cfg, p.hints.LibNames, ns) {
-							addRule(p, ns)
-							addRule(p, ns+"/")
-						} else if len(segs) > 1 {
-							addRule(p, stem+"/")
-						}
+						protectExeNS(p, segs, stem)
 					} else if strings.HasSuffix(spec, ".+") || strings.HasSuffix(spec, ".*") || len(l.Globs) == 0 {
 						if len(l.Globs) > 0 {
 							addRule(p, stem+"/")
@@ -362,22 +341,10 @@ func collectCacheProtected(ctx context.Context, idx *projectIndex) map[string][]
 			for _, sd := range searchDirs {
 				enq(filepath.Join(sd, rel))
 			}
-			ns := segs[0]
-			if len(segs) > 1 {
-				ns = strings.Join(segs[:len(segs)-1], "/")
-			}
-			if !otherLibOwns(p.cfg, p.hints.LibNames, ns) {
-				addRule(p, ns)
-				addRule(p, ns+"/")
-				nsSegs := segs
-				if len(segs) > 1 {
-					nsSegs = segs[:len(segs)-1]
-				}
+			if nsSegs, owned := protectExeNS(p, segs, stem); owned {
 				for _, sd := range searchDirs {
 					enqTree(sd, nsSegs)
 				}
-			} else if len(segs) > 1 {
-				addRule(p, stem+"/")
 			}
 		}
 		if isMathlibName(p.name) || isMathlibName(p.cfg.PkgName) {

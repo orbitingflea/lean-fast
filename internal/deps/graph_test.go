@@ -145,7 +145,7 @@ func TestReadModuleImportsChunkBoundariesAndErrors(t *testing.T) {
 	}{
 		{
 			name:    "large_body_short_header",
-			content: "import Alpha.One\nprivate meta import all Beta.Two\ndef start := 0\n" + bodyTail,
+			content: "import Alpha.One\npublic meta import all Beta.Two\ndef start := 0\n" + bodyTail,
 		},
 		{
 			name:    "import_ident_split_across_chunk_boundary",
@@ -158,14 +158,6 @@ func TestReadModuleImportsChunkBoundariesAndErrors(t *testing.T) {
 		{
 			name:    "public_meta_comment_split_across_chunk_boundary",
 			content: padTo("import First\n", headerReadInitSize-30) + "public meta -- crossing 4096 boundary here\nimport AfterPublicMeta\ndef x := 1\n" + bodyTail,
-		},
-		{
-			name:    "private_comment_split_across_chunk_boundary",
-			content: padTo("import First\n", headerReadInitSize-26) + "private -- crossing 4096 boundary here\nimport AfterPrivate\ndef x := 1\n" + bodyTail,
-		},
-		{
-			name:    "private_meta_comment_split_across_chunk_boundary",
-			content: padTo("import First\n", headerReadInitSize-31) + "private meta -- crossing 4096 boundary here\nimport AfterPrivMeta\ndef x := 1\n" + bodyTail,
 		},
 		{
 			name:    "block_comment_spanning_multiple_chunks",

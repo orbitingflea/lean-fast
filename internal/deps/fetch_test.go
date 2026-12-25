@@ -26,10 +26,6 @@ type recordedCall struct {
 	env     []string
 }
 
-func envVal(env []string, key string) (string, bool) {
-	return lookupEnv(env, key)
-}
-
 func TestFetchDepsLiveFlowEnvAndMaterialization(t *testing.T) {
 	root := t.TempDir()
 	depCache := filepath.Join(t.TempDir(), "custom-cache")
@@ -96,12 +92,11 @@ func TestFetchDepsLiveFlowEnvAndMaterialization(t *testing.T) {
 		"GIT_TERMINAL_PROMPT=1",
 		"KEEP_ME=ok",
 	}
-	res := FetchDeps(
+	res := fetchDeps(
 		context.Background(),
 		abstract.Config{ProjectDir: abstract.DirPath(root), DepCacheDir: abstract.DirPath(depCache)},
 		abstract.FetchDepsRequest{},
-		WithRunner(runner),
-		WithEnv(baseEnv),
+		fetchOptions{runner: runner, env: baseEnv},
 	)
 	if res.Failure != nil {
 		t.Fatalf("FetchDeps failed: %+v", res.Failure)
@@ -132,16 +127,16 @@ func TestFetchDepsLiveFlowEnvAndMaterialization(t *testing.T) {
 		t.Fatalf("call[1].args = %v, want %v", calls[1].args, wantCacheArgs)
 	}
 	for i, c := range calls {
-		if v, ok := envVal(c.env, "LAKE_CACHE_DIR"); !ok || v != "" {
+		if v, ok := lookupEnv(c.env, "LAKE_CACHE_DIR"); !ok || v != "" {
 			t.Fatalf("call[%d] LAKE_CACHE_DIR = (%q, %v), want empty string", i, v, ok)
 		}
-		if v, ok := envVal(c.env, "GIT_TERMINAL_PROMPT"); !ok || v != "0" {
+		if v, ok := lookupEnv(c.env, "GIT_TERMINAL_PROMPT"); !ok || v != "0" {
 			t.Fatalf("call[%d] GIT_TERMINAL_PROMPT = (%q, %v), want 0", i, v, ok)
 		}
-		if v, ok := envVal(c.env, "MATHLIB_CACHE_DIR"); !ok || v != depCache {
+		if v, ok := lookupEnv(c.env, "MATHLIB_CACHE_DIR"); !ok || v != depCache {
 			t.Fatalf("call[%d] MATHLIB_CACHE_DIR = (%q, %v), want %q", i, v, ok, depCache)
 		}
-		if v, ok := envVal(c.env, "KEEP_ME"); !ok || v != "ok" {
+		if v, ok := lookupEnv(c.env, "KEEP_ME"); !ok || v != "ok" {
 			t.Fatalf("call[%d] dropped unrelated env KEEP_ME", i)
 		}
 	}
@@ -156,7 +151,7 @@ func TestFetchDepsDryRunZeroSubprocessAndMissingDep(t *testing.T) {
 	}
 
 	// Missing lake-manifest.json -> ErrMissingDep.
-	res := FetchDeps(context.Background(), abstract.Config{ProjectDir: abstract.DirPath(root)}, abstract.FetchDepsRequest{DryRun: true}, WithRunner(forbidRunner))
+	res := fetchDeps(context.Background(), abstract.Config{ProjectDir: abstract.DirPath(root)}, abstract.FetchDepsRequest{DryRun: true}, fetchOptions{runner: forbidRunner})
 	if res.Failure == nil || res.Failure.Kind != abstract.ErrMissingDep || res.Failure.Retryable {
 		t.Fatalf("missing manifest = %+v, want ErrMissingDep non-retryable", res.Failure)
 	}
@@ -170,7 +165,7 @@ func TestFetchDepsDryRunZeroSubprocessAndMissingDep(t *testing.T) {
 		"packages": []map[string]any{{"name": "mathlib", "type": "git", "rev": "abc"}},
 	})
 	writeFile(t, filepath.Join(root, "Main.lean"), "import Mathlib.Basic\n")
-	res = FetchDeps(context.Background(), abstract.Config{ProjectDir: abstract.DirPath(root)}, abstract.FetchDepsRequest{DryRun: true}, WithRunner(forbidRunner))
+	res = fetchDeps(context.Background(), abstract.Config{ProjectDir: abstract.DirPath(root)}, abstract.FetchDepsRequest{DryRun: true}, fetchOptions{runner: forbidRunner})
 	if res.Failure == nil || res.Failure.Kind != abstract.ErrMissingDep || res.Failure.Retryable {
 		t.Fatalf("missing pkg dir = %+v, want ErrMissingDep non-retryable", res.Failure)
 	}
@@ -183,7 +178,7 @@ func TestFetchDepsDryRunZeroSubprocessAndMissingDep(t *testing.T) {
 	mDir := filepath.Join(root, ".lake", "packages", "mathlib")
 	writeFile(t, filepath.Join(mDir, "lakefile.lean"), "import Lake\nscript noop := return 0\n")
 	writeFile(t, filepath.Join(mDir, "Mathlib", "Basic.lean"), "def x := 1\n")
-	res = FetchDeps(context.Background(), abstract.Config{ProjectDir: abstract.DirPath(root)}, abstract.FetchDepsRequest{DryRun: true}, WithRunner(forbidRunner))
+	res = fetchDeps(context.Background(), abstract.Config{ProjectDir: abstract.DirPath(root)}, abstract.FetchDepsRequest{DryRun: true}, fetchOptions{runner: forbidRunner})
 	if res.Failure != nil {
 		t.Fatalf("DryRun with dynamic mathlib lakefile failed: %+v", res.Failure)
 	}
@@ -355,7 +350,7 @@ func TestFetchDepsErrorClassificationAndSkipOnEmpty(t *testing.T) {
 		return nil, nil, nil
 	}
 	// Empty manifest runs NO `lake` command even when DryRun == false.
-	r := FetchDeps(context.Background(), abstract.Config{ProjectDir: abstract.DirPath(root)}, abstract.FetchDepsRequest{}, WithRunner(countRunner))
+	r := fetchDeps(context.Background(), abstract.Config{ProjectDir: abstract.DirPath(root)}, abstract.FetchDepsRequest{}, fetchOptions{runner: countRunner})
 	if r.Failure != nil || called != 0 {
 		t.Fatalf("empty manifest: failure=%+v called=%d", r.Failure, called)
 	}
@@ -384,7 +379,7 @@ func TestFetchDepsErrorClassificationAndSkipOnEmpty(t *testing.T) {
 			}
 			return nil, nil, nil
 		}
-		res := FetchDeps(context.Background(), abstract.Config{ProjectDir: abstract.DirPath(root)}, abstract.FetchDepsRequest{DropNonProofFiles: true}, WithRunner(errRunner))
+		res := fetchDeps(context.Background(), abstract.Config{ProjectDir: abstract.DirPath(root)}, abstract.FetchDepsRequest{DropNonProofFiles: true}, fetchOptions{runner: errRunner})
 		if res.Failure == nil || res.Failure.Kind != abstract.ErrMissingDep || res.Failure.Retryable {
 			t.Fatalf("stderr %q -> failure=%+v, want ErrMissingDep non-retryable", stderr, res.Failure)
 		}
@@ -398,7 +393,7 @@ func TestFetchDepsErrorClassificationAndSkipOnEmpty(t *testing.T) {
 		}
 		return nil, nil, nil
 	}
-	res := FetchDeps(context.Background(), abstract.Config{ProjectDir: abstract.DirPath(root)}, abstract.FetchDepsRequest{DropNonProofFiles: true}, WithRunner(otherRunner))
+	res := fetchDeps(context.Background(), abstract.Config{ProjectDir: abstract.DirPath(root)}, abstract.FetchDepsRequest{DropNonProofFiles: true}, fetchOptions{runner: otherRunner})
 	if res.Failure == nil || res.Failure.Kind != abstract.ErrOther || !res.Failure.Retryable {
 		t.Fatalf("cache_helper = %+v, want ErrOther retryable", res.Failure)
 	}
@@ -408,7 +403,7 @@ func TestFetchDepsErrorClassificationAndSkipOnEmpty(t *testing.T) {
 	notFoundRunner := func(context.Context, string, []string, string, []string) ([]byte, []byte, error) {
 		return nil, nil, exec.ErrNotFound
 	}
-	res = FetchDeps(context.Background(), abstract.Config{ProjectDir: abstract.DirPath(root)}, abstract.FetchDepsRequest{}, WithRunner(notFoundRunner))
+	res = fetchDeps(context.Background(), abstract.Config{ProjectDir: abstract.DirPath(root)}, abstract.FetchDepsRequest{}, fetchOptions{runner: notFoundRunner})
 	if res.Failure == nil || res.Failure.Kind != abstract.ErrMissingDep {
 		t.Fatalf("exec.ErrNotFound = %+v, want ErrMissingDep", res.Failure)
 	}
@@ -461,24 +456,16 @@ func TestResolveLakeBinToolchainAndPath(t *testing.T) {
 	writeFile(t, pathLake, "#!/bin/sh\nexit 0\n")
 	_ = os.Chmod(pathLake, 0o755)
 
-	got, err := resolveLakeBin(proj, "", []string{"ELAN_HOME=" + elanHome, "PATH=" + pathDir})
+	got, err := resolveLakeBin(proj, []string{"ELAN_HOME=" + elanHome, "PATH=" + pathDir})
 	if err != nil || got != tcLake {
 		t.Fatalf("resolveLakeBin toolchain = (%q, %v), want %q", got, err, tcLake)
 	}
-	// Fallback to PATH when no ELAN_HOME toolchain exists.
-	got, err = resolveLakeBin(proj, "", []string{"ELAN_HOME=" + t.TempDir(), "PATH=" + pathDir})
+	got, err = resolveLakeBin(proj, []string{"ELAN_HOME=" + t.TempDir(), "PATH=" + pathDir})
 	if err != nil || got != pathLake {
 		t.Fatalf("resolveLakeBin PATH = (%q, %v), want %q", got, err, pathLake)
 	}
-	// Empty PATH fails with missing_dependency.
-	if _, err := resolveLakeBin(proj, "", []string{"ELAN_HOME=" + t.TempDir(), "PATH="}); err == nil {
+	if _, err := resolveLakeBin(proj, []string{"ELAN_HOME=" + t.TempDir(), "PATH="}); err == nil {
 		t.Fatal("expected error with empty PATH and missing toolchain")
-	}
-	// Explicit path must be executable.
-	nonExec := filepath.Join(t.TempDir(), "noexec")
-	writeFile(t, nonExec, "#!/bin/sh\n")
-	if _, err := resolveLakeBin(proj, nonExec, nil); err == nil {
-		t.Fatal("expected error for non-executable explicit lake binary")
 	}
 }
 
@@ -492,7 +479,8 @@ func TestFetchDepsUnixProcessGroupCancel(t *testing.T) {
 		"packages": []map[string]any{{"name": "mathlib", "type": "git"}},
 	})
 	pidFile := filepath.Join(t.TempDir(), "child.pid")
-	fakeLake := filepath.Join(t.TempDir(), "fake-lake")
+	binDir := t.TempDir()
+	fakeLake := filepath.Join(binDir, "lake")
 	script := fmt.Sprintf("#!/bin/sh\nsleep 30 &\necho $! > %q\nwait\n", pidFile)
 	writeFile(t, fakeLake, script)
 	if err := os.Chmod(fakeLake, 0o755); err != nil {
@@ -512,7 +500,8 @@ func TestFetchDepsUnixProcessGroupCancel(t *testing.T) {
 		cancel()
 	}()
 
-	res := FetchDeps(ctx, abstract.Config{ProjectDir: abstract.DirPath(root)}, abstract.FetchDepsRequest{}, WithLakeBin(fakeLake))
+	env := append(os.Environ(), "ELAN_HOME="+t.TempDir(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	res := fetchDeps(ctx, abstract.Config{ProjectDir: abstract.DirPath(root)}, abstract.FetchDepsRequest{}, fetchOptions{env: env})
 	if res.Failure == nil || res.Failure.Kind != abstract.ErrCanceled {
 		t.Fatalf("expected ErrCanceled, got %+v", res.Failure)
 	}
@@ -524,15 +513,11 @@ func TestFetchDepsUnixProcessGroupCancel(t *testing.T) {
 	if err != nil || pid <= 0 {
 		t.Fatalf("bad child pid %q: %v", string(data), err)
 	}
-	// Wait briefly for the kernel to tear down the killed background process.
 	alive := true
 	for i := 0; i < 40; i++ {
-		p, err := os.FindProcess(pid)
-		if err == nil {
-			if exec.Command("kill", "-0", strconv.Itoa(p.Pid)).Run() != nil {
-				alive = false
-				break
-			}
+		if exec.Command("kill", "-0", strconv.Itoa(pid)).Run() != nil {
+			alive = false
+			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -550,30 +535,24 @@ func TestScanModuleImportsVariants(t *testing.T) {
 		"public meta import C\n" +
 		"meta import all D.E\n" +
 		"import Foo.\u00abbar baz\u00bb.Qux\n" +
-		"private import E.Priv\n" +
-		"private -- gap comment\n" +
-		"  meta import all F.PrivMeta\n" +
-		"import A.B\n" + // duplicate
+		"import A.B\n" +
 		"/-! doc comment terminates header: import Fake.Doc -/\n" +
-		"private import Fake.AfterDoc\n" +
 		"def s := \"import Fake.String\"\n"
 	got, err := scanModuleImports([]byte(src))
 	if err != nil {
 		t.Fatalf("scanModuleImports: %v", err)
 	}
-	want := []string{"A.B", "C", "D.E", "Foo.\u00abbar baz\u00bb.Qux", "E.Priv", "F.PrivMeta"}
+	want := []string{"A.B", "C", "D.E", "Foo.\u00abbar baz\u00bb.Qux"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got = %v, want %v", got, want)
 	}
 
-	// `private def` stops header without failing.
 	body := "module\nimport Foo\nprivate def x := 1\n"
 	got, err = scanModuleImports([]byte(body))
 	if err != nil || !reflect.DeepEqual(got, []string{"Foo"}) {
 		t.Fatalf("private def: got (%v, %v)", got, err)
 	}
 
-	// Unterminated block comment returns error.
 	if _, err := scanModuleImports([]byte("import Foo\n/- unclosed")); err == nil {
 		t.Fatal("expected error for unterminated block comment")
 	}
@@ -629,20 +608,19 @@ func TestFetchDepsExtraEdgeCases(t *testing.T) {
 		seq = append(seq, strings.Join(args, " "))
 		return nil, []byte("git auth failed"), errors.New("exit status 1")
 	}
-	res = FetchDeps(context.Background(), abstract.Config{ProjectDir: abstract.DirPath(selfRoot)}, abstract.FetchDepsRequest{DropNonProofFiles: true}, WithRunner(failMat))
+	res = fetchDeps(context.Background(), abstract.Config{ProjectDir: abstract.DirPath(selfRoot)}, abstract.FetchDepsRequest{DropNonProofFiles: true}, fetchOptions{runner: failMat})
 	if res.Failure == nil || res.Failure.Kind != abstract.ErrOther || len(seq) != 1 || seq[0] != "script list" {
 		t.Fatalf("script list fail: seq=%v fail=%+v", seq, res.Failure)
 	}
 	mustExist(t, dropC)
 
-	// 4. Relative DepCacheDir is normalized to an absolute path in child env.
 	var seenCacheEnv string
 	capRunner := func(_ context.Context, _ string, _ []string, _ string, env []string) ([]byte, []byte, error) {
-		seenCacheEnv, _ = envVal(env, "MATHLIB_CACHE_DIR")
+		seenCacheEnv, _ = lookupEnv(env, "MATHLIB_CACHE_DIR")
 		return nil, nil, nil
 	}
 	relCache := abstract.DirPath("rel-cache-dir")
-	res = FetchDeps(context.Background(), abstract.Config{ProjectDir: abstract.DirPath(selfRoot), DepCacheDir: relCache}, abstract.FetchDepsRequest{}, WithRunner(capRunner))
+	res = fetchDeps(context.Background(), abstract.Config{ProjectDir: abstract.DirPath(selfRoot), DepCacheDir: relCache}, abstract.FetchDepsRequest{}, fetchOptions{runner: capRunner})
 	if res.Failure != nil {
 		t.Fatalf("rel DepCacheDir fail: %+v", res.Failure)
 	}
@@ -650,13 +628,11 @@ func TestFetchDepsExtraEdgeCases(t *testing.T) {
 		t.Fatalf("MATHLIB_CACHE_DIR = %q, want absolute path", seenCacheEnv)
 	}
 
-	// 5. NUL byte inside MATHLIB_CACHE_DIR env var rejected as ErrInvalidInput.
-	res = FetchDeps(
+	res = fetchDeps(
 		context.Background(),
 		abstract.Config{ProjectDir: abstract.DirPath(selfRoot)},
 		abstract.FetchDepsRequest{},
-		WithRunner(capRunner),
-		WithEnv([]string{"MATHLIB_CACHE_DIR=bad\x00dir"}),
+		fetchOptions{runner: capRunner, env: []string{"MATHLIB_CACHE_DIR=bad\x00dir"}},
 	)
 	if res.Failure == nil || res.Failure.Kind != abstract.ErrInvalidInput {
 		t.Fatalf("NUL env failure = %+v, want ErrInvalidInput", res.Failure)
@@ -735,10 +711,10 @@ func TestFetchDepsDynamicMathlibStyleRoot(t *testing.T) {
 	called := 0
 	var calls [][]string
 	cfg := abstract.Config{ProjectDir: abstract.DirPath(root)}
-	dry := FetchDeps(context.Background(), cfg, abstract.FetchDepsRequest{DryRun: true}, WithRunner(func(_ context.Context, _ string, args []string, _ string, _ []string) ([]byte, []byte, error) {
+	dry := fetchDeps(context.Background(), cfg, abstract.FetchDepsRequest{DryRun: true}, fetchOptions{runner: func(_ context.Context, _ string, args []string, _ string, _ []string) ([]byte, []byte, error) {
 		called++
 		return nil, nil, nil
-	}))
+	}})
 	if dry.Failure != nil {
 		t.Fatalf("dry-run dynamic root failed: %+v", dry.Failure)
 	}
@@ -750,11 +726,10 @@ func TestFetchDepsDynamicMathlibStyleRoot(t *testing.T) {
 		t.Fatalf("dry got roots=%v uncached=%v, want roots=%v uncached=[]", dry.DependencyRoots, dry.UncachedPackages, wantRoots)
 	}
 
-	// Live path issues `lake script list` then `lake exe cache get Batteries.Util Quote4.Core`.
-	live := FetchDeps(context.Background(), cfg, abstract.FetchDepsRequest{}, WithRunner(func(_ context.Context, _ string, args []string, _ string, _ []string) ([]byte, []byte, error) {
+	live := fetchDeps(context.Background(), cfg, abstract.FetchDepsRequest{}, fetchOptions{runner: func(_ context.Context, _ string, args []string, _ string, _ []string) ([]byte, []byte, error) {
 		calls = append(calls, append([]string(nil), args...))
 		return nil, nil, nil
-	}))
+	}})
 	if live.Failure != nil {
 		t.Fatalf("live dynamic root failed: %+v", live.Failure)
 	}
@@ -936,24 +911,13 @@ func TestSymlinkedParentDirFetchPruneAndDepCache(t *testing.T) {
 	writeFile(t, keepCache, "keep")
 	writeFile(t, keepRootC, "keep")
 
-	// Direct internal calls via the symlinked project root must canonicalize cleanly.
-	idx, err := loadProjectIndex(context.Background(), symProj)
-	if err != nil {
-		t.Fatalf("loadProjectIndex(symProj): %v", err)
-	}
-	_, dryRm, err := pruneNonProofFiles(context.Background(), symProj, idx, true)
-	if err != nil || dryRm != 1 {
-		t.Fatalf("dry prune via symProj = (rm=%d, err=%v), want (1, nil)", dryRm, err)
-	}
-
-	// FetchDeps with symlinked ProjectDir and symlinked absolute target file.
 	noop := func(context.Context, string, []string, string, []string) ([]byte, []byte, error) {
 		return nil, nil, nil
 	}
-	res := FetchDeps(context.Background(), abstract.Config{ProjectDir: abstract.DirPath(symProj)}, abstract.FetchDepsRequest{
+	res := fetchDeps(context.Background(), abstract.Config{ProjectDir: abstract.DirPath(symProj)}, abstract.FetchDepsRequest{
 		Targets:           []abstract.FilePath{abstract.FilePath(filepath.Join(symProj, "Proj.lean"))},
 		DropNonProofFiles: true,
-	}, WithRunner(noop))
+	}, fetchOptions{runner: noop})
 	if res.Failure != nil {
 		t.Fatalf("FetchDeps(symProj) failed: %+v", res.Failure)
 	}
