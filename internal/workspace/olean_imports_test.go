@@ -64,9 +64,7 @@ func TestReadOleanImportsRealToolchainAndErrors(t *testing.T) {
 		copy(badVer, "olean")
 		badVer[5] = 99
 		badPath := filepath.Join(dir, "BadVer.olean")
-		if err := os.WriteFile(badPath, badVer, 0o644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, badPath, string(badVer))
 		if _, ok, err := readOleanImports(badPath); err == nil || ok {
 			t.Fatalf("expected error on unsupported olean version, got ok=%v err=%v", ok, err)
 		}
@@ -192,13 +190,8 @@ func TestExternalImportHeaderAndSeedCacheReuse(t *testing.T) {
 
 	pkgRoot := filepath.Join(proj, ".lake", "packages", "dep")
 	pkgLib := filepath.Join(pkgRoot, ".lake", "build", "lib", "lean")
-	if err := os.MkdirAll(pkgLib, 0o755); err != nil {
-		t.Fatal(err)
-	}
 	fooOlean := filepath.Join(pkgLib, "Foo.olean")
-	if err := os.WriteFile(fooOlean, preludeBytes, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, fooOlean, string(preludeBytes))
 
 	mustWriteFile(t, filepath.Join(proj, "App", "A.lean"), "import Foo\ndef a : Nat := 1\n")
 	mustWriteFile(t, filepath.Join(proj, "App", "B.lean"), "import Foo\ndef b : Nat := 2\n")
@@ -216,15 +209,7 @@ func TestExternalImportHeaderAndSeedCacheReuse(t *testing.T) {
 	}
 	targetDigest := func(p *CheckPlan, mod string) Hash256 {
 		t.Helper()
-		for _, lvl := range p.Levels {
-			for _, pm := range lvl {
-				if pm.Module == mod {
-					return pm.ExternalEnvDigest
-				}
-			}
-		}
-		t.Fatalf("module %s missing from plan", mod)
-		return Hash256{}
+		return planModuleByName(t, p, mod).ExternalEnvDigest
 	}
 
 	// Cold call decodes Foo.olean once (shared seed set across A and B).
@@ -330,15 +315,8 @@ func TestPlanCheckExternalDigestInvariantUnderUnrelatedTargetsAndShadowing(t *te
 		if err != nil {
 			t.Fatalf("PlanCheck(%v): %v", targets, err)
 		}
-		for _, lvl := range p.Levels {
-			for _, pm := range lvl {
-				if pm.Module == "App.A" {
-					return pm.ExternalEnvDigest, pm.OptsHash
-				}
-			}
-		}
-		t.Fatalf("App.A missing from plan for %v", targets)
-		return Hash256{}, Hash256{}
+		pm := planModuleByName(t, p, "App.A")
+		return pm.ExternalEnvDigest, pm.OptsHash
 	}
 
 	soloExt1, soloOpts1 := getExt("App/A.lean")
@@ -362,19 +340,22 @@ func TestPlanCheckExternalDigestInvariantUnderUnrelatedTargetsAndShadowing(t *te
 	}
 }
 
+type mockDigestEntry struct {
+	stamp fsutil.StrictFileStamp
+	sum   fsutil.Hash256
+}
+
+type mockOleanEntry struct {
+	stamp   fsutil.StrictFileStamp
+	imports []string
+	isV2    bool
+}
+
 type mockExternalStampCache struct {
-	mu           sync.Mutex
-	prefetchBat  int
-	prefetchDirs int
-	digests      map[string]struct {
-		stamp fsutil.StrictFileStamp
-		sum   fsutil.Hash256
-	}
-	oleans map[string]struct {
-		stamp   fsutil.StrictFileStamp
-		imports []string
-		isV2    bool
-	}
+	mu          sync.Mutex
+	prefetchBat int
+	digests     map[string]mockDigestEntry
+	oleans      map[string]mockOleanEntry
 	oleanHits   int
 	oleanMisses int
 	oleanStores int
@@ -382,23 +363,12 @@ type mockExternalStampCache struct {
 
 func newMockExternalStampCache() *mockExternalStampCache {
 	return &mockExternalStampCache{
-		digests: make(map[string]struct {
-			stamp fsutil.StrictFileStamp
-			sum   fsutil.Hash256
-		}),
-		oleans: make(map[string]struct {
-			stamp   fsutil.StrictFileStamp
-			imports []string
-			isV2    bool
-		}),
+		digests: make(map[string]mockDigestEntry),
+		oleans:  make(map[string]mockOleanEntry),
 	}
 }
 
-func (m *mockExternalStampCache) PrefetchDir(string) {
-	m.mu.Lock()
-	m.prefetchDirs++
-	m.mu.Unlock()
-}
+func (m *mockExternalStampCache) PrefetchDir(string) {}
 
 func (m *mockExternalStampCache) PrefetchPaths(paths []string) {
 	if len(paths) == 0 {
@@ -421,10 +391,7 @@ func (m *mockExternalStampCache) LookupDigest(path string, stamp fsutil.StrictFi
 func (m *mockExternalStampCache) StoreDigest(path string, stamp fsutil.StrictFileStamp, sum fsutil.Hash256) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.digests[filepath.Clean(path)] = struct {
-		stamp fsutil.StrictFileStamp
-		sum   fsutil.Hash256
-	}{stamp: stamp, sum: sum}
+	m.digests[filepath.Clean(path)] = mockDigestEntry{stamp: stamp, sum: sum}
 }
 
 func (m *mockExternalStampCache) LookupOleanImports(path string, stamp fsutil.StrictFileStamp) ([]string, bool, bool) {
@@ -442,11 +409,7 @@ func (m *mockExternalStampCache) StoreOleanImports(path string, stamp fsutil.Str
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.oleanStores++
-	m.oleans[filepath.Clean(path)] = struct {
-		stamp   fsutil.StrictFileStamp
-		imports []string
-		isV2    bool
-	}{stamp: stamp, imports: slices.Clone(imports), isV2: isV2}
+	m.oleans[filepath.Clean(path)] = mockOleanEntry{stamp: stamp, imports: slices.Clone(imports), isV2: isV2}
 }
 
 func TestPersistentOleanImportsCacheWaveBatchAndBypass(t *testing.T) {
@@ -468,20 +431,11 @@ func TestPersistentOleanImportsCacheWaveBatchAndBypass(t *testing.T) {
 	}
 
 	pkgLib := filepath.Join(t.TempDir(), "dep", ".lake", "build", "lib", "lean")
-	if err := os.MkdirAll(pkgLib, 0o755); err != nil {
-		t.Fatal(err)
-	}
 	fooPath := filepath.Join(pkgLib, "Foo.olean")
-	if err := os.WriteFile(fooPath, coreBytes, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(pkgLib, "Foo.olean.server"), []byte("srv-part"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, fooPath, string(coreBytes))
+	mustWriteFile(t, filepath.Join(pkgLib, "Foo.olean.server"), "srv-part")
 	barPath := filepath.Join(pkgLib, "Bar.olean")
-	if err := os.WriteFile(barPath, []byte("stub-bar"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, barPath, "stub-bar")
 	pkgDirs := []ReadOnlySearchDir{ReadOnlySearchDir(pkgLib)}
 
 	// Clear in-memory olean cache and restore after test.
@@ -585,9 +539,7 @@ func TestPersistentOleanImportsCacheWaveBatchAndBypass(t *testing.T) {
 
 	// TOCTOU race: stale pre-read FileInfo captured before write must NOT cache under old stamp.
 	racePath := filepath.Join(t.TempDir(), "Race.olean")
-	if err := os.WriteFile(racePath, []byte("aaaa"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, racePath, "aaaa")
 	fixed := time.Unix(1700000200, 123000)
 	_ = os.Chtimes(racePath, fixed, fixed)
 	staleSt, err := os.Stat(racePath)
@@ -597,9 +549,7 @@ func TestPersistentOleanImportsCacheWaveBatchAndBypass(t *testing.T) {
 	// Overwrite with a different size and restore the same mtime. A same-size overwrite can land
 	// in the same coarse ctime tick and leave the stamp unchanged, so the size change keeps the
 	// stale stamp distinct from the live file on every run.
-	if err := os.WriteFile(racePath, []byte("bbbbb"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, racePath, "bbbbb")
 	_ = os.Chtimes(racePath, fixed, fixed)
 	liveSt, err := os.Stat(racePath)
 	if err != nil {

@@ -26,34 +26,6 @@ type ParsedHeader struct {
 	HeaderEndByte int          `json:"-"`
 }
 
-// HeaderRootStatus classifies `<Root>.lean` for library header lint parity.
-type HeaderRootStatus uint8
-
-const (
-	HeaderRootAbsent HeaderRootStatus = iota
-	HeaderRootSelf
-	HeaderRootListed
-	HeaderRootUnlisted
-	HeaderRootMalformed
-)
-
-func (s HeaderRootStatus) String() string {
-	switch s {
-	case HeaderRootAbsent:
-		return "absent"
-	case HeaderRootSelf:
-		return "self"
-	case HeaderRootListed:
-		return "listed"
-	case HeaderRootUnlisted:
-		return "unlisted"
-	case HeaderRootMalformed:
-		return "malformed"
-	default:
-		return "unknown"
-	}
-}
-
 type headerScanner struct {
 	src []byte
 	pos int

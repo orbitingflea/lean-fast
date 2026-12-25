@@ -414,8 +414,6 @@ type externalImportCache struct {
 	mods          map[string]externalModuleRecord
 	natLibs       map[string][]externalPartHash
 	fullTree      map[string]Hash256
-	nativeErr     map[string]error
-	srcRootsBy    map[string][]string
 	digestBySeeds map[Hash256]Hash256
 }
 
@@ -449,8 +447,6 @@ func newExternalImportCache(
 		mods:          make(map[string]externalModuleRecord),
 		natLibs:       make(map[string][]externalPartHash),
 		fullTree:      make(map[string]Hash256),
-		nativeErr:     make(map[string]error),
-		srcRootsBy:    make(map[string][]string),
 		digestBySeeds: make(map[Hash256]Hash256),
 	}
 }
@@ -462,21 +458,15 @@ func (c *externalImportCache) hashOpts() fsutil.HashOptions {
 	return fsutil.HashOptions{Cache: c.digestCache}
 }
 
-func (c *externalImportCache) candidateSourceRoots(searchDir string) []string {
-	if cached, ok := c.srcRootsBy[searchDir]; ok {
-		return cached
-	}
-	var roots []string
-	// Standard Lake layout: `<pkg>/.lake/build/lib/lean` -> package root is 4 parents up.
+func candidateSourceRoots(searchDir string) []string {
 	if filepath.Base(searchDir) == "lean" &&
 		filepath.Base(filepath.Dir(searchDir)) == "lib" &&
 		filepath.Base(filepath.Dir(filepath.Dir(searchDir))) == "build" &&
 		filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(searchDir)))) == ".lake" {
 		pkgRoot := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(searchDir))))
-		roots = append(roots, pkgRoot, filepath.Join(pkgRoot, "src"))
+		return []string{pkgRoot, filepath.Join(pkgRoot, "src")}
 	}
-	c.srcRootsBy[searchDir] = roots
-	return roots
+	return nil
 }
 
 func (c *externalImportCache) scanSiblingLeanImports(searchDir, mod string) ([]string, bool) {
@@ -484,7 +474,7 @@ func (c *externalImportCache) scanSiblingLeanImports(searchDir, mod string) ([]s
 	if !hasSafeModuleSegments(segs) {
 		return nil, false
 	}
-	for _, root := range c.candidateSourceRoots(searchDir) {
+	for _, root := range candidateSourceRoots(searchDir) {
 		p := filepath.Join(append([]string{root}, segs...)...) + ".lean"
 		raw, err := os.ReadFile(p)
 		if err != nil {
@@ -651,9 +641,6 @@ func (c *externalImportCache) nativeLibHashes(searchDir string) ([]externalPartH
 	if cached, ok := c.natLibs[searchDir]; ok {
 		return cached, nil
 	}
-	if prevErr, ok := c.nativeErr[searchDir]; ok {
-		return nil, prevErr
-	}
 	parentLib := filepath.Dir(searchDir)
 	if filepath.Base(searchDir) != "lean" || filepath.Base(parentLib) != "lib" {
 		c.natLibs[searchDir] = nil
@@ -665,7 +652,6 @@ func (c *externalImportCache) nativeLibHashes(searchDir string) ([]externalPartH
 			c.natLibs[searchDir] = nil
 			return nil, nil
 		}
-		c.nativeErr[searchDir] = err
 		return nil, err
 	}
 	sort.Slice(ents, func(i, j int) bool { return ents[i].Name() < ents[j].Name() })
@@ -686,7 +672,6 @@ func (c *externalImportCache) nativeLibHashes(searchDir string) ([]externalPartH
 		p := filepath.Join(parentLib, name)
 		st, sErr := os.Stat(p)
 		if sErr != nil {
-			c.nativeErr[searchDir] = sErr
 			return nil, sErr
 		}
 		if st.IsDir() {
@@ -706,7 +691,6 @@ func (c *externalImportCache) nativeLibHashes(searchDir string) ([]externalPartH
 	for _, lf := range libs {
 		sum, hErr := fsutil.StrictHashFileWithOptions(lf.path, lf.info, hashOpts)
 		if hErr != nil {
-			c.nativeErr[searchDir] = hErr
 			return nil, hErr
 		}
 		out = append(out, externalPartHash{suffix: lf.name, sum: sum})
@@ -727,7 +711,7 @@ func (c *externalImportCache) fallbackDirTreeHash(searchDir string) (Hash256, er
 	return sum, nil
 }
 
-func (c *externalImportCache) seedCacheKey(tc Toolchain, seeds []string, localMods map[string]bool) Hash256 {
+func (c *externalImportCache) seedCacheKey(seeds []string, localMods map[string]bool) Hash256 {
 	sortedSeeds := make([]string, 0, len(seeds))
 	seen := make(map[string]bool, len(seeds))
 	for _, s := range seeds {
@@ -749,11 +733,6 @@ func (c *externalImportCache) seedCacheKey(tc Toolchain, seeds []string, localMo
 
 	h := sha256.New()
 	fsutil.WriteFramed(h, []byte("ext_imports_v1"))
-	fsutil.WriteFramed(h, tc.Digest[:])
-	fsutil.WriteUint64(h, uint64(len(c.pkgDirs)))
-	for _, d := range c.pkgDirs {
-		fsutil.WriteFramed(h, []byte(d))
-	}
 	fsutil.WriteUint64(h, uint64(len(sortedSeeds)))
 	for _, s := range sortedSeeds {
 		fsutil.WriteFramed(h, []byte(s))
@@ -771,7 +750,7 @@ func (c *externalImportCache) seedCacheKey(tc Toolchain, seeds []string, localMo
 // excluding any module listed in localMods (which are hashed via their local export digests).
 // Identical closures are memoized within a single PlanCheck call.
 func (c *externalImportCache) computeDigest(tc Toolchain, seedModules []string, localMods map[string]bool) (Hash256, error) {
-	cacheKey := c.seedCacheKey(tc, seedModules, localMods)
+	cacheKey := c.seedCacheKey(seedModules, localMods)
 	if sum, hit := c.digestBySeeds[cacheKey]; hit {
 		return sum, nil
 	}

@@ -1,7 +1,6 @@
 package workspace
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -19,9 +18,7 @@ func TestLoadProjectConfigValidationAndPriority(t *testing.T) {
 	t.Run("valid_config_and_donor_fallback", func(t *testing.T) {
 		wt := t.TempDir()
 		donor := t.TempDir()
-		if err := os.WriteFile(filepath.Join(donor, ProjectConfigFileName), []byte(`{"max_private_mb": 1024}`), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(donor, ProjectConfigFileName), `{"max_private_mb": 1024}`)
 		cfg, p, err := LoadProjectConfig(wt, donor)
 		if err != nil {
 			t.Fatalf("LoadProjectConfig fallback: %v", err)
@@ -30,9 +27,7 @@ func TestLoadProjectConfigValidationAndPriority(t *testing.T) {
 			t.Fatalf("unexpected fallback result cfg=%+v path=%q", cfg, p)
 		}
 
-		if err := os.WriteFile(filepath.Join(wt, ProjectConfigFileName), []byte(`{"max_private_mb": 512}`), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(wt, ProjectConfigFileName), `{"max_private_mb": 512}`)
 		cfg, p, err = LoadProjectConfig(wt, donor)
 		if err != nil || cfg.MaxInstanceMB != 512 || p != filepath.Join(wt, ProjectConfigFileName) {
 			t.Fatalf("expected worktree override 512, got cfg=%+v path=%q err=%v", cfg, p, err)
@@ -49,9 +44,7 @@ func TestLoadProjectConfigValidationAndPriority(t *testing.T) {
 		for name, raw := range cases {
 			dir := t.TempDir()
 			cfgPath := filepath.Join(dir, ProjectConfigFileName)
-			if err := os.WriteFile(cfgPath, []byte(raw), 0o644); err != nil {
-				t.Fatal(err)
-			}
+			mustWriteFile(t, cfgPath, raw)
 			_, _, err := LoadProjectConfig(dir)
 			if err == nil || !strings.Contains(err.Error(), cfgPath) {
 				t.Fatalf("case %s: expected error naming %s, got %v", name, cfgPath, err)
