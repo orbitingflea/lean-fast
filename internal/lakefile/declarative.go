@@ -281,11 +281,11 @@ func parseDeclarativeTarget(afterKW string, isExe bool) (LibTargetSpec, error) {
 	if isExe {
 		declKind = "lean_exe"
 	}
-	name, body, hasWhere, err := splitStrictDeclHeaderAndBody(afterKW, declKind)
+	rawName, body, hasWhere, err := splitStrictDeclHeaderAndBody(afterKW, declKind)
 	if err != nil {
 		return LibTargetSpec{}, err
 	}
-	name = CleanTargetName(name)
+	name := CleanTargetName(rawName)
 	spec := LibTargetSpec{
 		Name:  name,
 		IsExe: isExe,
@@ -409,11 +409,11 @@ func parseDeclarativeTarget(afterKW string, isExe bool) (LibTargetSpec, error) {
 		}
 	}
 
-	if isExe && !hasExplicitRoot && name != "" {
-		spec.Roots = cleanModList([]string{name})
+	if isExe && !hasExplicitRoot && rawName != "" {
+		spec.Roots = cleanModList([]string{rawName})
 	}
-	if !isExe && !hasExplicitRoots && name != "" {
-		spec.Roots = cleanModList([]string{name})
+	if !isExe && !hasExplicitRoots && rawName != "" {
+		spec.Roots = cleanModList([]string{rawName})
 	}
 	return spec, nil
 }
@@ -652,11 +652,18 @@ func consumeDeclNameToken(s string) (name, rest string, ok bool) {
 		return "", "", false
 	}
 	if s[0] == '"' {
-		return consumeStringToken(s)
+		val, tail, ok := consumeStringToken(s)
+		if !ok || val == "" {
+			return "", "", false
+		}
+		return leanlex.FormatModuleSegments([]string{val}), tail, true
 	}
 	if strings.HasPrefix(s, guilOpen) {
 		inner, tail, found := readGuillemet(s)
-		return inner, tail, found && inner != ""
+		if !found || inner == "" {
+			return "", "", false
+		}
+		return guilOpen + inner + guilClose, tail, true
 	}
 	i := 0
 	for i < len(s) {
