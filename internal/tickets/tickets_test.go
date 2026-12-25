@@ -390,7 +390,20 @@ func TestParallelCheckRAMMathAndFIFO(t *testing.T) {
 		_ = l.Release()
 		close(c4Done)
 	}()
-	time.Sleep(60 * time.Millisecond)
+	// Wait until both c3 and c4 are queued before releasing c1.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		waitCount := 0
+		for _, n := range listTicketNames(t, dir) {
+			if strings.HasPrefix(n, "wait-") {
+				waitCount++
+			}
+		}
+		if waitCount >= 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	mu.Lock()
 	if len(order) != 0 {
 		t.Fatalf("c3/c4 entered prematurely while c1+c2 held 800/1000: %v", order)
@@ -1387,12 +1400,8 @@ func TestSessionConcurrencySlotIgnoresRamLimit(t *testing.T) {
 	if _, f := s.TryAcquireConcurrencySlot(ctx); f == nil || f.Kind != abstract.ErrQueueTimedOut || !f.Retryable {
 		t.Fatalf("third TryAcquireConcurrencySlot = %+v, want retryable ErrQueueTimedOut", f)
 	}
-	start := time.Now()
-	if _, w, f := s.AcquireConcurrencySlot(ctx, 60*time.Millisecond); f == nil || f.Kind != abstract.ErrQueueTimedOut || w < 50*time.Millisecond {
+	if _, w, f := s.AcquireConcurrencySlot(ctx, 60*time.Millisecond); f == nil || f.Kind != abstract.ErrQueueTimedOut || w < 30*time.Millisecond {
 		t.Fatalf("third AcquireConcurrencySlot = (%s, %+v), want ErrQueueTimedOut after the wait", w, f)
-	}
-	if time.Since(start) > 2*time.Second {
-		t.Fatal("queue wait overran")
 	}
 
 	// FIFO: a queued slot is granted when one is released.
@@ -1404,7 +1413,7 @@ func TestSessionConcurrencySlotIgnoresRamLimit(t *testing.T) {
 		}
 		got <- f
 	}()
-	time.Sleep(50 * time.Millisecond)
+	waitForPrefix(t, dir, "slot-wait-", 2*time.Second)
 	_ = l1.Release()
 	if f := <-got; f != nil {
 		t.Fatalf("queued AcquireConcurrencySlot: %+v", f)

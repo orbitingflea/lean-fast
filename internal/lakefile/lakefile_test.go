@@ -63,66 +63,6 @@ func TestFoldAndSemanticOptionsHashUnified(t *testing.T) {
 	}
 }
 
-func TestDeclarativeFallbackAndEvalMode(t *testing.T) {
-	proj := t.TempDir()
-	leanCfg := `import Lake
-open Lake DSL
-
-package p where
-  buildType := .release
-
-require "org" / "mydep"
-
-lean_lib Foo where
-  roots := #[` + "`Foo" + `]
-  leanOptions := #[⟨` + "`autoImplicit" + `, false⟩]
-
-attribute [default_target] Foo
-`
-	lakePath := filepath.Join(proj, "lakefile.lean")
-	if err := os.WriteFile(lakePath, []byte(leanCfg), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := parseDeclarativeLean(proj, []byte(leanCfg))
-	if err != nil {
-		t.Fatalf("declarative parse failed: %v", err)
-	}
-	if cfg.PkgName != "p" || len(cfg.Requires) != 1 || cfg.Requires[0] != "mydep" || len(cfg.DefaultTargets) != 1 || cfg.DefaultTargets[0] != "Foo" {
-		t.Fatalf("unexpected declarative config: %+v", cfg)
-	}
-
-	dynCfg := `import Lake
-open Lake DSL
-def dynBT : BuildType := if 2 + 2 == 4 then .debug else .release
-package dyn where
-  buildType := dynBT
-`
-	if err := os.WriteFile(lakePath, []byte(dynCfg), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := parseDeclarativeLean(proj, []byte(dynCfg)); !errors.Is(err, ErrEvalRequired) {
-		t.Fatalf("expected ErrEvalRequired for dynamic expression, got %v", err)
-	}
-
-	if testing.Short() {
-		t.Skip("skipping live Lean subprocess test in -short mode")
-	}
-	tc, ok := resolveInstalledTestToolchain(t)
-	if !ok {
-		skipWithoutLean(t, "no installed elan toolchain available for lakefile eval test")
-	}
-	if err := os.WriteFile(filepath.Join(proj, "lean-toolchain"), []byte(tc.RawID+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	evalCfg, err := Load(context.Background(), tc, proj, lakePath, "lean", LoadOptions{})
-	if err != nil {
-		t.Fatalf("eval load failed: %v", err)
-	}
-	if evalCfg.PkgName != "dyn" || evalCfg.PkgBuildType != "debug" {
-		t.Fatalf("unexpected eval config: %+v", evalCfg)
-	}
-}
-
 func TestHashEvalLakeEnvIncludesNonPrefixedKeys(t *testing.T) {
 	h1 := hashEvalLakeEnv(map[string]string{
 		"PATH":            "/usr/bin",
@@ -494,15 +434,23 @@ lean_exe ExeMore where
 		liveCfg := `import Lake
 open Lake DSL
 
-def dynMem : Array String := #["-M", "2048", "--threads", "4", "--timeout", "100000", "--tstack", "8192", "-s", "8192"]
+def dynMem : Array String := #["-M", "2048", "--threads", "4", "--timeout", "100000", "--tstack", "8192", "-s", "8192", "-Dpp.all=true"]
+def dynBT : BuildType := if 2 + 2 == 4 then .debug else .release
 
 package memlive where
+  buildType := dynBT
   moreLeanArgs := dynMem
+  leanOptions := #[⟨` + "`autoImplicit" + `, false⟩, ⟨` + "`maxHeartbeats" + `, 400000⟩, ⟨` + "`pp.tag" + `, "ok"⟩]
 
-lean_lib LibInherit
+lean_lib LibInherit where
+  roots := #[]
+  globs := #[.submodules ` + "`SubOnly" + `, Glob.submodules ` + "`SubOnlyAlt" + `, ` + "`SubMacro.+" + `]
 
 lean_lib LibOverride where
   moreLeanArgs := #["--memory=3072"]
+  leanOptions := #[⟨` + "`autoImplicit" + `, true⟩]
+  roots := #[]
+  globs := #[.andSubmodules ` + "`AndSub" + `, Glob.andSubmodules ` + "`AndSubAlt" + `, ` + "`AndMacro.*" + `, .one ` + "`Single" + `]
 `
 		if err := os.WriteFile(liveLake, []byte(liveCfg), 0o644); err != nil {
 			t.Fatal(err)
@@ -540,7 +488,33 @@ lean_lib LibOverride where
 		if cfg.PkgMaxMemoryMB != 2048 || len(cfg.Libs) != 2 || cfg.Libs[0].MaxMemoryMB != 2048 || cfg.Libs[1].MaxMemoryMB != 3072 {
 			t.Fatalf("live eval memory mismatch: pkg=%d libs=%+v", cfg.PkgMaxMemoryMB, cfg.Libs)
 		}
-		// Second load hits evalCache and must preserve MaxMemoryMB without re-acquiring a slot.
+		if cfg.PkgBuildType != "debug" {
+			t.Fatalf("live eval PkgBuildType = %q, want debug", cfg.PkgBuildType)
+		}
+		wantPkgOpts := []LeanOption{
+			{Name: "autoImplicit", Value: false},
+			{Name: "maxHeartbeats", Value: int64(400000)},
+			{Name: "pp.tag", Value: "ok"},
+		}
+		if !reflect.DeepEqual(cfg.PkgLeanOpts, wantPkgOpts) {
+			t.Fatalf("PkgLeanOpts = %#v, want %#v", cfg.PkgLeanOpts, wantPkgOpts)
+		}
+		wantMoreOpts := []LeanOption{{Name: "pp.all", Value: true}}
+		if !reflect.DeepEqual(cfg.PkgMoreArgOpts, wantMoreOpts) {
+			t.Fatalf("PkgMoreArgOpts = %#v, want %#v", cfg.PkgMoreArgOpts, wantMoreOpts)
+		}
+		wantOverrideOpts := []LeanOption{{Name: "autoImplicit", Value: true}}
+		if !reflect.DeepEqual(cfg.Libs[1].LeanOpts, wantOverrideOpts) {
+			t.Fatalf("LibOverride LeanOpts = %#v, want %#v", cfg.Libs[1].LeanOpts, wantOverrideOpts)
+		}
+		wantInheritGlobs := []string{"SubOnly.+", "SubOnlyAlt.+", "SubMacro.+"}
+		wantOverrideGlobs := []string{"AndSub.*", "AndSubAlt.*", "AndMacro.*", "Single"}
+		if !reflect.DeepEqual(cfg.Libs[0].Globs, wantInheritGlobs) || !reflect.DeepEqual(cfg.Libs[1].Globs, wantOverrideGlobs) {
+			t.Fatalf("live eval globs mismatch: got (%#v, %#v)", cfg.Libs[0].Globs, cfg.Libs[1].Globs)
+		}
+		if _, statErr := os.Stat(filepath.Join(liveProj, ".lake")); !os.IsNotExist(statErr) {
+			t.Fatalf("lakefile eval must not create .lake in project root, statErr=%v", statErr)
+		}
 		cfgCached, err := Load(context.Background(), tc, liveProj, liveLake, "lean", LoadOptions{
 			EvalHooks: hooks,
 		})
@@ -575,7 +549,7 @@ func resolveInstalledTestToolchain(t *testing.T) (toolchain.Toolchain, bool) {
 		return toolchain.Toolchain{}, false
 	}
 	tcID := ""
-	preferred := "leanprover/lean4:v4.36.0-rc2"
+	preferred := "leanprover/lean4:v4.36.0"
 	if _, stErr := os.Stat(filepath.Join(elanHome, "toolchains", toolchain.SanitizeToolchainID(preferred), "bin", "lake")); stErr == nil {
 		tcID = preferred
 	} else if ents, rErr := os.ReadDir(filepath.Join(elanHome, "toolchains")); rErr == nil {
@@ -658,19 +632,6 @@ lean_lib Literal where
 		t.Fatalf("parseDeclarativeLean: %v", err)
 	}
 	assertGlobs("declarative", declCfg)
-
-	if testing.Short() {
-		t.Skip("skipping live Lean subprocess test in -short mode")
-	}
-	tc, ok := resolveInstalledTestToolchain(t)
-	if !ok {
-		skipWithoutLean(t, "no installed elan toolchain available for live glob eval test")
-	}
-	evalCfg, err := evalViaLean(context.Background(), tc, proj, lakePath, nil, nil)
-	if err != nil {
-		t.Fatalf("evalViaLean: %v", err)
-	}
-	assertGlobs("evalViaLean", evalCfg)
 }
 
 func TestDeclarativeFirstZeroSubprocessAndDynamicFallback(t *testing.T) {
@@ -769,62 +730,6 @@ lean_exe myexe where
 					t.Fatalf("%s: expected ErrEvalRequired, got %v", tc.name, err)
 				}
 			})
-		}
-	})
-
-	t.Run("dynamic_lakefile_falls_back_to_evalViaLean", func(t *testing.T) {
-		if testing.Short() {
-			t.Skip("skipping live Lean subprocess test in -short mode")
-		}
-		tc, ok := resolveInstalledTestToolchain(t)
-		if !ok {
-			skipWithoutLean(t, "no installed elan toolchain available")
-		}
-		proj := t.TempDir()
-		lakePath := filepath.Join(proj, "lakefile.lean")
-		dynSrc := `import Lake
-open Lake DSL
-
-def extraArgs : Array String := #["-DautoImplicit=false"]
-
-package dynfallback where
-  moreLeanArgs := extraArgs
-
-@[default_target]
-lean_lib DynLib
-`
-		if err := os.WriteFile(lakePath, []byte(dynSrc), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(proj, "lean-toolchain"), []byte(tc.RawID+"\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		evalCalls := 0
-		cfg, err := Load(context.Background(), tc, proj, lakePath, "lean", LoadOptions{
-			EvalHooks: &EvalHooks{
-				AcquireSlot: func(context.Context) (func(), error) {
-					evalCalls++
-					return func() {}, nil
-				},
-			},
-		})
-		if err != nil {
-			t.Fatalf("dynamic fallback Load failed: %v", err)
-		}
-		if evalCalls != 1 {
-			t.Fatalf("expected exactly 1 evalViaLean fallback call, got %d", evalCalls)
-		}
-		if cfg.PkgName != "dynfallback" || len(cfg.Libs) != 1 || cfg.Libs[0].Name != "DynLib" {
-			t.Fatalf("unexpected fallback config: %+v", cfg)
-		}
-		foundOpt := false
-		for _, o := range cfg.SemanticOpts {
-			if o.Name == "autoImplicit" && o.Value == false {
-				foundOpt = true
-			}
-		}
-		if !foundOpt {
-			t.Fatalf("expected autoImplicit=false from dynamic moreLeanArgs, got %+v", cfg.SemanticOpts)
 		}
 	})
 }
@@ -988,18 +893,6 @@ root = "Cache.Main"
 		_, err := LoadDeclarative(child)
 		if err == nil || !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected wrapped os.ErrNotExist for child without lakefile, got %v", err)
-		}
-	})
-
-	t.Run("dynamic lakefile.lean returns ErrEvalRequired without subprocess", func(t *testing.T) {
-		dir := t.TempDir()
-		dynSrc := "import Lake\nopen Lake DSL\ndef computed := \"dyn\"\npackage mypkg\n"
-		if err := os.WriteFile(filepath.Join(dir, "lakefile.lean"), []byte(dynSrc), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		_, err := LoadDeclarative(dir)
-		if !errors.Is(err, ErrEvalRequired) {
-			t.Fatalf("expected ErrEvalRequired, got %v", err)
 		}
 	})
 

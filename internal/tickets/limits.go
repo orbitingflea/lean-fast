@@ -11,7 +11,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 
@@ -36,10 +35,6 @@ var ErrInvalidInput = errors.New("invalid input")
 func invalidf(format string, a ...any) error {
 	return fmt.Errorf("tickets: %w: %s", ErrInvalidInput, fmt.Sprintf(format, a...))
 }
-
-// defaultMaxConcurrent returns a positive CPU count for callers that want a
-// finite default when HostLimits.MaxConcurrentChecks is 0 (meaning unlimited).
-func defaultMaxConcurrent() int { return max(runtime.NumCPU(), 1) }
 
 // HostConfig holds both the public HostLimits and internal host tuning loaded
 // from <cacheDir>/host.json with environment variable fallbacks.

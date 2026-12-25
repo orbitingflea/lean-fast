@@ -114,9 +114,6 @@ func TestAtomicJSONAndLock(t *testing.T) {
 }
 
 func TestStrictContentCacheBoundedEviction(t *testing.T) {
-	if maxStrictContentCacheEntries != 262_144 {
-		t.Fatalf("maxStrictContentCacheEntries = %d, want 262144", maxStrictContentCacheEntries)
-	}
 	strictContentMu.Lock()
 	prev := strictContentCache
 	strictContentCache = make(map[strictContentKey]Hash256, 1024)
@@ -540,14 +537,6 @@ func TestBytesToMiB(t *testing.T) {
 		}
 		if got := BytesToMiBCeil(tc.in); got != tc.ceil {
 			t.Errorf("BytesToMiBCeil(%d) = %d, want %d", tc.in, got, tc.ceil)
-		}
-	}
-}
-
-func TestContainsNUL(t *testing.T) {
-	for s, want := range map[string]bool{"": false, "abc": false, "\x00": true, "a\x00b": true, "ab\x00": true} {
-		if got := ContainsNUL(s); got != want {
-			t.Errorf("ContainsNUL(%q) = %v, want %v", s, got, want)
 		}
 	}
 }

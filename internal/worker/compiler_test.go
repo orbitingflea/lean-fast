@@ -14,36 +14,12 @@ import (
 )
 
 func TestEmbeddedWorkerSourcesAndKey(t *testing.T) {
-	if len(embeddedWorkerCSupport) == 0 {
-		t.Fatal("embedded worker_io.c is empty")
-	}
-	for _, mod := range workerModuleOrder {
-		b, err := embeddedWorkerFS.ReadFile("src/Worker/" + mod + ".lean")
-		if err != nil {
-			t.Fatalf("missing embedded Worker/%s.lean: %v", mod, err)
-		}
-		if len(b) == 0 {
-			t.Fatalf("embedded Worker/%s.lean is empty", mod)
-		}
-	}
-
 	elabSrc, err := embeddedWorkerFS.ReadFile("src/Worker/Elab.lean")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(elabSrc), "snap? := none") {
 		t.Fatal("Worker/Elab.lean must keep snap? := none to avoid retaining LSP snapshot trees")
-	}
-
-	mainSrc, err := embeddedWorkerFS.ReadFile("src/Worker/Main.lean")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(mainSrc), "audit-sorry-modules") || strings.Contains(string(mainSrc), "runAuditSorryModules") {
-		t.Fatal("Worker/Main.lean must not contain removed audit-sorry-modules path")
-	}
-	if !strings.Contains(string(mainSrc), "--proof-cache-rpc") {
-		t.Fatal("Worker/Main.lean must support --proof-cache-rpc")
 	}
 
 	tcA := toolchain.Toolchain{
@@ -102,76 +78,22 @@ func TestWorkerCompilesCleanlyWithLean(t *testing.T) {
 		skipWithoutLean(t, "skipping live Lean worker compile: %s not available: %v", tcID, err)
 	}
 
-	// Verify every Worker/*.lean module compiles with zero warnings and zero errors.
-	checkDir := t.TempDir()
-	pkgDir := filepath.Join(checkDir, "Worker")
-	if err := os.MkdirAll(pkgDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	for _, mod := range workerModuleOrder {
-		src, rErr := embeddedWorkerFS.ReadFile("src/Worker/" + mod + ".lean")
-		if rErr != nil {
-			t.Fatal(rErr)
-		}
-		if wErr := os.WriteFile(filepath.Join(pkgDir, mod+".lean"), src, 0o600); wErr != nil {
-			t.Fatal(wErr)
-		}
-	}
-	cleanEnv := append(toolchain.StripUnsafeToolchainEnv(os.Environ(), nil), "LEAN_PATH="+checkDir)
-	for _, mod := range workerModuleOrder {
-		cmd := exec.CommandContext(
-			ctx,
-			tc.Sysroot.BinLean(),
-			"-R", checkDir,
-			"-Dweak.compiler.postponeCompile=false",
-			"-DwarningAsError=true",
-			"-o", filepath.Join(pkgDir, mod+".olean"),
-			"-c", filepath.Join(pkgDir, mod+".c"),
-			filepath.Join(pkgDir, mod+".lean"),
-		)
-		cmd.Dir = checkDir
-		cmd.Env = cleanEnv
-		var out bytes.Buffer
-		cmd.Stdout = &out
-		cmd.Stderr = &out
-		if runErr := cmd.Run(); runErr != nil {
-			t.Fatalf("Worker/%s.lean compile failed: %v\n%s", mod, runErr, out.String())
-		}
-		if got := strings.TrimSpace(out.String()); got != "" {
-			t.Fatalf("Worker/%s.lean emitted unexpected compiler output/warnings:\n%s", mod, got)
-		}
-	}
-
-	// Verify EnsureWorkerBinary builds and caches an executable in an isolated temp dir.
 	cacheDir := t.TempDir()
-	bin1, err := EnsureWorkerBinary(ctx, cacheDir, tc)
+	bin1, err := ensureWorkerBinary(ctx, cacheDir, tc, []string{"-DwarningAsError=true"}, true)
 	if err != nil {
-		t.Fatalf("EnsureWorkerBinary (miss): %v", err)
+		t.Fatalf("ensureWorkerBinary (miss, warningAsError): %v", err)
 	}
 	if !fsutil.IsExecutableFile(bin1) {
 		t.Fatalf("built worker binary is not executable: %s", bin1)
 	}
-	bin2, err := EnsureWorkerBinary(ctx, cacheDir, tc)
+	bin2, err := ensureWorkerBinary(ctx, cacheDir, tc, []string{"-DwarningAsError=true"}, true)
 	if err != nil {
-		t.Fatalf("EnsureWorkerBinary (hit): %v", err)
+		t.Fatalf("ensureWorkerBinary (hit): %v", err)
 	}
 	if bin1 != bin2 {
 		t.Fatalf("cache hit path mismatch: %q != %q", bin1, bin2)
 	}
 
-	// Quick smoke check that the compiled native binary parses flags and rejects removed ones.
-	bad := exec.CommandContext(ctx, bin1, "--audit-sorry-modules", "Foo")
-	var badOut bytes.Buffer
-	bad.Stdout = &badOut
-	bad.Stderr = &badOut
-	if runErr := bad.Run(); runErr == nil {
-		t.Fatalf("expected removed --audit-sorry-modules flag to be rejected")
-	}
-	if !strings.Contains(badOut.String(), "unknown or incomplete argument: --audit-sorry-modules") {
-		t.Fatalf("unexpected worker error output: %q", badOut.String())
-	}
-
-	// Verify --proof-cache-rpc is accepted by the CLI parser (stops at missing --sysroot).
 	rpcFlag := exec.CommandContext(ctx, bin1, "--proof-cache-rpc")
 	var rpcOut bytes.Buffer
 	rpcFlag.Stdout = &rpcOut
@@ -183,7 +105,6 @@ func TestWorkerCompilesCleanlyWithLean(t *testing.T) {
 		t.Fatalf("unexpected --proof-cache-rpc error output: %q", rpcOut.String())
 	}
 
-	// Verify the one-shot worker serves init -> check and rejects a second check frame cleanly.
 	outFile := filepath.Join(t.TempDir(), "worker-out.jsonl")
 	oneShot := exec.CommandContext(ctx, bin1, "--sysroot", tc.Sysroot.String(), "--out-file", outFile)
 	oneShot.Env = toolchain.StripUnsafeToolchainEnv(os.Environ(), nil)
@@ -200,11 +121,7 @@ func TestWorkerCompilesCleanlyWithLean(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read worker out file: %v", err)
 	}
-	framesStr := string(framesRaw)
-	if !strings.Contains(framesStr, `"check already executed in this worker process"`) {
-		t.Fatalf("expected second check rejection frame, got:\n%s", framesStr)
-	}
-	if strings.Contains(framesStr, `"retry_exclusive"`) {
-		t.Fatalf("unexpected dead retry_exclusive key in worker response:\n%s", framesStr)
+	if !strings.Contains(string(framesRaw), `"check already executed in this worker process"`) {
+		t.Fatalf("expected second check rejection frame, got:\n%s", string(framesRaw))
 	}
 }

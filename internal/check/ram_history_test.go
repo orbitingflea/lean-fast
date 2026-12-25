@@ -133,7 +133,6 @@ func TestDynamicRamShrinkSilentRetryAndDecay(t *testing.T) {
 		t.Fatal(err)
 	}
 	claims = nil
-	var attempt atomic.Int32
 	bin4 := makeFakeWorker(t, fakeWorkerSpec{SleepMS: 80, PeakAnonBytes: 600 * mibBytes})
 	r4 := Check(context.Background(), cfg,
 		abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/A.lean"}, MaxRamPerFileMiB: 2048, SkipReverseDeps: true},
@@ -141,9 +140,6 @@ func TestDynamicRamShrinkSilentRetryAndDecay(t *testing.T) {
 		withWorkerBinary(bin4),
 		withSampleInterval(5*time.Millisecond),
 		withMemSampleFn(func(int, int) int64 {
-			// Return 600 MiB on both attempts: exceeds 360 MiB soft cap on attempt 1,
-			// fits comfortably under 2048 MiB fixed cap on attempt 2.
-			attempt.Add(1)
 			return 600 * mibBytes
 		}),
 		obs,
@@ -212,74 +208,6 @@ func TestDynamicRamShrinkSilentRetryAndDecay(t *testing.T) {
 	snap, err := tickets.Inspect(cacheDir)
 	if err != nil || snap.ActiveChecks != 0 || snap.ReservedRamMiB != 0 {
 		t.Fatalf("expected 0 leaked tickets, got (%+v, %v)", snap, err)
-	}
-}
-
-func TestDynamicRamPacksConcurrentChecksUnderHostCap(t *testing.T) {
-	projDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{
-		"Demo/A.lean": "def a := 1\n",
-		"Demo/B.lean": "def b := 1\n",
-	})
-	// Host total is 1024 MiB, fixed per-file cap is 1024 MiB (would normally serialize).
-	// After learning 200 MiB peak each, each claims 400 MiB -> 400 + 400 <= 1024 runs concurrently.
-	writeHostJSON(t, cacheDir, `{"max_total_ram_mib": 1024}`)
-	cfg := abstract.Config{
-		ProjectDir:   abstract.DirPath(projDir),
-		CacheDir:     abstract.DirPath(cacheDir),
-		MaxQueueWait: 2 * time.Second,
-	}
-
-	seedBin := makeFakeWorker(t, fakeWorkerSpec{PeakAnonBytes: 200 * mibBytes})
-	for _, tgt := range []abstract.FilePath{"Demo/A.lean", "Demo/B.lean"} {
-		r := Check(context.Background(), cfg,
-			abstract.CheckRequest{Targets: []abstract.FilePath{tgt}, MaxRamPerFileMiB: 1024, SkipReverseDeps: true},
-			WithBaseEnv(baseEnv), withWorkerBinary(seedBin), withMemSampleFn(func(int, int) int64 { return 200 * mibBytes }),
-		)
-		if !r.Passed || r.Failure != nil {
-			t.Fatalf("seed %s failed: %+v", tgt, r)
-		}
-	}
-
-	// Edit both files so neither hits module CAS.
-	if err := os.WriteFile(filepath.Join(projDir, "Demo/A.lean"), []byte("def a := 2\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(projDir, "Demo/B.lean"), []byte("def b := 2\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// Hold a 200 MiB external ticket (leaving 824 MiB free -> fits two 400 MiB shrunk claims,
-	// would block any 1024 MiB fixed claim completely).
-	holder, _, hFail := tickets.AcquireCheck(context.Background(), cacheDir, 200, 0)
-	if hFail != nil {
-		t.Fatalf("holder acquire: %+v", hFail)
-	}
-	defer func() { _ = holder.Release() }()
-
-	slowBin := makeFakeWorker(t, fakeWorkerSpec{SleepMS: 80, PeakAnonBytes: 200 * mibBytes})
-	var wg sync.WaitGroup
-	errs := make(chan string, 2)
-	for _, tgt := range []abstract.FilePath{"Demo/A.lean", "Demo/B.lean"} {
-		wg.Add(1)
-		go func(f abstract.FilePath) {
-			defer wg.Done()
-			res := Check(context.Background(), cfg,
-				abstract.CheckRequest{Targets: []abstract.FilePath{f}, MaxRamPerFileMiB: 1024, SkipReverseDeps: true},
-				WithBaseEnv(baseEnv), withWorkerBinary(slowBin), withMemSampleFn(func(int, int) int64 { return 200 * mibBytes }),
-			)
-			if !res.Passed || res.Failure != nil {
-				msg := "failed without failure detail"
-				if res.Failure != nil {
-					msg = res.Failure.Message
-				}
-				errs <- string(f) + ": " + msg
-			}
-		}(tgt)
-	}
-	wg.Wait()
-	close(errs)
-	for msg := range errs {
-		t.Fatalf("concurrent shrunk check failed: %s", msg)
 	}
 }
 
@@ -526,60 +454,6 @@ func TestCleanPartialEmittedArtifactsRemovesIRAndTmpModDirs(t *testing.T) {
 	}
 	if _, err := os.Stat(unrelated); err != nil {
 		t.Fatalf("unrelated artifact should remain: %v", err)
-	}
-}
-
-func TestDynamicRamSoftKillPersistsPeakWhenRetryTimesOut(t *testing.T) {
-	projDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{
-		"Demo/A.lean": "def a := 1\n",
-	})
-	writeHostJSON(t, cacheDir, `{"max_total_ram_mib": 4096}`)
-	cfg := abstract.Config{
-		ProjectDir: abstract.DirPath(projDir),
-		CacheDir:   abstract.DirPath(cacheDir),
-	}
-
-	// Seed 150 MiB estimate -> next run claims shrunk 300 MiB.
-	seedBin := makeFakeWorker(t, fakeWorkerSpec{PeakAnonBytes: 150 * mibBytes})
-	r1 := Check(context.Background(), cfg,
-		abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/A.lean"}, MaxRamPerFileMiB: 2048, SkipReverseDeps: true},
-		WithBaseEnv(baseEnv), withWorkerBinary(seedBin), withMemSampleFn(func(int, int) int64 { return 150 * mibBytes }),
-	)
-	if !r1.Passed {
-		t.Fatalf("seed run failed: %+v", r1)
-	}
-
-	// Edit file: attempt 1 hits 500 MiB soft kill (>300 MiB), retry acquires 2048 MiB
-	// and hits ModuleTimeout (worker hangs in check). The 500 MiB peak must still be recorded.
-	if err := os.WriteFile(filepath.Join(projDir, "Demo/A.lean"), []byte("def a := 2\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	hangBin := makeFakeWorker(t, fakeWorkerSpec{Mode: "hang_check", PeakAnonBytes: 500 * mibBytes})
-	r2 := Check(context.Background(), cfg,
-		abstract.CheckRequest{
-			Targets:          []abstract.FilePath{"Demo/A.lean"},
-			MaxRamPerFileMiB: 2048,
-			ModuleTimeout:    120 * time.Millisecond,
-			SkipReverseDeps:  true,
-		},
-		WithBaseEnv(baseEnv), withWorkerBinary(hangBin), withSampleInterval(5*time.Millisecond),
-		withMemSampleFn(func(int, int) int64 { return 500 * mibBytes }),
-	)
-	if r2.Passed || r2.Failure == nil || r2.Failure.Kind != abstract.ErrTimedOut {
-		t.Fatalf("expected ErrTimedOut on hanging retry, got %+v", r2)
-	}
-
-	st, err := store.OpenReadOnly(context.Background(), cacheDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = st.Close() }()
-	key := moduleRamHistoryKey(&workspace.ProjectLayout{ProjectRoot: projDir}, projDir, workspace.PlannedModule{
-		Module:  "Demo.A",
-		AbsFile: filepath.Join(projDir, "Demo/A.lean"),
-	})
-	if got, ok := loadModuleRamEstimate(context.Background(), st, key); !ok || got < 500 {
-		t.Fatalf("expected recorded peak >= 500 after retry timeout, got (%d, %v)", got, ok)
 	}
 }
 

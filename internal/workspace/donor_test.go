@@ -74,7 +74,7 @@ func planModuleByName(t *testing.T, plan *CheckPlan, mod string) PlannedModule {
 }
 
 func TestUnit2DonorInvalidatedOnWorktreeConfigChange(t *testing.T) {
-	tcID := installedTestToolchainID(t)
+	tcID := mockTestToolchain(t)
 	ctx := context.Background()
 
 	origToml := strings.Join([]string{
@@ -141,7 +141,7 @@ func TestUnit2DonorInvalidatedOnWorktreeConfigChange(t *testing.T) {
 }
 
 func TestUnit2DonorRejectedWhenDonorConfigNewerThanOlean(t *testing.T) {
-	tcID := installedTestToolchainID(t)
+	tcID := mockTestToolchain(t)
 	ctx := context.Background()
 
 	origToml := "name = \"demo\"\n[[lean_lib]]\nname = \"Demo\"\n"
@@ -180,7 +180,7 @@ func TestUnit2DonorRejectedWhenDonorConfigNewerThanOlean(t *testing.T) {
 }
 
 func TestUnit2ParseDonorLakeTraceRejectsSyntheticErrorAndOutputsMismatch(t *testing.T) {
-	tcID := installedTestToolchainID(t)
+	tcID := mockTestToolchain(t)
 	ctx := context.Background()
 
 	origToml := "name = \"demo\"\n[[lean_lib]]\nname = \"Demo\"\n"
@@ -348,7 +348,7 @@ func TestUnit2ParseDonorLakeTraceRejectsSyntheticErrorAndOutputsMismatch(t *test
 }
 
 func TestUnit2HashDonorExportedOleanIncludesPartsAndOptsAndHeader(t *testing.T) {
-	tcID := installedTestToolchainID(t)
+	tcID := mockTestToolchain(t)
 	ctx := context.Background()
 
 	tomlA := "name = \"demo\"\n[leanOptions]\nautoImplicit = false\n[[lean_lib]]\nname = \"Demo\"\n"

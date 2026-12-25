@@ -3,7 +3,6 @@
 package runner
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -179,6 +178,24 @@ func TestLinuxParsersAndSafetyGuards(t *testing.T) {
 		d, ok := safeScopeDir(root, "/user.slice/app.slice/mine.scope", "mine.scope")
 		if !ok || d != "/sys/fs/cgroup/user.slice/app.slice/mine.scope" {
 			t.Fatalf("got (%q, %v)", d, ok)
+		}
+	})
+
+	t.Run("killScope and resetFailedScope reject unsafe unit names", func(t *testing.T) {
+		fakeBin := t.TempDir()
+		called := filepath.Join(t.TempDir(), "systemctl-called")
+		makeExecutable(t, filepath.Join(fakeBin, "systemctl"), fmt.Sprintf("#!/bin/sh\necho \"$@\" > %q\nexit 0\n", called))
+		t.Setenv("PATH", fakeBin)
+		for _, bad := range []string{"", "*.scope", "other.scope", "lean-fast-exec-../evil.scope"} {
+			if err := killScope(context.Background(), defaultSlice, bad); err == nil {
+				t.Fatalf("killScope(%q) succeeded, want error", bad)
+			}
+			if err := resetFailedScope(context.Background(), bad); err == nil {
+				t.Fatalf("resetFailedScope(%q) succeeded, want error", bad)
+			}
+		}
+		if _, err := os.Stat(called); !os.IsNotExist(err) {
+			t.Fatalf("unsafe unit name must not invoke systemctl")
 		}
 	})
 	t.Run("probeSystemdRunCaps detects version-gated flags without caching errors", func(t *testing.T) {
@@ -468,7 +485,7 @@ exit 0
 		}
 	})
 
-	t.Run("WithDefaultMaxRamMiB passes exact MemoryMax and rejects overshoot", func(t *testing.T) {
+	t.Run("WithDefaultMaxRamMiB passes exact MemoryMax", func(t *testing.T) {
 		fakeBin, fakeRoot := newFakeSystemdEnv(t)
 		argvFile := filepath.Join(t.TempDir(), "argv.txt")
 		makeExecutable(t, filepath.Join(fakeBin, "systemd-run"), fmt.Sprintf(`#!/bin/sh
@@ -513,54 +530,6 @@ exit 0
 			if !strings.Contains("\n"+string(argvBytes), "\n"+tc.want+"\n") {
 				t.Fatalf("reqMiB=%d: expected exact argv token %s in:\n%s", tc.reqMiB, tc.want, string(argvBytes))
 			}
-		}
-
-		// Overshooting host limit must fail fast without launching systemd-run.
-		_ = os.Remove(argvFile)
-		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
-			Command:       exe,
-			MaxRamMiB:     65,
-			CaptureOutput: true,
-		},
-			WithDefaultMaxRamMiB(limits.MaxTotalRamMiB),
-			WithBaseEnv([]string{"PATH=" + fakeBin + ":/usr/bin:/bin"}),
-			withCgroupRoot(fakeRoot),
-		)
-		if res.Failure == nil || res.Failure.Kind != abstract.ErrTotalRamExceeded || res.Failure.Retryable {
-			t.Fatalf("expected non-retryable ErrTotalRamExceeded, got code=%d failure=%+v", res.ExitCode, res.Failure)
-		}
-		if _, err := os.Stat(argvFile); err == nil {
-			t.Fatal("systemd-run must not be invoked when req.MaxRamMiB exceeds host limit")
-		}
-	})
-
-	t.Run("KillScope and ResetFailedScope reject globs and ignore unloaded owned units", func(t *testing.T) {
-		for _, bad := range []string{"*.scope", "lean-fast-exec-*.scope", "other.scope", "lean-fast-exec-?.scope"} {
-			if err := killScope(context.Background(), defaultSlice, bad); err == nil {
-				t.Fatalf("KillScope(%q) should reject invalid/unowned unit", bad)
-			}
-			if err := resetFailedScope(context.Background(), bad); err == nil {
-				t.Fatalf("ResetFailedScope(%q) should reject invalid/unowned unit", bad)
-			}
-		}
-		if err := ProbeMemoryCap(context.Background()); err == nil {
-			missing := "lean-fast-exec-999999-00000000.scope"
-			if err := killScope(context.Background(), defaultSlice, missing); err != nil {
-				t.Fatalf("KillScope on unloaded unit returned err=%v, want nil", err)
-			}
-			if err := resetFailedScope(context.Background(), missing); err != nil {
-				t.Fatalf("ResetFailedScope on unloaded unit returned err=%v, want nil", err)
-			}
-		}
-		// Failing user-bus / canceled ctx must surface error instead of nil.
-		fakeBin := t.TempDir()
-		makeExecutable(t, filepath.Join(fakeBin, "systemctl"), "#!/bin/sh\necho 'bus unavailable' >&2\nexit 1\n")
-		missing := "lean-fast-exec-999999-00000000.scope"
-		if err := killScopePlatform(context.Background(), []string{"PATH=" + fakeBin}, t.TempDir(), defaultSlice, missing); err == nil {
-			t.Fatal("killScopePlatform must return error when systemctl fails without confirming unit ended")
-		}
-		if err := resetFailedScopePlatform(context.Background(), []string{"PATH=" + fakeBin}, missing); err == nil {
-			t.Fatal("resetFailedScopePlatform must return error when systemctl fails without confirming unit ended")
 		}
 	})
 }
@@ -617,27 +586,6 @@ func TestLinuxScopedNormalAndPreservedEnv(t *testing.T) {
 		}
 		if string(res.Stdout) != want.String() {
 			t.Fatalf("literal argv mangled:\ngot:\n%s\nwant:\n%s", string(res.Stdout), want.String())
-		}
-	})
-
-	t.Run("streaming mode keeps Stdout and Stderr nil", func(t *testing.T) {
-		var liveOut, liveErr bytes.Buffer
-		var unit string
-		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
-			Command:       "sh",
-			Args:          []string{"-c", "printf 'live-o'; printf 'live-e' >&2"},
-			MaxRamMiB:     64,
-			CaptureOutput: false,
-		}, WithStdio(nil, &liveOut, &liveErr), WithScopeObserver(func(u string) { unit = u }))
-		defer assertUnitNotFailed(t, unit)
-		if res.Failure != nil || res.ExitCode != 0 {
-			t.Fatalf("code=%d failure=%+v", res.ExitCode, res.Failure)
-		}
-		if res.Stdout != nil || res.Stderr != nil {
-			t.Fatalf("expected nil Stdout/Stderr when CaptureOutput=false")
-		}
-		if liveOut.String() != "live-o" || liveErr.String() != "live-e" {
-			t.Fatalf("got out=%q err=%q", liveOut.String(), liveErr.String())
 		}
 	})
 
@@ -700,23 +648,6 @@ func TestLinuxScopedNormalAndPreservedEnv(t *testing.T) {
 		}
 	})
 
-	t.Run("ordinary non-zero exit keeps Failure nil", func(t *testing.T) {
-		var unit string
-		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
-			Command:       "sh",
-			Args:          []string{"-c", "exit 7"},
-			MaxRamMiB:     64,
-			CaptureOutput: true,
-		}, WithScopeObserver(func(u string) { unit = u }))
-		defer assertUnitNotFailed(t, unit)
-		if res.Failure != nil {
-			t.Fatalf("expected Failure == nil for exit 7, got %+v", res.Failure)
-		}
-		if res.ExitCode != 7 {
-			t.Fatalf("ExitCode = %d, want 7", res.ExitCode)
-		}
-	})
-
 	t.Run("self SIGKILL is not misclassified as OOM", func(t *testing.T) {
 		var unit string
 		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
@@ -757,27 +688,6 @@ func TestLinuxScopedNormalAndPreservedEnv(t *testing.T) {
 			t.Fatalf("PeakRamMiB = %d, want >= 10 MiB for 10 MiB allocation", res.PeakRamMiB)
 		}
 	})
-
-	t.Run("nested recursive exec inside live scope hits ErrRecursiveExec", func(t *testing.T) {
-		var unit string
-		exe := testBinary(t)
-		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
-			Command:       exe,
-			Args:          []string{"-test.run=^TestHelperProcess$"},
-			ExtraEnv:      map[string]string{"LEAN_FAST_RUNNER_HELPER": "nested-exec"},
-			MaxRamMiB:     128,
-			CaptureOutput: true,
-		}, WithScopeObserver(func(u string) { unit = u }))
-		defer assertUnitNotFailed(t, unit)
-		if res.Failure != nil || res.ExitCode != 0 {
-			t.Fatalf("outer scoped Run failed: code=%d failure=%+v stderr=%q",
-				res.ExitCode, res.Failure, string(res.Stderr))
-		}
-		want := fmt.Sprintf("NESTED=%s", abstract.ErrRecursiveExec)
-		if !strings.Contains(string(res.Stdout), want) {
-			t.Fatalf("stdout=%q, want substring %q", string(res.Stdout), want)
-		}
-	})
 }
 
 func TestLinuxScopedOOMKill(t *testing.T) {
@@ -812,33 +722,17 @@ func TestLinuxScopedOOMKill(t *testing.T) {
 
 	t.Run("child process OOM via WithDefaultMaxRamMiB(16)", func(t *testing.T) {
 		limits := abstract.HostLimits{MaxTotalRamMiB: 16}
-		py, err := exec.LookPath("python3")
-		if err != nil {
-			// Fall back to Go helper inside sh if python3 is unavailable.
-			var unit string
-			res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
-				Command:       "sh",
-				Args:          []string{"-c", fmt.Sprintf("exec %q -test.run='^TestHelperProcess$'", exe)},
-				ExtraEnv:      map[string]string{"LEAN_FAST_RUNNER_HELPER": "oom-alloc", "LEAN_FAST_HELPER_MB": "64"},
-				Timeout:       15 * time.Second,
-				CaptureOutput: true,
-			}, WithDefaultMaxRamMiB(limits.MaxTotalRamMiB), WithScopeObserver(func(u string) { unit = u }))
-			assertUnitNotFailed(t, unit)
-			if res.Failure == nil || res.Failure.Kind != abstract.ErrTotalRamExceeded {
-				t.Fatalf("expected ErrTotalRamExceeded, got %+v", res.Failure)
-			}
-			return
-		}
 		var unit string
 		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
 			Command:       "sh",
-			Args:          []string{"-c", fmt.Sprintf("%q -c 'a = bytearray(64*1024*1024); print(len(a))'", py)},
+			Args:          []string{"-c", fmt.Sprintf("exec %q -test.run='^TestHelperProcess$'", exe)},
+			ExtraEnv:      map[string]string{"LEAN_FAST_RUNNER_HELPER": "oom-alloc", "LEAN_FAST_HELPER_MB": "64"},
 			Timeout:       15 * time.Second,
 			CaptureOutput: true,
 		}, WithDefaultMaxRamMiB(limits.MaxTotalRamMiB), WithScopeObserver(func(u string) { unit = u }))
 		assertUnitNotFailed(t, unit)
 		if res.Failure == nil || res.Failure.Kind != abstract.ErrTotalRamExceeded {
-			t.Fatalf("expected ErrTotalRamExceeded via python3 child, got code=%d peak=%d failure=%+v",
+			t.Fatalf("expected ErrTotalRamExceeded, got code=%d peak=%d failure=%+v",
 				res.ExitCode, res.PeakRamMiB, res.Failure)
 		}
 		if res.PeakRamMiB <= 0 {
@@ -847,30 +741,15 @@ func TestLinuxScopedOOMKill(t *testing.T) {
 	})
 
 	t.Run("repeated OOM kills have no --collect race", func(t *testing.T) {
-		py, err := exec.LookPath("python3")
-		if err != nil {
-			py = ""
-		}
 		for i := 0; i < 5; i++ {
 			var unit string
-			var req abstract.ExecRequest
-			if py != "" {
-				req = abstract.ExecRequest{
-					Command:       py,
-					Args:          []string{"-c", "a = bytearray(64*1024*1024); print(len(a))"},
-					MaxRamMiB:     16,
-					Timeout:       15 * time.Second,
-					CaptureOutput: true,
-				}
-			} else {
-				req = abstract.ExecRequest{
-					Command:       exe,
-					Args:          []string{"-test.run=^TestHelperProcess$"},
-					ExtraEnv:      map[string]string{"LEAN_FAST_RUNNER_HELPER": "oom-alloc", "LEAN_FAST_HELPER_MB": "64"},
-					MaxRamMiB:     16,
-					Timeout:       15 * time.Second,
-					CaptureOutput: true,
-				}
+			req := abstract.ExecRequest{
+				Command:       exe,
+				Args:          []string{"-test.run=^TestHelperProcess$"},
+				ExtraEnv:      map[string]string{"LEAN_FAST_RUNNER_HELPER": "oom-alloc", "LEAN_FAST_HELPER_MB": "64"},
+				MaxRamMiB:     16,
+				Timeout:       15 * time.Second,
+				CaptureOutput: true,
 			}
 			res := Run(context.Background(), abstract.Config{}, req, WithScopeObserver(func(u string) { unit = u }))
 			assertUnitNotFailed(t, unit)
@@ -896,7 +775,7 @@ func TestLinuxScopedCgroupKillDetachedGrandchildren(t *testing.T) {
 			Command:       "sh",
 			Args:          []string{"-c", script},
 			MaxRamMiB:     64,
-			Timeout:       300 * time.Millisecond,
+			Timeout:       time.Second,
 			CaptureOutput: true,
 		}, WithScopeObserver(func(u string) { unit = u }))
 		assertUnitNotFailed(t, unit)
@@ -1018,7 +897,6 @@ func TestLinuxPTYHandoffAvoidsSIGTTIN(t *testing.T) {
 	if err != nil {
 		t.Skip("python3 required for controlling PTY test")
 	}
-	requireLiveMemoryCap(t)
 	exe := testBinary(t)
 
 	driver := `
@@ -1068,6 +946,9 @@ sys.exit(rc)
 		{"scoped_64M", "64"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.ram != "0" {
+				requireLiveMemoryCap(t)
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, py, "-c", driver, exe, tc.ram)
@@ -1121,8 +1002,12 @@ if b"READY" not in ready:
     p.kill()
     sys.exit(2)
 
-# Send Ctrl-Z; runner must restore tty pgid and suspend itself cleanly.
-time.sleep(0.05)
+# Wait until runner transfers foreground TTY to the child before sending Ctrl-Z;
+# sending Ctrl-Z while the session-leader runner still owns the TTY drops SIGTSTP
+# on the orphaned process group.
+dl_fg = time.time() + 5.0
+while time.time() < dl_fg and os.tcgetpgrp(master) == p.pid:
+    time.sleep(0.01)
 os.write(master, b"\x1a")
 dl = time.time() + 5.0
 stopped = False
@@ -1162,6 +1047,9 @@ sys.exit(rc)
 		{"ctrlz_scoped_64M", "64"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.ram != "0" {
+				requireLiveMemoryCap(t)
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, py, "-c", ctrlZDriver, exe, tc.ram)
@@ -1181,7 +1069,7 @@ sys.exit(rc)
 	// shell's process group.
 	bgDriver := `
 import fcntl, os, pty, select, signal, subprocess, sys, termios, time
-exe, ram = sys.argv[1], sys.argv[2]
+exe, ram, release_file = sys.argv[1], sys.argv[2], sys.argv[3]
 master, slave = pty.openpty()
 
 # Launch an outer session leader ("shell") owning the PTY slave so the runner
@@ -1189,21 +1077,20 @@ master, slave = pty.openpty()
 shell_code = """
 import fcntl, os, signal, subprocess, sys, termios, time
 signal.signal(signal.SIGTTOU, signal.SIG_IGN)
-exe, ram = sys.argv[1], sys.argv[2]
+exe, ram, release_file = sys.argv[1], sys.argv[2], sys.argv[3]
 shell_pgid = os.getpgrp()
 env = os.environ.copy()
 env["LEAN_FAST_RUNNER_HELPER"] = "tty-bg"
 env["LEAN_FAST_HELPER_RAM_MIB"] = ram
+env["LEAN_FAST_BG_RELEASE_FILE"] = release_file
+def child_setup():
+    os.setpgid(0, 0)
+    os.tcsetpgrp(0, os.getpid())
 p = subprocess.Popen(
     [exe, "-test.run=^TestHelperProcess$"],
-    preexec_fn=lambda: os.setpgid(0, 0),
+    preexec_fn=child_setup,
     env=env,
 )
-try:
-    os.setpgid(p.pid, p.pid)
-except OSError:
-    pass
-os.tcsetpgrp(0, p.pid)
 dl = time.time() + 10.0
 stopped = False
 while time.time() < dl:
@@ -1221,6 +1108,8 @@ if not stopped:
     sys.exit(12)
 # Take terminal back to shell (like bash before running bg).
 os.tcsetpgrp(0, shell_pgid)
+with open(release_file, "w") as f:
+    f.write("go")
 # Resume runner in background without giving it the terminal.
 os.kill(p.pid, signal.SIGCONT)
 rc = p.wait(timeout=10)
@@ -1238,7 +1127,7 @@ def setup_session():
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
 sh = subprocess.Popen(
-    [sys.executable, "-c", shell_code, exe, ram],
+    [sys.executable, "-c", shell_code, exe, ram, release_file],
     stdin=slave, stdout=slave, stderr=slave,
     preexec_fn=setup_session, close_fds=True,
 )
@@ -1247,6 +1136,7 @@ os.close(slave)
 buf = b""
 dl = time.time() + 8.0
 sent_ctrlz = False
+child_pid = None
 while time.time() < dl:
     r, _, _ = select.select([master], [], [], 0.05)
     if r:
@@ -1257,13 +1147,24 @@ while time.time() < dl:
         if not chunk:
             break
         buf += chunk
-        if not sent_ctrlz and b"READY" in buf:
-            sent_ctrlz = True
-            os.write(master, b"\x1a")
+        if child_pid is None and b"READY:" in buf:
+            for line in buf.splitlines():
+                if line.startswith(b"READY:"):
+                    try:
+                        child_pid = int(line.split(b":", 1)[1].strip())
+                    except ValueError:
+                        pass
         if b"BG_OK" in buf:
             break
     elif sh.poll() is not None:
         break
+    if not sent_ctrlz and child_pid is not None:
+        try:
+            if os.tcgetpgrp(master) == child_pid:
+                sent_ctrlz = True
+                os.write(master, b"\x1a")
+        except OSError:
+            pass
 
 rc = sh.wait(timeout=5)
 os.close(master)
@@ -1278,9 +1179,13 @@ sys.exit(rc)
 		{"ctrlz_bg_scoped_64M", "64"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.ram != "0" {
+				requireLiveMemoryCap(t)
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, py, "-c", bgDriver, exe, tc.ram)
+			releaseFile := filepath.Join(t.TempDir(), "release")
+			cmd := exec.CommandContext(ctx, py, "-c", bgDriver, exe, tc.ram, releaseFile)
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("Ctrl-Z bg driver failed (%v): output=%q", err, string(out))

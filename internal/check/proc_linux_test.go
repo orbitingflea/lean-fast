@@ -3,9 +3,26 @@
 package check
 
 import (
+	"fmt"
 	"os"
+	"strings"
 	"testing"
 )
+
+func isPIDAlive(pid int) bool {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return false
+	}
+	closeP := strings.LastIndexByte(string(data), ')')
+	if closeP > 0 && closeP+2 < len(data) {
+		state := strings.Fields(string(data[closeP+1:]))
+		if len(state) > 0 && state[0] == "Z" {
+			return false
+		}
+	}
+	return true
+}
 
 func TestParseProcStatPGRP(t *testing.T) {
 	t.Parallel()
@@ -58,16 +75,8 @@ func TestParseProcStatPGRP(t *testing.T) {
 func TestReadProcStatusSelfAnon(t *testing.T) {
 	t.Parallel()
 	pid := os.Getpid()
-	anon, ok := readProcStatusAnonBytes(pid)
-	if !ok {
+	if _, ok := readProcStatusAnonBytes(pid); !ok {
 		t.Fatalf("expected /proc/%d/status to be readable on Linux", pid)
-	}
-	if anon < 0 {
-		t.Fatalf("unexpected negative RssAnon %d", anon)
-	}
-	tree := readProcessTreeAnonBytesWithGroup(pid, 0, false)
-	if tree < 0 {
-		t.Fatalf("unexpected negative tree anon %d", tree)
 	}
 	if got := parseProcKBLine("RssAnon:\t  4096 kB\n"); got != 4096*1024 {
 		t.Fatalf("parseProcKBLine = %d, want %d", got, 4096*1024)

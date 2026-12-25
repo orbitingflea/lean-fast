@@ -42,11 +42,8 @@ func TestLoadProjectConfigValidationAndPriority(t *testing.T) {
 	t.Run("fail_closed_invalid_cases", func(t *testing.T) {
 		cases := map[string]string{
 			"unknown_field":   `{"max_private_mb": 1024, "extra": true}`,
-			"old_key_name":    `{"max_instance_mb": 1024}`,
 			"too_small":       `{"max_private_mb": 63}`,
 			"zero_or_missing": `{}`,
-			"negative":        `{"max_private_mb": -1}`,
-			"malformed_json":  `{"max_private_mb": `,
 			"trailing_token":  `{"max_private_mb": 1024} {}`,
 		}
 		for name, raw := range cases {

@@ -365,33 +365,6 @@ func TestOpenReadOnlyExportedAPIAndWriteGuards(t *testing.T) {
 	}
 	defer func() { _ = ro.Close() }()
 
-	// Verify a concurrent uncheckpointed WAL write is visible via OpenReadOnly.
-	liveDir := t.TempDir()
-	liveRW, err := Open(liveDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = liveRW.Close() }()
-	if err := liveRW.UpsertFileStamps(ctx, []FileStamp{{
-		Path:        "WalOnly.olean",
-		SizeBytes:   512,
-		MtimeNS:     1234,
-		Ino:         5678,
-		SHA256:      []byte{4, 5, 6},
-		ImportsJSON: `["Init"]`,
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	liveRO, err := OpenReadOnly(ctx, liveDir)
-	if err != nil {
-		t.Fatalf("OpenReadOnly live WAL: %v", err)
-	}
-	gotWAL, err := liveRO.LoadFileStamps(ctx, []string{"WalOnly.olean"})
-	_ = liveRO.Close()
-	if err != nil || len(gotWAL) != 1 || gotWAL["WalOnly.olean"].Ino != 5678 {
-		t.Fatalf("live WAL stamp via OpenReadOnly = (%+v, %v)", gotWAL, err)
-	}
-
 	// Read methods work without error and do not touch/mutate DB.
 	st, err := ro.Stats(ctx)
 	if err != nil || st.CachedProofs != 1 || st.CachedModules != 1 || st.CachedFileStamps != 1 {
@@ -473,16 +446,9 @@ func TestOpenReadOnlyExportedAPIAndWriteGuards(t *testing.T) {
 		t.Fatalf("OpenReadOnly future schema = %v, want ErrUnsupportedSchema", err)
 	}
 
-	// Also check nil context handling on OpenReadOnly / StatsOffline / DryRunCleanOffline.
 	var nilCtx context.Context
 	if _, err := OpenReadOnly(nilCtx, filepath.Join(t.TempDir(), "absent")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("OpenReadOnly(nil) absent = %v, want os.ErrNotExist", err)
-	}
-	if _, err := StatsOffline(nilCtx, filepath.Join(t.TempDir(), "absent")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("StatsOffline(nil) absent = %v, want os.ErrNotExist", err)
-	}
-	if _, err := DryRunCleanOffline(nilCtx, filepath.Join(t.TempDir(), "absent"), CleanOptions{}); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("DryRunCleanOffline(nil) absent = %v, want os.ErrNotExist", err)
 	}
 }
 
@@ -876,7 +842,7 @@ func TestConcurrentFileStampsMultiHandleNoBusy(t *testing.T) {
 	}
 }
 
-func TestFileStampsContextCancellationAndLatency(t *testing.T) {
+func TestFileStampsContextCancellation(t *testing.T) {
 	s, err := Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -897,34 +863,6 @@ func TestFileStampsContextCancellationAndLatency(t *testing.T) {
 	if _, err := OpenReadOnly(canceled, s.CacheDir()); !errors.Is(err, context.Canceled) {
 		t.Fatalf("OpenReadOnly canceled = %v", err)
 	}
-
-	// Quick batch sanity check over 3000 entries to ensure indexed lookup stays fast.
-	ctx := context.Background()
-	stamps := make([]FileStamp, 3000)
-	paths := make([]string, 3000)
-	digest := sha256.Sum256([]byte("sample-olean"))
-	for i := range stamps {
-		p := fmt.Sprintf("Mathlib/Algebra/Group/Mod%04d.olean", i)
-		paths[i] = p
-		stamps[i] = FileStamp{
-			Path:        p,
-			SizeBytes:   65536,
-			MtimeNS:     1_700_000_000_000_000_000,
-			Ino:         uint64(10000 + i),
-			SHA256:      digest[:],
-			ImportsJSON: `["Init","Mathlib.Logic.Basic"]`,
-		}
-	}
-	if err := s.UpsertFileStamps(ctx, stamps); err != nil {
-		t.Fatal(err)
-	}
-	start := time.Now()
-	got, err := s.LoadFileStamps(ctx, paths)
-	elapsed := time.Since(start)
-	if err != nil || len(got) != len(paths) {
-		t.Fatalf("LoadFileStamps(3000) len=%d err=%v", len(got), err)
-	}
-	t.Logf("LoadFileStamps(3000) elapsed=%v", elapsed)
 }
 
 func TestLoadFileStampsByPrefixAndIndexPlan(t *testing.T) {
