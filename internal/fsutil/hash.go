@@ -5,12 +5,14 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 )
@@ -24,25 +26,127 @@ func (h Hash256) Hex() string { return hex.EncodeToString(h[:]) }
 // IsZero reports whether the digest is all zero bytes.
 func (h Hash256) IsZero() bool { return h == (Hash256{}) }
 
+var frameScratchPool = sync.Pool{New: func() any { return new([512]byte) }}
+
 // WriteUint64 appends a big-endian uint64 to w.
 func WriteUint64(w io.Writer, v uint64) {
-	var buf [8]byte
-	binary.BigEndian.PutUint64(buf[:], v)
-	_, _ = w.Write(buf[:])
+	bp := frameScratchPool.Get().(*[512]byte)
+	binary.BigEndian.PutUint64(bp[:8], v)
+	_, _ = w.Write(bp[:8])
+	frameScratchPool.Put(bp)
 }
 
 // WriteFramed writes a length-prefixed byte slice to w to prevent domain collisions.
 func WriteFramed(w io.Writer, b []byte) {
-	WriteUint64(w, uint64(len(b)))
-	_, _ = w.Write(b)
+	bp := frameScratchPool.Get().(*[512]byte)
+	binary.BigEndian.PutUint64(bp[:8], uint64(len(b)))
+	n := copy(bp[8:], b)
+	_, _ = w.Write(bp[:8+n])
+	for b = b[n:]; len(b) > 0; b = b[n:] {
+		n = copy(bp[:], b)
+		_, _ = w.Write(bp[:n])
+	}
+	frameScratchPool.Put(bp)
 }
 
 // WriteStatStamp appends size and nanosecond mtime metadata to w.
 func WriteStatStamp(w io.Writer, st fs.FileInfo) {
-	var buf [16]byte
-	binary.BigEndian.PutUint64(buf[0:8], uint64(st.Size()))
-	binary.BigEndian.PutUint64(buf[8:16], uint64(st.ModTime().UnixNano()))
-	_, _ = w.Write(buf[:])
+	bp := frameScratchPool.Get().(*[512]byte)
+	binary.BigEndian.PutUint64(bp[0:8], uint64(st.Size()))
+	binary.BigEndian.PutUint64(bp[8:16], uint64(st.ModTime().UnixNano()))
+	_, _ = w.Write(bp[:16])
+	frameScratchPool.Put(bp)
+}
+
+// FramedSHA256 buffers framed SHA-256 writes into a pooled scratch buffer so hot
+// digest paths avoid per-field heap allocations and tiny interface Write calls.
+type FramedSHA256 struct {
+	h   hash.Hash
+	buf [4096]byte
+	n   int
+}
+
+var framedSHA256Pool = sync.Pool{New: func() any { return &FramedSHA256{h: sha256.New()} }}
+
+// AcquireFramedSHA256 returns a reset FramedSHA256 from the pool; pair with Release.
+func AcquireFramedSHA256() *FramedSHA256 {
+	fw := framedSHA256Pool.Get().(*FramedSHA256)
+	fw.h.Reset()
+	fw.n = 0
+	return fw
+}
+
+// Release returns fw to the pool for reuse.
+func (fw *FramedSHA256) Release() { fw.n = 0; framedSHA256Pool.Put(fw) }
+
+func (fw *FramedSHA256) ensure(need int) {
+	if len(fw.buf)-fw.n < need {
+		_, _ = fw.h.Write(fw.buf[:fw.n])
+		fw.n = 0
+	}
+}
+
+func (fw *FramedSHA256) WriteRawByte(b byte) { fw.ensure(1); fw.buf[fw.n] = b; fw.n++ }
+
+func (fw *FramedSHA256) WriteFramed(b []byte) {
+	fw.ensure(8)
+	binary.BigEndian.PutUint64(fw.buf[fw.n:], uint64(len(b)))
+	fw.n += 8
+	for len(b) > 0 {
+		fw.ensure(1)
+		n := copy(fw.buf[fw.n:], b)
+		fw.n += n
+		b = b[n:]
+	}
+}
+
+func (fw *FramedSHA256) WriteFramedString(s string) {
+	if need := 8 + len(s); need <= len(fw.buf)-fw.n {
+		binary.BigEndian.PutUint64(fw.buf[fw.n:], uint64(len(s)))
+		copy(fw.buf[fw.n+8:], s)
+		fw.n += need
+		return
+	}
+	fw.ensure(8)
+	binary.BigEndian.PutUint64(fw.buf[fw.n:], uint64(len(s)))
+	fw.n += 8
+	for len(s) > 0 {
+		fw.ensure(1)
+		n := copy(fw.buf[fw.n:], s)
+		fw.n += n
+		s = s[n:]
+	}
+}
+func (fw *FramedSHA256) WriteFramedInt(v int) {
+	var tmp [20]byte
+	fw.WriteFramed(strconv.AppendInt(tmp[:0], int64(v), 10))
+}
+func (fw *FramedSHA256) WriteFramedByte(b byte) {
+	fw.ensure(9)
+	binary.BigEndian.PutUint64(fw.buf[fw.n:], 1)
+	fw.buf[fw.n+8] = b
+	fw.n += 9
+}
+func (fw *FramedSHA256) WriteFramedBool(b bool) {
+	if b {
+		fw.WriteFramedByte(1)
+	} else {
+		fw.WriteFramedByte(0)
+	}
+}
+func (fw *FramedSHA256) WriteStatStamp(st fs.FileInfo) {
+	fw.ensure(16)
+	binary.BigEndian.PutUint64(fw.buf[fw.n:], uint64(st.Size()))
+	binary.BigEndian.PutUint64(fw.buf[fw.n+8:], uint64(st.ModTime().UnixNano()))
+	fw.n += 16
+}
+func (fw *FramedSHA256) SumHex() string {
+	if fw.n > 0 {
+		_, _ = fw.h.Write(fw.buf[:fw.n])
+		fw.n = 0
+	}
+	hex.Encode(fw.buf[32:96], fw.h.Sum(fw.buf[:0]))
+	return string(fw.buf[32:96])
 }
 
 // StrictFileStamp identifies an immutable snapshot of a regular file via

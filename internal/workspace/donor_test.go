@@ -1,9 +1,13 @@
 package workspace
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -422,5 +426,167 @@ func TestUnit2HashDonorExportedOleanIncludesPartsAndOptsAndHeader(t *testing.T) 
 	}
 	if donorTrackedInputsFresh(wtA, donorA, unsetEnvPM, clientPathA, privPath) {
 		t.Fatal("expected DonorTrackedInputsFresh to reject module referencing literal IO.getEnv even when key is unset")
+	}
+}
+
+func TestOleanPartsMentionSorryAxStreamingBoundariesAndErrors(t *testing.T) {
+	dir := t.TempDir()
+	needle := []byte("sorryAx")
+
+	if !oleanPartsMentionSorryAx(nil) {
+		t.Fatal("empty parts slice must fail closed (true)")
+	}
+
+	emptyPath := filepath.Join(dir, "empty.olean")
+	mustWriteFile(t, emptyPath, "")
+	if oleanPartsMentionSorryAx([]string{emptyPath}) {
+		t.Fatal("empty file should not mention sorryAx")
+	}
+
+	shortPath := filepath.Join(dir, "short.olean")
+	mustWriteFile(t, shortPath, "sorr")
+	if oleanPartsMentionSorryAx([]string{shortPath}) {
+		t.Fatal("short file without needle should not mention sorryAx")
+	}
+
+	if !oleanPartsMentionSorryAx([]string{filepath.Join(dir, "missing.olean")}) {
+		t.Fatal("missing file must fail closed (true)")
+	}
+	if !oleanPartsMentionSorryAx([]string{dir}) {
+		t.Fatal("directory path must fail closed (true)")
+	}
+	if os.Geteuid() != 0 {
+		unreadable := filepath.Join(dir, "unreadable.olean")
+		mustWriteFile(t, unreadable, "clean")
+		if err := os.Chmod(unreadable, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(unreadable, 0o600) }()
+		if !oleanPartsMentionSorryAx([]string{unreadable}) {
+			t.Fatal("unreadable file must fail closed (true)")
+		}
+	}
+
+	// Test every split offset (1..6) across the 64 KiB + overlap chunk boundary.
+	const chunkLen = 64*1024 + len("sorryAx") - 1
+	for _, boundary := range []int{64 * 1024, chunkLen} {
+		for split := 1; split < len(needle); split++ {
+			buf := bytes.Repeat([]byte{'X'}, boundary+256)
+			copy(buf[boundary-split:], needle)
+			p := filepath.Join(dir, fmt.Sprintf("split_%d_%d.olean", boundary, split))
+			if err := os.WriteFile(p, buf, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if !oleanPartsMentionSorryAx([]string{p}) {
+				t.Fatalf("failed to detect sorryAx split %d/%d across boundary %d", split, len(needle)-split, boundary)
+			}
+		}
+	}
+
+	// Clean multi-chunk file + second part with sorryAx at end.
+	cleanBig := filepath.Join(dir, "clean_big.olean")
+	if err := os.WriteFile(cleanBig, bytes.Repeat([]byte{'Z'}, 192*1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if oleanPartsMentionSorryAx([]string{cleanBig}) {
+		t.Fatal("clean multi-chunk file should not mention sorryAx")
+	}
+	hitEnd := filepath.Join(dir, "hit_end.olean")
+	endData := append(bytes.Repeat([]byte{'Y'}, 128*1024), needle...)
+	if err := os.WriteFile(hitEnd, endData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !oleanPartsMentionSorryAx([]string{cleanBig, hitEnd}) {
+		t.Fatal("expected sorryAx in second part to be detected")
+	}
+
+	// Tiny scratch buffer (8 bytes -> 2-byte reads after overlap) exercises repeated carry transitions.
+	tinyBuf := make([]byte, len(needle)+1)
+	if !fileMentionsSorryAx(hitEnd, tinyBuf) {
+		t.Fatal("fileMentionsSorryAx failed with tiny 8-byte buffer")
+	}
+}
+
+func TestCASKeyAndDonorHashUnsortedAxiomsAndPrivateDeps(t *testing.T) {
+	var tcDigest Hash256
+	tcDigest[0] = 7
+	resolved := map[string]ResolvedModuleArtifact{
+		"Demo.A": {OleanExportHash: "pubA", PrivateExportHash: "privA", AxiomDigest: "axA", ModuleAutomationHash: "autoA"},
+		"Demo.B": {OleanExportHash: "pubB", PrivateExportHash: "privB", AxiomDigest: "axB", ModuleAutomationHash: "autoB"},
+		"Demo.C": {OleanExportHash: "pubC", PrivateExportHash: "", AxiomDigest: "axC", ModuleAutomationHash: "autoC"},
+	}
+
+	pmSorted := PlannedModule{
+		Module: "Demo.Target",
+		Header: ParsedHeader{
+			IsModule: true,
+			Imports: []ImportSpec{
+				{Module: "Demo.A", IsExported: true},
+				{Module: "Demo.B", ImportAll: true},
+				{Module: "Demo.C", IsMeta: true},
+			},
+		},
+		HeaderRootStatus:    HeaderRootListed,
+		SourceHash:          Hash256(sha256.Sum256([]byte("src"))),
+		OptsHash:            Hash256(sha256.Sum256([]byte("opts"))),
+		TransitiveDeps:      []string{"Demo.A", "Demo.B", "Demo.C"},
+		PrivateExportDeps:   map[string]bool{"Demo.B": true},
+		InspectsAxioms:      true,
+		TrackedInputsDigest: strings.Repeat("t", 5000),
+	}
+	unsortedDeps := []string{"Demo.C", "Demo.A", "Demo.B"}
+	unsortedImps := []ImportSpec{
+		{Module: "Demo.C", IsMeta: true},
+		{Module: "Demo.A", IsExported: true},
+		{Module: "Demo.B", ImportAll: true},
+	}
+	pmUnsorted := pmSorted
+	pmUnsorted.TransitiveDeps = slices.Clone(unsortedDeps)
+	pmUnsorted.Header.Imports = slices.Clone(unsortedImps)
+
+	kSorted := ComputeModuleCASKeyForModule(tcDigest, "demo", pmSorted, resolved)
+	kUnsorted := ComputeModuleCASKeyForModule(tcDigest, "demo", pmUnsorted, resolved)
+	if kSorted != kUnsorted {
+		t.Fatalf("unsorted TransitiveDeps/Imports changed CAS key: %s vs %s", kSorted, kUnsorted)
+	}
+	if !slices.Equal(pmUnsorted.TransitiveDeps, unsortedDeps) {
+		t.Fatalf("ComputeModuleCASKeyForModule mutated caller TransitiveDeps: %v", pmUnsorted.TransitiveDeps)
+	}
+	if !slices.Equal(pmUnsorted.Header.Imports, unsortedImps) {
+		t.Fatalf("ComputeModuleCASKeyForModule mutated caller Header.Imports: %v", pmUnsorted.Header.Imports)
+	}
+
+	// Changing AxiomDigest must change key when InspectsAxioms is true.
+	resolvedAx := map[string]ResolvedModuleArtifact{
+		"Demo.A": resolved["Demo.A"],
+		"Demo.B": resolved["Demo.B"],
+		"Demo.C": {OleanExportHash: "pubC", PrivateExportHash: "", AxiomDigest: "axC-changed", ModuleAutomationHash: "autoC"},
+	}
+	if ComputeModuleCASKeyForModule(tcDigest, "demo", pmSorted, resolvedAx) == kSorted {
+		t.Fatal("expected AxiomDigest change to invalidate CAS key when InspectsAxioms=true")
+	}
+
+	// Changing PrivateExportHash of a PrivateExportDeps member must change both CAS key and donor hash.
+	dir := t.TempDir()
+	oPart := filepath.Join(dir, "Target.olean")
+	mustWriteFile(t, oPart, "olean")
+	exp1, auto1, err := hashDonorExportedOlean(&pmSorted, []string{oPart}, nil, resolved)
+	if err != nil {
+		t.Fatalf("hashDonorExportedOlean: %v", err)
+	}
+	resolvedPriv := map[string]ResolvedModuleArtifact{
+		"Demo.A": resolved["Demo.A"],
+		"Demo.B": {OleanExportHash: "pubB", PrivateExportHash: "privB-changed", AxiomDigest: "axB", ModuleAutomationHash: "autoB"},
+		"Demo.C": resolved["Demo.C"],
+	}
+	if ComputeModuleCASKeyForModule(tcDigest, "demo", pmSorted, resolvedPriv) == kSorted {
+		t.Fatal("expected PrivateExportHash change to invalidate CAS key for PrivateExportDeps member")
+	}
+	exp2, auto2, err := hashDonorExportedOlean(&pmSorted, []string{oPart}, nil, resolvedPriv)
+	if err != nil {
+		t.Fatalf("hashDonorExportedOlean priv changed: %v", err)
+	}
+	if exp1 == exp2 || auto1 == auto2 {
+		t.Fatal("expected PrivateExportHash change to invalidate donor export/auto hashes")
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/orbitingflea/lean-fast/internal/fsutil"
@@ -902,22 +903,47 @@ func splitLakeTraceDiagMessage(msg string) (string, int, int, string, bool) {
 	return "", 0, 0, msg, false
 }
 
+var (
+	sorryAxNeedle  = []byte("sorryAx")
+	sorryAxBufPool = sync.Pool{New: func() any { b := make([]byte, 64*1024+len(sorryAxNeedle)-1); return &b }}
+)
+
 // oleanPartsMentionSorryAx conservatively scans `.olean*` binaries for interned `"sorryAx"`.
 func oleanPartsMentionSorryAx(oleanParts []string) bool {
 	if len(oleanParts) == 0 {
 		return true
 	}
-	needle := []byte("sorryAx")
+	bufPtr := sorryAxBufPool.Get().(*[]byte)
+	defer sorryAxBufPool.Put(bufPtr)
 	for _, p := range oleanParts {
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			return true
-		}
-		if bytes.Contains(raw, needle) {
+		if fileMentionsSorryAx(p, *bufPtr) {
 			return true
 		}
 	}
 	return false
+}
+
+func fileMentionsSorryAx(path string, buf []byte) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return true
+	}
+	defer func() { _ = f.Close() }()
+	overlap := len(sorryAxNeedle) - 1
+	for carry := 0; ; {
+		n, rErr := f.Read(buf[carry:])
+		if n > 0 {
+			win := buf[:carry+n]
+			if bytes.Contains(win, sorryAxNeedle) {
+				return true
+			}
+			carry = min(len(win), overlap)
+			copy(buf[:carry], win[len(win)-carry:])
+		}
+		if rErr != nil {
+			return rErr != io.EOF
+		}
+	}
 }
 
 func donorAssetMatchesWorktree(donorAsset string, olMTime time.Time, wtStamp TrackedAssetStamp) bool {
