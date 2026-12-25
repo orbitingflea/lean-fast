@@ -3,13 +3,17 @@
 package memgate_test
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -106,6 +110,100 @@ func TestDiscoverProbesUnitNames(t *testing.T) {
 			t.Fatalf("probe left state: claims=%+v queued=%d released=%v", d.Claims(), d.Queued(), d.Released())
 		}
 	})
+}
+
+func TestDiscoverUsesDistinctProbeUnitNames(t *testing.T) {
+	t.Cleanup(memgate.SetScopeProbeForTest("/bin/false", true))
+	dir, err := os.MkdirTemp("", "lfmg")
+	if err != nil {
+		t.Fatalf("temp dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "memgated.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	var mu sync.Mutex
+	seenUnits := make(map[string]int)
+	var srvWG sync.WaitGroup
+	srvWG.Add(1)
+	go func() {
+		defer srvWG.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			srvWG.Add(1)
+			go func(nc net.Conn) {
+				defer srvWG.Done()
+				defer nc.Close()
+				line, err := bufio.NewReader(nc).ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var msg struct {
+					Op   string `json:"op"`
+					Unit string `json:"unit"`
+				}
+				if json.Unmarshal(line, &msg) != nil {
+					return
+				}
+				if msg.Op == "status" {
+					out, _ := json.Marshal(testBudget)
+					_, _ = nc.Write(append(out, '\n'))
+					return
+				}
+				if msg.Op != "claim" {
+					return
+				}
+				mu.Lock()
+				seenUnits[msg.Unit]++
+				dup := seenUnits[msg.Unit] > 1
+				mu.Unlock()
+				if dup {
+					return
+				}
+				out, _ := json.Marshal(map[string]any{"event": "refused", "max_claim": testBudget.MaxClaim, "reserve": testBudget.Reserve})
+				_, _ = nc.Write(append(out, '\n'))
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		srvWG.Wait()
+	})
+
+	const callers = 4
+	env := []string{memgate.EnvSocket + "=" + sock}
+	clients := make([]*memgate.Client, callers)
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			clients[idx] = memgate.Discover(context.Background(), env)
+		}(i)
+	}
+	wg.Wait()
+
+	for i, c := range clients {
+		if c == nil {
+			t.Fatalf("Discover caller %d returned nil", i)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenUnits) != callers {
+		t.Fatalf("distinct probe units = %d, want %d (%v)", len(seenUnits), callers, seenUnits)
+	}
+	unitRE := regexp.MustCompile(`^lean-fast-[0-9]+-[0-9a-f]{8}\.scope$`)
+	for unit := range seenUnits {
+		if !unitRE.MatchString(unit) {
+			t.Fatalf("probe unit %q has unexpected format", unit)
+		}
+	}
 }
 
 func TestDiscoverInsideMemrunJob(t *testing.T) {
