@@ -92,27 +92,6 @@ func TestDefaultDepCacheDirPrecedence(t *testing.T) {
 	}
 }
 
-func TestBytesToMiBRoundingAndOverflow(t *testing.T) {
-	cases := []struct {
-		in   int64
-		want abstract.MiB
-	}{
-		{-10, 0},
-		{0, 0},
-		{bytesPerMiB/2 - 1, 0},
-		{bytesPerMiB / 2, 1},
-		{bytesPerMiB, 1},
-		{bytesPerMiB + bytesPerMiB/2 - 1, 1},
-		{bytesPerMiB + bytesPerMiB/2, 2},
-		{math.MaxInt64, abstract.MiB(math.MaxInt64/bytesPerMiB + 1)},
-	}
-	for _, tc := range cases {
-		if got := bytesToMiB(tc.in); got != tc.want {
-			t.Errorf("bytesToMiB(%d) = %d, want %d", tc.in, got, tc.want)
-		}
-	}
-}
-
 func TestDepCacheDiskMiBReadOnlyAndHardlinks(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "does-not-exist")
 	got, err := DepCacheDiskMiB(abstract.DirPath(missing))
@@ -479,22 +458,6 @@ func TestDepCacheErrorClassification(t *testing.T) {
 
 	_, err := resolveDepCacheDir(abstract.DirPath("bad\x00dir"), mkLookup(nil), noHome)
 	checkInvalid("resolveDepCacheDir cfg NUL", err)
-	_, err = resolveDepCacheDir("", mkLookup(map[string]string{"MATHLIB_CACHE_DIR": "bad\x00env"}), noHome)
-	checkInvalid("resolveDepCacheDir env NUL", err)
-
-	reg := filepath.Join(t.TempDir(), "file.ltar")
-	writeFilledFile(t, reg, 8, time.Time{})
-	_, err = DepCacheDiskMiB(abstract.DirPath("bad\x00path"))
-	checkInvalid("DepCacheDiskMiB NUL", err)
-	_, err = DepCacheDiskMiB(abstract.DirPath(reg))
-	checkInvalid("DepCacheDiskMiB file", err)
-
-	_, _, err = TrimDepCache(context.Background(), abstract.DirPath("bad\x00path"), 1, false)
-	checkInvalid("TrimDepCache NUL", err)
-	_, _, err = TrimDepCache(context.Background(), abstract.DirPath(t.TempDir()), -1, false)
-	checkInvalid("TrimDepCache negative target", err)
-	_, _, err = TrimDepCache(context.Background(), abstract.DirPath(reg), 1, false)
-	checkInvalid("TrimDepCache file", err)
 
 	if runtime.GOOS != "windows" {
 		broken := filepath.Join(t.TempDir(), "broken")

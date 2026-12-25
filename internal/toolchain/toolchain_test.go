@@ -18,19 +18,23 @@ func TestSanitizeClientEnv(t *testing.T) {
 		"HOME=/tmp/alice-home",
 		"ELAN_HOME=/opt/elan",
 		"ELAN_TOOLCHAIN=leanprover/lean4:v4.36.0-rc2",
+		"LAKE_NO_CACHE=1",
+		"LEAN_NUM_THREADS=4",
 		"AWS_SECRET_ACCESS_KEY=topsecret",
 		"GITHUB_TOKEN=ghp_deadbeef",
+		"API_PASSWORD=pw",
+		"UNREFERENCED_VAR=hidden",
 		"TRACKED_VAR=yes",
 		"TRACKED_TOKEN=stillblocked",
 		"EXPLICIT_PASS_TOKEN=explicit_ok",
 	}
 	got := SanitizeClientEnv(environ, []string{"TRACKED_VAR", "TRACKED_TOKEN"}, []string{"EXPLICIT_PASS_TOKEN"})
-	for _, want := range []string{"PATH", "HOME", "ELAN_HOME", "TRACKED_VAR", "EXPLICIT_PASS_TOKEN"} {
+	for _, want := range []string{"PATH", "HOME", "ELAN_HOME", "ELAN_TOOLCHAIN", "LAKE_NO_CACHE", "LEAN_NUM_THREADS", "TRACKED_VAR", "EXPLICIT_PASS_TOKEN"} {
 		if _, ok := got[want]; !ok {
 			t.Fatalf("expected sanitized env to contain %q, got %v", want, got)
 		}
 	}
-	for _, forbid := range []string{"AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "TRACKED_TOKEN"} {
+	for _, forbid := range []string{"AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "API_PASSWORD", "UNREFERENCED_VAR", "TRACKED_TOKEN"} {
 		if _, ok := got[forbid]; ok {
 			t.Fatalf("expected sanitized env to omit %q, got %v", forbid, got)
 		}
@@ -226,17 +230,36 @@ func TestResolveDigestCacheEquivalenceAndBypass(t *testing.T) {
 		t.Fatalf("BypassCache touched DigestCache unexpectedly")
 	}
 
-	// Same-size overwrite with backdated mtime must invalidate Digest via ctime.
-	if err := os.WriteFile(corePath, []byte("core-bytes-2"), 0o644); err != nil {
-		t.Fatal(err)
+	// Same-size overwrite with backdated mtime must invalidate Digest via ctime
+	// and match a fresh BypassCache digest rather than the stale poisoned cache entry.
+	for range 50 {
+		if err := os.WriteFile(corePath, []byte("core-bytes-2"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(corePath, fixed, fixed)
+		if info, sErr := os.Stat(corePath); sErr == nil {
+			if st, ok := fsutil.StrictStampFromStat(info); ok && st != coreStamp {
+				break
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
-	_ = os.Chtimes(corePath, fixed, fixed)
+	updatedRawTC, err := Resolve(context.Background(), proj, ResolveOptions{
+		ClientEnv:   env,
+		BypassCache: true,
+	})
+	if err != nil {
+		t.Fatalf("Resolve(updated raw): %v", err)
+	}
 	updatedTC, err := Resolve(context.Background(), proj, ResolveOptions{
 		ClientEnv:   env,
 		DigestCache: cache,
 	})
 	if err != nil {
 		t.Fatalf("Resolve(updated): %v", err)
+	}
+	if updatedTC.Digest != updatedRawTC.Digest {
+		t.Fatalf("cached digest %s != fresh raw digest %s after same-size rewrite", updatedTC.Digest.Hex(), updatedRawTC.Digest.Hex())
 	}
 	if updatedTC.Digest == rawTC.Digest {
 		t.Fatal("same-size rewrite with backdated mtime must change toolchain digest")

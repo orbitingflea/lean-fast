@@ -183,17 +183,20 @@ func TestExecMemgate(t *testing.T) {
 
 	t.Run("short queue budget after yielding to a check", func(t *testing.T) {
 		before := len(d.Claims())
-		session, _, f := tickets.AcquireSession(ctx, cacheDir, time.Second) // an active check
+		session, _, f := tickets.AcquireSession(ctx, cacheDir, time.Second)
 		if f != nil {
 			t.Fatalf("AcquireSession: %+v", f)
 		}
-		// The check outlives the exec's 200 ms probe, then drains.
-		time.AfterFunc(300*time.Millisecond, func() { _ = session.Release() })
-		start := time.Now()
-		res := leanfast.Exec(ctx, abstract.Config{ProjectDir: cfg.ProjectDir, CacheDir: cfg.CacheDir, MaxQueueWait: time.Second}, report(128))
-		if el := time.Since(start); el > 900*time.Millisecond {
-			t.Fatalf("exec took %s, want it well within the 1 s queue budget", el)
-		}
+		done := make(chan abstract.ExecResult, 1)
+		go func() {
+			done <- leanfast.Exec(ctx, abstract.Config{ProjectDir: cfg.ProjectDir, CacheDir: cfg.CacheDir, MaxQueueWait: 2 * time.Second}, report(128))
+		}()
+		memgatetest.WaitFor(t, 2*time.Second, "exec claim yielded", func() bool {
+			c := newClaims(before)
+			return len(c) == 1 && slices.Contains(d.Released(), c[0].Unit)
+		})
+		_ = session.Release()
+		res := <-done
 		claims := newClaims(before)
 		if len(claims) != 2 || claims[0].Unit == claims[1].Unit || !slices.Contains(d.Released(), claims[0].Unit) {
 			t.Fatalf("claims = %+v, want a yielded claim and a claim under a fresh unit", claims)

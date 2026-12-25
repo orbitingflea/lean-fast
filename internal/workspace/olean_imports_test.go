@@ -15,14 +15,7 @@ import (
 )
 
 func TestReadOleanImportsRealToolchainAndErrors(t *testing.T) {
-	tcID := installedTestToolchainID(t)
-	proj := t.TempDir()
-	mustWriteFile(t, filepath.Join(proj, "lean-toolchain"), tcID+"\n")
-	tc, err := toolchain.Resolve(context.Background(), proj, toolchain.ResolveOptions{})
-	if err != nil {
-		t.Fatalf("toolchain.Resolve: %v", err)
-	}
-	libDir := string(tc.Sysroot.LibLeanDir())
+	libDir := installedTestSysrootLibDir(t)
 
 	t.Run("real_init_and_core_olean", func(t *testing.T) {
 		imps, ok, err := readOleanImports(filepath.Join(libDir, "Init.olean"))
@@ -81,7 +74,7 @@ func TestReadOleanImportsRealToolchainAndErrors(t *testing.T) {
 }
 
 func TestPerFileExternalImportDigestIgnoresUnrelatedModules(t *testing.T) {
-	tcID := installedTestToolchainID(t)
+	tcID := mockTestToolchain(t)
 	ctx := context.Background()
 	cacheRoot := t.TempDir()
 	proj := t.TempDir()
@@ -166,8 +159,8 @@ func TestPerFileExternalImportDigestIgnoresUnrelatedModules(t *testing.T) {
 		t.Fatal("modifying Foo/Sub.olean must NOT invalidate unrelated App.Indep")
 	}
 
-	// Mutate direct external dep Foo.olean with same size -> A invalidates again, Indep stays stable.
-	mustWriteFile(t, fooOlean, "fake-foo-v2")
+	// Mutate direct external dep Foo.olean -> A invalidates again, Indep stays stable.
+	mustWriteFile(t, fooOlean, "fake-foo-v2-changed")
 	aExt4, _ := getDigests("App/A.lean")
 	iExt4, _ := getDigests("App/Indep.lean")
 	if aExt4 == aExt3 {
@@ -179,7 +172,12 @@ func TestPerFileExternalImportDigestIgnoresUnrelatedModules(t *testing.T) {
 }
 
 func TestExternalImportHeaderAndSeedCacheReuse(t *testing.T) {
-	tcID := installedTestToolchainID(t)
+	realLibDir := installedTestSysrootLibDir(t)
+	preludeBytes, err := os.ReadFile(filepath.Join(realLibDir, "Init", "Prelude.olean"))
+	if err != nil {
+		t.Fatalf("read Prelude.olean: %v", err)
+	}
+	tcID := mockTestToolchain(t)
 	ctx := context.Background()
 	cacheRoot := t.TempDir()
 	proj := t.TempDir()
@@ -191,16 +189,6 @@ func TestExternalImportHeaderAndSeedCacheReuse(t *testing.T) {
 		"packagesDir": ".lake/packages",
 		"packages": [{"name": "dep", "type": "git", "rev": "abc123"}]
 	}`)
-
-	tc, err := toolchain.Resolve(ctx, proj, toolchain.ResolveOptions{})
-	if err != nil {
-		t.Fatalf("toolchain.Resolve: %v", err)
-	}
-	// Copy a real .olean so readOleanImports decodes an actual Lean 4 v2 header.
-	preludeBytes, err := os.ReadFile(filepath.Join(string(tc.Sysroot.LibLeanDir()), "Init", "Prelude.olean"))
-	if err != nil {
-		t.Fatalf("read Prelude.olean: %v", err)
-	}
 
 	pkgRoot := filepath.Join(proj, ".lake", "packages", "dep")
 	pkgLib := filepath.Join(pkgRoot, ".lake", "build", "lib", "lean")
@@ -309,7 +297,7 @@ func TestExternalImportHeaderAndSeedCacheReuse(t *testing.T) {
 }
 
 func TestPlanCheckExternalDigestInvariantUnderUnrelatedTargetsAndShadowing(t *testing.T) {
-	tcID := installedTestToolchainID(t)
+	tcID := mockTestToolchain(t)
 	ctx := context.Background()
 	cacheRoot := t.TempDir()
 	proj := t.TempDir()
@@ -362,7 +350,7 @@ func TestPlanCheckExternalDigestInvariantUnderUnrelatedTargetsAndShadowing(t *te
 
 	// Mutating external Shadow.olean MUST invalidate App.A in multi-target plan even though
 	// unrelated local Shadow.lean is in the same plan.
-	mustWriteFile(t, shadowOlean, "external-shadow-v2")
+	mustWriteFile(t, shadowOlean, "external-shadow-v2-changed")
 	soloExt2, _ := getExt("App/A.lean")
 	multiExt2, _ := getExt("App/A.lean", "Shadow.lean")
 	if soloExt2 == soloExt1 {
@@ -465,17 +453,18 @@ func TestPersistentOleanImportsCacheWaveBatchAndBypass(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("StrictFileStamp requires linux or darwin")
 	}
-	tcID := installedTestToolchainID(t)
+	realLibDir := installedTestSysrootLibDir(t)
 	ctx := context.Background()
+	coreBytes, err := os.ReadFile(filepath.Join(realLibDir, "Init", "Core.olean"))
+	if err != nil {
+		t.Fatalf("read Init/Core.olean: %v", err)
+	}
+	tcID := mockTestToolchain(t)
 	proj := t.TempDir()
 	mustWriteFile(t, filepath.Join(proj, "lean-toolchain"), tcID+"\n")
 	tc, err := toolchain.Resolve(ctx, proj, toolchain.ResolveOptions{})
 	if err != nil {
 		t.Fatalf("toolchain.Resolve: %v", err)
-	}
-	coreBytes, err := os.ReadFile(filepath.Join(string(tc.Sysroot.LibLeanDir()), "Init", "Core.olean"))
-	if err != nil {
-		t.Fatalf("read Init/Core.olean: %v", err)
 	}
 
 	pkgLib := filepath.Join(t.TempDir(), "dep", ".lake", "build", "lib", "lean")

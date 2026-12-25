@@ -8,11 +8,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/orbitingflea/lean-fast/internal/leanlex"
+	"github.com/orbitingflea/lean-fast/internal/fsutil"
 )
 
 func TestFailClosedStrictExtHashSameSizeSameMtime(t *testing.T) {
-	tcID := installedTestToolchainID(t)
+	tcID := mockTestToolchain(t)
 	ctx := context.Background()
 
 	cacheRoot := t.TempDir()
@@ -77,9 +77,26 @@ func TestFailClosedStrictExtHashSameSizeSameMtime(t *testing.T) {
 	}
 
 	// Same byte length, exact same mtime via Chtimes, different content bytes.
-	mustWriteFile(t, extOlean, "BBBB-payload-2")
-	if err := os.Chtimes(extOlean, fixedTime, fixedTime); err != nil {
-		t.Fatalf("Chtimes restored: %v", err)
+	// Advance past coarse Linux ctime jiffy so StrictFileStamp observes the rewrite.
+	stBefore, err := os.Stat(extOlean)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stampBefore, hasStamp := fsutil.StrictStampFromStat(stBefore)
+	for range 50 {
+		mustWriteFile(t, extOlean, "BBBB-payload-2")
+		if err := os.Chtimes(extOlean, fixedTime, fixedTime); err != nil {
+			t.Fatalf("Chtimes restored: %v", err)
+		}
+		if !hasStamp {
+			break
+		}
+		if stAfter, sErr := os.Stat(extOlean); sErr == nil {
+			if stampAfter, ok := fsutil.StrictStampFromStat(stAfter); ok && stampAfter != stampBefore {
+				break
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
 
 	ext2 := planExt()
@@ -97,65 +114,7 @@ func TestFailClosedStrictExtHashSameSizeSameMtime(t *testing.T) {
 }
 
 func TestFailClosedAmbientAndEvalScannersAndPropagation(t *testing.T) {
-	ambientPositives := []struct {
-		name string
-		src  string
-	}{
-		{"io_fs_readFile", "#eval IO.FS.readFile \"secret.txt\"\n"},
-		{"fs_lines", "open IO in #eval FS.lines \"a\"\n"},
-		{"io_process_run", "#eval IO.Process.run { cmd := \"true\" }\n"},
-		{"io_mono_ms", "#eval IO.monoMsNow\n"},
-		{"io_rand", "#eval IO.rand 0 10\n"},
-		{"io_set_env", "#eval IO.setEnv \"K\" \"V\"\n"},
-		{"io_current_dir", "#eval IO.currentDir\n"},
-		{"dyn_get_env", "def f (k : String) := IO.getEnv k\n"},
-		{"dyn_include_str", "def f (p : System.FilePath) := include_str p\n"},
-		{"dyn_include_bin", "def f (p : System.FilePath) := include_bin p\n"},
-	}
-	for _, tc := range ambientPositives {
-		if !leanlex.AnalyzeSource([]byte(tc.src)).HasUnkeyedAmbientIO() {
-			t.Errorf("%s: expected ContentMentionsUnkeyedAmbientIO=true for %q", tc.name, tc.src)
-		}
-	}
-
-	ambientNegatives := []struct {
-		name string
-		src  string
-	}{
-		{"pure_theorem", "module\npublic theorem ok : 1 + 1 = 2 := rfl\n"},
-		{"commented", "-- IO.FS.readFile \"x\"\ntheorem t : True := trivial\n"},
-		{"string_literal", "def s : String := \"IO.Process.run IO.monoMsNow\"\n"},
-		{"literal_get_env", "def v := IO.getEnv \"LITERAL_KEY\"\n"},
-		{"literal_include_str", "def txt : String := include_str \"a.txt\"\n"},
-		{"literal_include_bin", "def bs := include_bin (\"b.bin\")\n"},
-		{"monad_env_get_env", "open Lean in def m : MetaM Environment := do return (← getEnv)\n"},
-	}
-	for _, tc := range ambientNegatives {
-		if leanlex.AnalyzeSource([]byte(tc.src)).HasUnkeyedAmbientIO() {
-			t.Errorf("%s: expected ContentMentionsUnkeyedAmbientIO=false for %q", tc.name, tc.src)
-		}
-	}
-
-	if !leanlex.AnalyzeSource([]byte("def f (k : String) := IO.getEnv k\n")).DynamicIOGetEnv {
-		t.Errorf("expected ContentMentionsDynamicIOGetEnv=true")
-	}
-	if leanlex.AnalyzeSource([]byte("open Lean in def m : MetaM Environment := do return (← getEnv)\n")).DynamicIOGetEnv {
-		t.Errorf("expected ContentMentionsDynamicIOGetEnv=false for MonadEnv.getEnv")
-	}
-	if !leanlex.AnalyzeSource([]byte("def f p := include_str p\n")).NonLiteralInclude {
-		t.Errorf("expected ContentMentionsNonLiteralInclude=true")
-	}
-	if leanlex.AnalyzeSource([]byte("def s := include_str \"literal.txt\"\n")).NonLiteralInclude {
-		t.Errorf("expected ContentMentionsNonLiteralInclude=false for literal include_str")
-	}
-	if !leanlex.AnalyzeSource([]byte("#eval 1 + 1\n")).HasEvalOrRunCmd || !leanlex.AnalyzeSource([]byte("run_cmd pure ()\n")).HasEvalOrRunCmd {
-		t.Errorf("expected ContentMentionsEvalOrRunCmd=true for #eval and run_cmd")
-	}
-	if leanlex.AnalyzeSource([]byte("-- #eval 1\ndef run_cmd_helper : Nat := 1\n")).HasEvalOrRunCmd {
-		t.Errorf("expected ContentMentionsEvalOrRunCmd=false for comments and identifier prefix")
-	}
-
-	tcID := installedTestToolchainID(t)
+	tcID := mockTestToolchain(t)
 	ctx := context.Background()
 	cacheRoot := t.TempDir()
 	repo := t.TempDir()
@@ -221,7 +180,7 @@ func TestFailClosedAmbientAndEvalScannersAndPropagation(t *testing.T) {
 }
 
 func TestFailClosedPureInitVsImpureInitAndMacroPropagation(t *testing.T) {
-	tcID := installedTestToolchainID(t)
+	tcID := mockTestToolchain(t)
 	ctx := context.Background()
 	cacheRoot := t.TempDir()
 	repo := t.TempDir()

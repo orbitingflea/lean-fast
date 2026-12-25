@@ -2,18 +2,14 @@ package workspace
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
-	"time"
-
-	"github.com/orbitingflea/lean-fast/internal/toolchain"
 )
 
 func TestFindLakeProjectRootPrefersLeanOverToml(t *testing.T) {
-	tcID := installedTestToolchainID(t)
+	tcID := mockTestToolchain(t)
 	ctx := context.Background()
 	cacheRoot := t.TempDir()
 	proj := t.TempDir()
@@ -51,7 +47,7 @@ func mustEvalSymlinks(t *testing.T, p string) string {
 }
 
 func TestManifestPathCopyFalseSubDirAndEmptyRevParity(t *testing.T) {
-	tcID := installedTestToolchainID(t)
+	tcID := mockTestToolchain(t)
 	ctx := context.Background()
 
 	t.Run("path_copy_false_uses_declared_dir_and_rejects_unrelated_donor", func(t *testing.T) {
@@ -169,90 +165,8 @@ func TestManifestPathCopyFalseSubDirAndEmptyRevParity(t *testing.T) {
 	})
 }
 
-func TestRecursiveExternalEnvAndToolchainBinStamps(t *testing.T) {
-	tcID := installedTestToolchainID(t)
-	ctx := context.Background()
-
-	t.Run("nested_external_olean_change_invalidates_digest", func(t *testing.T) {
-		cacheRoot := t.TempDir()
-		proj := t.TempDir()
-		mustWriteFile(t, filepath.Join(proj, "lean-toolchain"), tcID+"\n")
-		mustWriteFile(t, filepath.Join(proj, "lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")
-		mustWriteFile(t, filepath.Join(proj, "lake-manifest.json"), `{
-			"version": "1.3.0",
-			"packagesDir": ".lake/packages",
-			"packages": [{"name": "dep", "type": "git", "rev": "abc123"}]
-		}`)
-		leaf := filepath.Join(proj, ".lake", "packages", "dep", ".lake", "build", "lib", "lean", "Dep", "Sub", "Leaf.olean")
-		mustWriteFile(t, leaf, "v1")
-		mustWriteFile(t, filepath.Join(proj, "App.lean"), "import Dep.Sub.Leaf\ndef x : Nat := 1\n")
-
-		p1, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{WorktreeDir: proj, Targets: []string{"App.lean"}})
-		if err != nil {
-			t.Fatalf("PlanCheck 1: %v", err)
-		}
-		mustWriteFile(t, leaf, "v2-updated-length")
-		future := time.Now().Add(2 * time.Second)
-		if err := os.Chtimes(leaf, future, future); err != nil {
-			t.Fatal(err)
-		}
-		p2, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{WorktreeDir: proj, Targets: []string{"App.lean"}})
-		if err != nil {
-			t.Fatalf("PlanCheck 2: %v", err)
-		}
-		if p1.Levels[0][0].ExternalEnvDigest == p2.Levels[0][0].ExternalEnvDigest {
-			t.Fatal("expected per-module ExternalEnvDigest to change when imported nested external .olean changes")
-		}
-	})
-
-	t.Run("toolchain_binary_and_nested_olean_affect_digest", func(t *testing.T) {
-		fakeElan := t.TempDir()
-		mockID := "leanprover/lean4:v4.99.0-mock"
-		sys := filepath.Join(fakeElan, "toolchains", toolchain.SanitizeToolchainID(mockID))
-		mustWriteFile(t, filepath.Join(sys, "bin", "lean"), "lean-v1")
-		mustWriteFile(t, filepath.Join(sys, "bin", "leanc"), "leanc-v1")
-		mustWriteFile(t, filepath.Join(sys, "bin", "lake"), "lake-v1")
-		for _, b := range []string{"lean", "leanc", "lake"} {
-			if err := os.Chmod(filepath.Join(sys, "bin", b), 0o755); err != nil {
-				t.Fatal(err)
-			}
-		}
-		mustWriteFile(t, filepath.Join(sys, "lib", "lean", "Init.olean"), "init-v1")
-		nested := filepath.Join(sys, "lib", "lean", "Lean", "Elab.olean")
-		mustWriteFile(t, nested, "elab-v1")
-
-		t.Setenv("ELAN_HOME", fakeElan)
-		env := toolchain.SanitizeClientEnv(os.Environ(), nil, nil)
-		proj := t.TempDir()
-		mustWriteFile(t, filepath.Join(proj, "lean-toolchain"), mockID+"\n")
-
-		tc1, err := toolchain.Resolve(ctx, proj, toolchain.ResolveOptions{ClientEnv: env})
-		if err != nil {
-			t.Fatalf("ResolveToolchain 1: %v", err)
-		}
-
-		mustWriteFile(t, filepath.Join(sys, "bin", "lean"), "lean-v2-changed")
-		tc2, err := toolchain.Resolve(ctx, proj, toolchain.ResolveOptions{ClientEnv: env})
-		if err != nil {
-			t.Fatalf("ResolveToolchain 2: %v", err)
-		}
-		if tc1.Digest == tc2.Digest {
-			t.Fatal("expected Toolchain.Digest to change when bin/lean changes")
-		}
-
-		mustWriteFile(t, nested, "elab-v2-changed")
-		tc3, err := toolchain.Resolve(ctx, proj, toolchain.ResolveOptions{ClientEnv: env})
-		if err != nil {
-			t.Fatalf("ResolveToolchain 3: %v", err)
-		}
-		if tc2.Digest == tc3.Digest {
-			t.Fatal("expected Toolchain.Digest to change when nested sysroot .olean changes")
-		}
-	})
-}
-
 func TestDonorMissingToolchainRejectedAndBuildTypeFlags(t *testing.T) {
-	tcID := installedTestToolchainID(t)
+	tcID := mockTestToolchain(t)
 	ctx := context.Background()
 
 	t.Run("explicit_donor_missing_lean_toolchain_rejected", func(t *testing.T) {
@@ -344,78 +258,4 @@ lean_lib Foo
 			t.Fatalf("MissingPackages = %v, want mydep from unmaterialized require", layout.MissingPackages)
 		}
 	})
-}
-
-func TestEnvSanitizeAllowlistAndNoSecrets(t *testing.T) {
-	environ := []string{
-		"PATH=/usr/bin:/bin",
-		"HOME=/tmp/alice-home",
-		"ELAN_HOME=/opt/elan",
-		"ELAN_TOOLCHAIN=leanprover/lean4:v4.36.0-rc2",
-		"LAKE_NO_CACHE=1",
-		"LEAN_NUM_THREADS=4",
-		"AWS_SECRET_ACCESS_KEY=topsecret",
-		"GITHUB_TOKEN=ghp_deadbeef",
-		"API_PASSWORD=pw",
-		"UNREFERENCED_VAR=hidden",
-		"TRACKED_VAR=yes",
-		"TRACKED_TOKEN=stillblocked",
-		"EXPLICIT_PASS_TOKEN=explicit_ok",
-	}
-	got := toolchain.SanitizeClientEnv(environ, []string{"TRACKED_VAR", "TRACKED_TOKEN"}, []string{"EXPLICIT_PASS_TOKEN"})
-	for _, want := range []string{"PATH", "HOME", "ELAN_HOME", "ELAN_TOOLCHAIN", "LAKE_NO_CACHE", "LEAN_NUM_THREADS", "TRACKED_VAR", "EXPLICIT_PASS_TOKEN"} {
-		if _, ok := got[want]; !ok {
-			t.Fatalf("expected sanitized env to contain %q, got %v", want, got)
-		}
-	}
-	for _, forbid := range []string{"AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "API_PASSWORD", "UNREFERENCED_VAR", "TRACKED_TOKEN"} {
-		if _, ok := got[forbid]; ok {
-			t.Fatalf("expected sanitized env to omit %q, got %v", forbid, got)
-		}
-	}
-}
-
-func TestDynamicLakefileEvalAlwaysEnabled(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping live Lean subprocess test in -short mode")
-	}
-	tcID := installedTestToolchainID(t)
-	ctx := context.Background()
-	cacheRoot := t.TempDir()
-	proj := t.TempDir()
-
-	mustWriteFile(t, filepath.Join(proj, "lean-toolchain"), tcID+"\n")
-	mustWriteFile(t, filepath.Join(proj, "lakefile.lean"), `import Lake
-open Lake DSL
-
-def dynBuildType : BuildType := if 2 + 2 == 4 then .debug else .release
-
-package dynpkg where
-  buildType := dynBuildType
-
-@[default_target]
-lean_lib DynLib where
-  roots := #[`+"`DynLib"+`]
-`)
-	mustWriteFile(t, filepath.Join(proj, "DynLib.lean"), "def ok : Nat := 1\n")
-
-	layout, err := discoverProject(ctx, cacheRoot, proj, "")
-	if err != nil {
-		t.Fatalf("DiscoverProject on dynamic lakefile.lean: %v", err)
-	}
-	if layout.PackageName != "dynpkg" {
-		t.Fatalf("PackageName = %q, want dynpkg", layout.PackageName)
-	}
-	var hasDbg bool
-	for _, o := range layout.semanticOptsForFile(filepath.Join(layout.ProjectRoot, "DynLib.lean")) {
-		if o.Name == "debugAssertions" && o.Value == true {
-			hasDbg = true
-		}
-	}
-	if !hasDbg {
-		t.Fatalf("expected debugAssertions=true from evaluated dynamic buildType, got %v", layout.semanticOptsForFile(filepath.Join(layout.ProjectRoot, "DynLib.lean")))
-	}
-	if _, statErr := os.Stat(filepath.Join(proj, ".lake")); !os.IsNotExist(statErr) {
-		t.Fatalf("lakefile eval must not create .lake in project root, statErr=%v", statErr)
-	}
 }

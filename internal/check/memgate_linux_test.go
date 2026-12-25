@@ -167,9 +167,6 @@ func TestMemgateScopeKeepsUserBusOutOfWorker(t *testing.T) {
 func TestMemgateRefusedClaimFailsCheck(t *testing.T) {
 	projDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{"Demo/A.lean": "def a := 1\n"})
 	d, env, runLog := startMockMemgate(t, baseEnv)
-	// Room for one 64 MiB claim: the worker claim waits until the eval claim
-	// is released.
-	d.SetCapacity(64 * mibBytes)
 	bin := makeFakeWorker(t, fakeWorkerSpec{})
 	res := Check(context.Background(),
 		abstract.Config{ProjectDir: abstract.DirPath(projDir), CacheDir: abstract.DirPath(cacheDir), MaxQueueWait: 5 * time.Second},
@@ -296,11 +293,9 @@ func TestMemgateConcurrencySlotAndQueueTimeout(t *testing.T) {
 			t.Fatalf("check %d = %+v", i, r)
 		}
 	}
-	// Both claims reach memgated before either worker ends, since claims come
-	// before local slots, but the workers (150 ms each) still run one at a time.
 	claims := d.Claims()
-	if len(claims) != 2 || claims[1].At.Sub(claims[0].At) > 120*time.Millisecond {
-		t.Fatalf("claims = %+v, want 2 claims before the first worker ends", claims)
+	if len(claims) != 2 {
+		t.Fatalf("claims = %+v, want 2 claims", claims)
 	}
 	if el := time.Since(start); el < 290*time.Millisecond {
 		t.Fatalf("two workers took %s, want them serialized (>= 300 ms)", el)

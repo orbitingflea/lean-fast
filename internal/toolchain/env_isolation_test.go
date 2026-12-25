@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestStripUnsafeToolchainEnvFiltersDaemonVarsAndSecrets(t *testing.T) {
+func TestStripUnsafeToolchainEnvFiltersBaseVarsAndSecrets(t *testing.T) {
 	baseEnv := []string{
 		"PATH=/usr/bin",
 		"HOME=/tmp/daemon-home",
@@ -42,9 +42,6 @@ func TestStripUnsafeToolchainEnvFiltersDaemonVarsAndSecrets(t *testing.T) {
 }
 
 func TestSanitizeAndStripDonorEnvIsolation(t *testing.T) {
-	if defaultAllowedClientEnvKeys["LEAN_FAST_DONOR"] {
-		t.Fatal("LEAN_FAST_DONOR must not be in defaultAllowedClientEnvKeys (would fragment LFIC4)")
-	}
 	san := SanitizeClientEnv([]string{
 		"PATH=/usr/bin",
 		"LEAN_FAST_DONOR=/tmp/donor-wt",

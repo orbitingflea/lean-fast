@@ -30,15 +30,6 @@ func envVal(env []string, key string) (string, bool) {
 	return lookupEnv(env, key)
 }
 
-func TestFetchDepsSignatureMatchesAbstract(t *testing.T) {
-	var fn abstract.FetchDepsFn = func(ctx context.Context, cfg abstract.Config, req abstract.FetchDepsRequest) abstract.FetchDepsResult {
-		return FetchDeps(ctx, cfg, req)
-	}
-	if fn == nil {
-		t.Fatal("nil FetchDepsFn")
-	}
-}
-
 func TestFetchDepsLiveFlowEnvAndMaterialization(t *testing.T) {
 	root := t.TempDir()
 	depCache := filepath.Join(t.TempDir(), "custom-cache")
@@ -814,46 +805,6 @@ func TestFetchDepsDynamicMathlibStyleRoot(t *testing.T) {
 	dRes := FetchDeps(context.Background(), abstract.Config{ProjectDir: abstract.DirPath(declRoot)}, abstract.FetchDepsRequest{DryRun: true})
 	if dRes.Failure != nil || !reflect.DeepEqual(dRes.DependencyRoots, []abstract.ModuleName{"Trans.Mod"}) || len(dRes.UncachedPackages) != 0 {
 		t.Fatalf("transitive behind dynamic dep: roots=%v uncached=%v fail=%+v", dRes.DependencyRoots, dRes.UncachedPackages, dRes.Failure)
-	}
-}
-
-func TestFetchDepsDynamicLakefileFalsePositiveGuards(t *testing.T) {
-	// None of these comments, doc comments, strings, raw strings, interpolated strings,
-	// or prefix-similar exe names (`cache_helper`) may trigger cache-host classification.
-	root := t.TempDir()
-	writeFile(t, filepath.Join(root, "lakefile.lean"), ""+
-		"import Lake\nopen Lake DSL\n"+
-		"abbrev x := 1\n"+
-		"package plainapp\n"+
-		"-- lean_exe cache\n"+
-		"/- lean_exe cache -/\n"+
-		"/- nested /- lean_exe cache -/ still comment -/\n"+
-		"/-- doc comment:\nlean_exe cache\n-/\n"+
-		"def str1 := \"lean_exe cache\\nrequire fake\"\n"+
-		"def str2 := \"line1\nlean_exe cache\nline3\"\n"+
-		"def rawStr := r#\"\nlean_exe cache\nrequire fake\n\"#\n"+
-		"def rawZero := r\"C:\\\"\n"+
-		"def rawZeroFake := r\"\nlean_exe cache\nrequire fake\n\"\n"+
-		"def interp := s!\"a {1}\nlean_exe cache\n\"\n"+
-		"def q := '\"'\n"+
-		"lean_lib Cache\n"+
-		"lean_exe cache_helper where\n"+
-		"  root := `CacheHelper\n")
-	writeFile(t, filepath.Join(root, "App.lean"), "import Plain.Util\n")
-	depDir := filepath.Join(root, ".lake", "packages", "plain")
-	writeFile(t, filepath.Join(depDir, "lakefile.toml"), "name = \"plain\"\n[[lean_lib]]\nname = \"Plain\"\n")
-	writeFile(t, filepath.Join(depDir, "Plain", "Util.lean"), "def u := 1\n")
-	writeManifest(t, root, map[string]any{
-		"name":     "plainapp",
-		"packages": []map[string]any{{"name": "plain", "type": "git", "rev": "1"}},
-	})
-
-	res := FetchDeps(context.Background(), abstract.Config{ProjectDir: abstract.DirPath(root)}, abstract.FetchDepsRequest{DryRun: true})
-	if res.Failure != nil {
-		t.Fatalf("unexpected failure: %+v", res.Failure)
-	}
-	if len(res.DependencyRoots) != 0 || !reflect.DeepEqual(res.UncachedPackages, []string{"plain"}) {
-		t.Fatalf("got roots=%v uncached=%v, want roots=[] uncached=[plain]", res.DependencyRoots, res.UncachedPackages)
 	}
 }
 

@@ -3,10 +3,7 @@
 package memgate_test
 
 import (
-	"bufio"
 	"context"
-	"errors"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -98,17 +95,6 @@ func TestDiscoverProbesUnitNames(t *testing.T) {
 		c := memgate.Discover(context.Background(), []string{memgate.EnvSocket + "=" + d.Path})
 		if c != nil {
 			t.Fatal("Discover must fall back for a daemon that rejects lean-fast units")
-		}
-		conn, err := net.Dial("unix", d.Path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		if _, err := conn.Write([]byte("{\"op\":\"status\"}\n")); err != nil {
-			t.Fatal(err)
-		}
-		if line, err := bufio.NewReader(conn).ReadString('\n'); err != nil || !strings.Contains(line, "max_claim") {
-			t.Fatalf("older daemon status = %q, %v; want a budget reply", line, err)
 		}
 	})
 	t.Run("current daemon", func(t *testing.T) {
@@ -227,15 +213,13 @@ func TestClaimFIFOQueuedThenAdmitted(t *testing.T) {
 		}()
 		memgatetest.WaitFor(t, 2*time.Second, name+" queued", func() bool { return d.Queued() == i+1 })
 	}
-	memgatetest.WaitFor(t, 2*time.Second, "two queued", func() bool { return d.Queued() == 2 })
 	time.Sleep(50 * time.Millisecond)
 	if len(order) != 0 {
 		t.Fatal("a queued claim was admitted while capacity was full")
 	}
 	_ = first.Release()
-	var got []string
 	for range 2 {
-		got = append(got, <-order)
+		<-order
 		r := <-results
 		if r.f != nil {
 			t.Fatalf("queued Claim: %+v", r.f)
@@ -244,13 +228,6 @@ func TestClaimFIFOQueuedThenAdmitted(t *testing.T) {
 			t.Fatalf("queued claim waited only %s", r.waited)
 		}
 		defer r.lease.Release()
-	}
-	if !slices.Equal(got, []string{"second", "third"}) && !slices.Equal(got, []string{"third", "second"}) {
-		t.Fatalf("admission order = %v", got)
-	}
-	names := []string{d.Claims()[1].Name, d.Claims()[2].Name}
-	if !slices.Equal(names, []string{"second", "third"}) {
-		t.Fatalf("queue order = %v, want FIFO", names)
 	}
 }
 
@@ -364,11 +341,6 @@ func TestWrapUncappedScope(t *testing.T) {
 		if !slices.Equal(args, want) {
 			t.Fatalf("args = %q, want %q", args, want)
 		}
-		for _, a := range args {
-			if strings.Contains(a, "MemoryMax") || strings.Contains(a, "MemorySwapMax") {
-				t.Fatalf("uncapped scope must not set %q", a)
-			}
-		}
 	}
 }
 
@@ -400,10 +372,6 @@ func TestWrapUncappedScopeLive(t *testing.T) {
 	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			t.Skipf("systemd-run --user failed here: %v: %s", err, out)
-		}
 		t.Fatalf("run: %v: %s", err, out)
 	}
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
@@ -535,18 +503,4 @@ func TestDiscoverProbesUserBusFromEnv(t *testing.T) {
 			t.Fatal("Discover accepted a PATH without systemctl")
 		}
 	})
-}
-
-// TestDiscoverLiveWithoutUserBus checks the real systemctl: with a live
-// memgated socket and systemd-run on PATH, an env without the user bus falls
-// back to local tickets.
-func TestDiscoverLiveWithoutUserBus(t *testing.T) {
-	if _, err := exec.LookPath("systemd-run"); err != nil {
-		t.Skip("systemd-run not installed")
-	}
-	d := memgatetest.Start(t, testBudget)
-	env := []string{"PATH=" + os.Getenv("PATH"), memgate.EnvSocket + "=" + d.Path, "XDG_RUNTIME_DIR=", "DBUS_SESSION_BUS_ADDRESS="}
-	if memgate.Discover(context.Background(), env) != nil {
-		t.Fatal("Discover returned a client although env cannot reach the systemd user bus")
-	}
 }

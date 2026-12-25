@@ -38,6 +38,10 @@ var workerModuleOrder = []string{
 // EnsureWorkerBinary returns the compiled path to the cached `lean-fast-worker` native binary
 // for tc, compiling the modular `Worker/*.lean` sources on cache miss under a file lock.
 func EnsureWorkerBinary(ctx context.Context, cacheRoot string, tc toolchain.Toolchain) (string, error) {
+	return ensureWorkerBinary(ctx, cacheRoot, tc, nil, false)
+}
+
+func ensureWorkerBinary(ctx context.Context, cacheRoot string, tc toolchain.Toolchain, extraLeanFlags []string, rejectOutput bool) (string, error) {
 	resolvedCache, err := fsutil.ResolveCacheDir(cacheRoot)
 	if err != nil {
 		return "", fmt.Errorf("resolve cache root: %w", err)
@@ -98,15 +102,11 @@ func EnsureWorkerBinary(ctx context.Context, cacheRoot string, tc toolchain.Tool
 		srcFile := filepath.Join(pkgDir, mod+".lean")
 		oleanFile := filepath.Join(pkgDir, mod+".olean")
 		cFile := filepath.Join(pkgDir, mod+".c")
-		cmd := exec.CommandContext(
-			ctx,
-			tc.Sysroot.BinLean(),
-			"-R", tmpBuildDir,
-			"-Dweak.compiler.postponeCompile=false",
-			"-o", oleanFile,
-			"-c", cFile,
-			srcFile,
-		)
+		leanArgs := make([]string, 0, 8+len(extraLeanFlags))
+		leanArgs = append(leanArgs, "-R", tmpBuildDir, "-Dweak.compiler.postponeCompile=false")
+		leanArgs = append(leanArgs, extraLeanFlags...)
+		leanArgs = append(leanArgs, "-o", oleanFile, "-c", cFile, srcFile)
+		cmd := exec.CommandContext(ctx, tc.Sysroot.BinLean(), leanArgs...)
 		cmd.Dir = tmpBuildDir
 		cmd.Env = cleanEnv
 		var out bytes.Buffer
@@ -114,6 +114,9 @@ func EnsureWorkerBinary(ctx context.Context, cacheRoot string, tc toolchain.Tool
 		cmd.Stderr = &out
 		if err := cmd.Run(); err != nil {
 			return "", fmt.Errorf("compile Worker/%s.lean for %s: %w: %s", mod, tc.RawID, err, strings.TrimSpace(out.String()))
+		}
+		if rejectOutput && strings.TrimSpace(out.String()) != "" {
+			return "", fmt.Errorf("Worker/%s.lean emitted unexpected compiler output/warnings:\n%s", mod, strings.TrimSpace(out.String()))
 		}
 		cFiles = append(cFiles, cFile)
 	}

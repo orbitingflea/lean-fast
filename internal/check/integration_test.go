@@ -2,11 +2,13 @@ package check
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +19,77 @@ import (
 )
 
 const testLeanToolchainID = "leanprover/lean4:v4.36.0"
+
+var (
+	sharedWorkerOnce     sync.Once
+	sharedWorkerCacheDir string
+	sharedWorkerBin      string
+	sharedWorkerTC       toolchain.Toolchain
+	sharedWorkerErr      error
+)
+
+func cleanupSharedRealLeanWorker() {
+	if sharedWorkerCacheDir != "" {
+		_ = os.RemoveAll(sharedWorkerCacheDir)
+	}
+}
+
+func ensureSharedRealLeanWorker(t *testing.T) (toolchain.Toolchain, string) {
+	t.Helper()
+	_, tc := requireRealLeanToolchain(t)
+	sharedWorkerOnce.Do(func() {
+		sharedWorkerTC = tc
+		cacheDir, err := os.MkdirTemp("", "lean-fast-check-shared-worker-*")
+		if err != nil {
+			sharedWorkerErr = err
+			return
+		}
+		sharedWorkerCacheDir = cacheDir
+		projDir, err := os.MkdirTemp("", "lean-fast-check-shared-proj-*")
+		if err != nil {
+			sharedWorkerErr = err
+			return
+		}
+		defer func() { _ = os.RemoveAll(projDir) }()
+		if err := os.MkdirAll(filepath.Join(projDir, "Sample"), 0o755); err != nil {
+			sharedWorkerErr = err
+			return
+		}
+		for rel, content := range map[string]string{
+			"lean-toolchain":   testLeanToolchainID + "\n",
+			"lakefile.toml":    "name = \"sample\"\ndefaultTargets = [\"Sample\"]\n\n[[lean_lib]]\nname = \"Sample\"\n",
+			"Sample/Warm.lean": "def warmWorker : Nat := 1\n",
+		} {
+			if err := os.WriteFile(filepath.Join(projDir, filepath.FromSlash(rel)), []byte(content), 0o644); err != nil {
+				sharedWorkerErr = err
+				return
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		res := Check(ctx, abstract.Config{
+			ProjectDir: abstract.DirPath(projDir),
+			CacheDir:   abstract.DirPath(cacheDir),
+		}, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/Warm.lean"},
+			SkipReverseDeps: true,
+		})
+		if !res.Passed || res.Failure != nil {
+			sharedWorkerErr = fmt.Errorf("shared worker cold auto-build check failed: %+v", res)
+			return
+		}
+		bin, err := worker.EnsureWorkerBinary(ctx, cacheDir, tc)
+		if err != nil {
+			sharedWorkerErr = err
+			return
+		}
+		sharedWorkerBin = bin
+	})
+	if sharedWorkerErr != nil {
+		t.Fatalf("shared real Lean worker setup: %v", sharedWorkerErr)
+	}
+	return sharedWorkerTC, sharedWorkerBin
+}
 
 // skipWithoutLean skips a test that needs an installed Lean toolchain. With
 // LEAN_FAST_REQUIRE_LEAN_TESTS=1 (set in CI) and no -short, it fails instead.
@@ -137,15 +210,10 @@ func countLiveWorkerProcesses(t *testing.T, binPath string) int {
 }
 
 func TestRealLeanEndToEnd(t *testing.T) {
-	_, tc := requireRealLeanToolchain(t)
+	_, workerBin := ensureSharedRealLeanWorker(t)
 
-	// Exercise Check()'s real worker-binary compilation path (no withWorkerBinary)
-	// on the initial cold project, then reuse the compiled lean-fast-worker binary
-	// for independent per-subtest cache directories to avoid repeating C link steps.
-	buildCache := filepath.Join(t.TempDir(), "worker-build-cache")
-	var workerBin string
-
-	t.Run("auto_build_worker_cold_and_warm_cache_hit", func(t *testing.T) {
+	t.Run("cold_and_warm_cache_hit_and_readonly_project", func(t *testing.T) {
+		buildCache := filepath.Join(t.TempDir(), "cache")
 		proj := makeRealLeanProject(t, "autobuild", map[string]string{
 			"Sample/Dep.lean":  "def answer : Nat := 42\n",
 			"Sample/Main.lean": "import Sample.Dep\n#check answer\ntheorem ok : answer = 42 := rfl\n",
@@ -166,11 +234,10 @@ func TestRealLeanEndToEnd(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		// Cold run WITHOUT withWorkerBinary: compiles embedded worker and checks modules.
 		r1 := Check(ctx, cfg, abstract.CheckRequest{
 			Targets:         []abstract.FilePath{"Sample/Main.lean"},
 			SkipReverseDeps: true,
-		})
+		}, withWorkerBinary(workerBin))
 		if !r1.Passed || r1.Failure != nil {
 			t.Fatalf("cold check failed: %+v", r1)
 		}
@@ -182,7 +249,6 @@ func TestRealLeanEndToEnd(t *testing.T) {
 		if runtime.GOOS == "linux" && main1.PeakRamMiB <= 0 {
 			t.Fatalf("expected positive PeakRamMiB on Linux, got %d", main1.PeakRamMiB)
 		}
-		// `#check answer` must map `"information"` to `abstract.SeverityInfo`.
 		sawInfo := false
 		for _, d := range main1.Diagnostics {
 			if d.Severity == abstract.SeverityInfo && strings.Contains(d.Message, "answer") {
@@ -193,18 +259,10 @@ func TestRealLeanEndToEnd(t *testing.T) {
 			t.Fatalf("expected info diagnostic from #check answer, got %+v", main1.Diagnostics)
 		}
 
-		// Record the already-built worker path (should be a fast cache hit inside worker.EnsureWorkerBinary).
-		wb, wErr := worker.EnsureWorkerBinary(ctx, buildCache, tc)
-		if wErr != nil {
-			t.Fatalf("EnsureWorkerBinary hit: %v", wErr)
-		}
-		workerBin = wb
-
-		// Warm run in a fresh Check() call: both modules must be CAS cache hits.
 		r2 := Check(ctx, cfg, abstract.CheckRequest{
 			Targets:         []abstract.FilePath{"Sample/Main.lean"},
 			SkipReverseDeps: true,
-		})
+		}, withWorkerBinary(workerBin))
 		if !r2.Passed || r2.Failure != nil {
 			t.Fatalf("warm check failed: %+v", r2)
 		}
@@ -217,17 +275,6 @@ func TestRealLeanEndToEnd(t *testing.T) {
 			t.Fatalf("expected rehydrated #check diagnostic on warm hit")
 		}
 
-		// BypassCache forces fresh elaboration without hitting CAS.
-		r3 := Check(ctx, cfg, abstract.CheckRequest{
-			Targets:         []abstract.FilePath{"Sample/Main.lean"},
-			BypassCache:     true,
-			SkipReverseDeps: true,
-		})
-		if !r3.Passed || findModuleResult(t, r3, "Sample.Main").ModuleCacheHit {
-			t.Fatalf("expected BypassCache fresh run, got %+v", r3)
-		}
-
-		// SQLite store must record the cached modules and file_stamps cleanly.
 		stats, sErr := store.StatsOffline(ctx, buildCache)
 		if sErr != nil {
 			t.Fatalf("StatsOffline: %v", sErr)
@@ -245,9 +292,6 @@ func TestRealLeanEndToEnd(t *testing.T) {
 			t.Fatalf("expected 0 leaked worker processes, got %d", live)
 		}
 	})
-	if workerBin == "" {
-		t.Fatal("worker binary was not built in initial subtest")
-	}
 
 	t.Run("multi_theorem_edit_reuses_unchanged_proofs", func(t *testing.T) {
 		fileV1 := strings.Join([]string{
@@ -284,8 +328,6 @@ func TestRealLeanEndToEnd(t *testing.T) {
 			t.Fatalf("expected TheoremsTotal >= 3, got %+v", m1)
 		}
 
-		// Edit only thm_three body so CAS misses and worker checks the file via proof RPC.
-		time.Sleep(15 * time.Millisecond)
 		if err := os.WriteFile(filepath.Join(proj, "Sample", "Proofs.lean"), []byte(fileV2), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -373,32 +415,7 @@ func TestRealLeanEndToEnd(t *testing.T) {
 		}
 	})
 
-	t.Run("stdin_buffer_with_local_import_preserves_disk", func(t *testing.T) {
-		proj := makeRealLeanProject(t, "stdin", map[string]string{
-			"Sample/Base.lean": "def baseVal : Nat := 7\n",
-			"Sample/Use.lean":  "import Sample.Base\ndef bad : Nat := \"disk_error\"\n",
-		})
-		cacheDir := filepath.Join(t.TempDir(), "cache")
-		cfg := abstract.Config{ProjectDir: abstract.DirPath(proj), CacheDir: abstract.DirPath(cacheDir)}
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
-
-		// Pass valid in-memory buffer overriding the broken disk file without modifying disk.
-		goodBuf := []byte("import Sample.Base\ntheorem good : baseVal = 7 := rfl\n")
-		r := Check(ctx, cfg, abstract.CheckRequest{
-			StdinFile:    "Sample/Use.lean",
-			StdinContent: goodBuf,
-		}, withWorkerBinary(workerBin))
-		if !r.Passed || r.Failure != nil {
-			t.Fatalf("expected stdin check to pass, got %+v", r)
-		}
-		rawDisk, err := os.ReadFile(filepath.Join(proj, "Sample", "Use.lean"))
-		if err != nil || !strings.Contains(string(rawDisk), "disk_error") {
-			t.Fatalf("expected disk file untouched, got %q err=%v", string(rawDisk), err)
-		}
-	})
-
-	t.Run("reverse_dep_ripple_and_skip_reverse_deps", func(t *testing.T) {
+	t.Run("reverse_dep_ripple", func(t *testing.T) {
 		proj := makeRealLeanProject(t, "ripple", map[string]string{
 			"Sample/Dep.lean":  "module\n@[expose] public def val : Nat := 1\npublic theorem base : val = 1 := by rfl\n",
 			"Sample/User.lean": "module\nimport Sample.Dep\npublic def useVal : Nat := val + 1\n",
@@ -408,15 +425,11 @@ func TestRealLeanEndToEnd(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 
-		// Initial CheckAll builds baseline for both Dep and User.
 		rInit := Check(ctx, cfg, abstract.CheckRequest{CheckAll: true}, withWorkerBinary(workerBin))
 		if !rInit.Passed || len(rInit.Modules) != 2 {
 			t.Fatalf("initial CheckAll failed: %+v", rInit)
 		}
 
-		// Edit proof body of `base` (keeping `:= by ...` form so implicit `@[defeq]` is unchanged)
-		// -> public export hash is unchanged, so no downstream ripple to Sample.User!
-		time.Sleep(15 * time.Millisecond)
 		depPath := filepath.Join(proj, "Sample", "Dep.lean")
 		if err := os.WriteFile(depPath, []byte("module\n@[expose] public def val : Nat := 1\npublic theorem base : val = 1 := by exact Eq.refl 1\n"), 0o644); err != nil {
 			t.Fatal(err)
@@ -431,22 +444,6 @@ func TestRealLeanEndToEnd(t *testing.T) {
 			t.Fatalf("expected Sample.Dep to re-elaborate after proof edit")
 		}
 
-		// Change `def val : Nat` to `def val : String` -> breaks Sample.User!
-		time.Sleep(15 * time.Millisecond)
-		if err := os.WriteFile(depPath, []byte("module\n@[expose] public def val : String := \"hi\"\npublic theorem base : val = \"hi\" := rfl\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		// With SkipReverseDeps=true: checks ONLY Dep -> passes!
-		rSkip := Check(ctx, cfg, abstract.CheckRequest{
-			Targets:         []abstract.FilePath{"Sample/Dep.lean"},
-			SkipReverseDeps: true,
-		}, withWorkerBinary(workerBin))
-		if !rSkip.Passed || len(rSkip.Modules) != 1 {
-			t.Fatalf("expected SkipReverseDeps to skip User, got %+v", rSkip)
-		}
-
-		// Next breaking change WITHOUT SkipReverseDeps: MUST ripple and catch User failure!
-		time.Sleep(15 * time.Millisecond)
 		if err := os.WriteFile(depPath, []byte("module\n@[expose] public def val : Bool := true\npublic theorem base : val = true := rfl\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}

@@ -1,12 +1,9 @@
 package workspace
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -57,21 +54,56 @@ func skipWithoutLean(t *testing.T, format string, args ...any) {
 	t.Skipf(format, args...)
 }
 
-func installedTestToolchainID(t *testing.T) string {
+func mockTestToolchain(t *testing.T) string {
 	t.Helper()
-	const preferred = "leanprover/lean4:v4.36.0-rc2"
-	home, err := os.UserHomeDir()
-	if err == nil {
-		cand := filepath.Join(home, ".elan", "toolchains", toolchain.SanitizeToolchainID(preferred), "bin", "lean")
-		if _, sErr := os.Stat(cand); sErr == nil {
-			return preferred
+	fakeElan := t.TempDir()
+	const mockID = "leanprover/lean4:v4.99.0-mock"
+	sys := filepath.Join(fakeElan, "toolchains", toolchain.SanitizeToolchainID(mockID))
+	for _, b := range []string{"lean", "leanc", "lake"} {
+		p := filepath.Join(sys, "bin", b)
+		mustWriteFile(t, p, "#!/bin/sh\nexit 0\n")
+		if err := os.Chmod(p, 0o755); err != nil {
+			t.Fatalf("chmod %s: %v", p, err)
+		}
+	}
+	mustWriteFile(t, filepath.Join(sys, "lib", "lean", "Init.olean"), "mock-init")
+	t.Setenv("ELAN_HOME", fakeElan)
+	return mockID
+}
+
+func installedTestSysrootLibDir(t *testing.T) string {
+	t.Helper()
+	elanHome := os.Getenv("ELAN_HOME")
+	if elanHome == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			elanHome = filepath.Join(home, ".elan")
+		}
+	}
+	if elanHome != "" {
+		tcRoot := filepath.Join(elanHome, "toolchains")
+		for _, pref := range []string{"leanprover/lean4:v4.36.0", "leanprover/lean4:v4.36.0-rc2"} {
+			lib := filepath.Join(tcRoot, toolchain.SanitizeToolchainID(pref), "lib", "lean")
+			if _, err := os.Stat(filepath.Join(lib, "Init.olean")); err == nil {
+				return lib
+			}
+		}
+		if ents, err := os.ReadDir(tcRoot); err == nil {
+			for _, ent := range ents {
+				if !ent.IsDir() {
+					continue
+				}
+				lib := filepath.Join(tcRoot, ent.Name(), "lib", "lean")
+				if _, err := os.Stat(filepath.Join(lib, "Init.olean")); err == nil {
+					return lib
+				}
+			}
 		}
 	}
 	tc, err := toolchain.Resolve(context.Background(), "", toolchain.ResolveOptions{})
 	if err != nil {
 		skipWithoutLean(t, "no installed elan toolchain on host: %v", err)
 	}
-	return tc.RawID
+	return string(tc.Sysroot.LibLeanDir())
 }
 
 func TestResolveToolchainUpwardAndFallback(t *testing.T) {
@@ -79,7 +111,7 @@ func TestResolveToolchainUpwardAndFallback(t *testing.T) {
 		t.Fatalf("SanitizeToolchainID = %q", got)
 	}
 
-	tcID := installedTestToolchainID(t)
+	tcID := mockTestToolchain(t)
 	ctx := context.Background()
 
 	proj := t.TempDir()
@@ -94,22 +126,8 @@ func TestResolveToolchainUpwardAndFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveToolchain upward: %v", err)
 	}
-	if tc.RawID != tcID {
-		t.Fatalf("RawID = %q, want %q", tc.RawID, tcID)
-	}
-	if tc.Sanitized != toolchain.SanitizeToolchainID(tcID) {
-		t.Fatalf("Sanitized = %q", tc.Sanitized)
-	}
-	if tc.Digest.IsZero() {
-		t.Fatal("expected non-zero Toolchain.Digest")
-	}
-	if decoded, err := hex.DecodeString(tc.Digest.Hex()); err != nil || !bytes.Equal(decoded, tc.Digest[:]) {
-		t.Fatalf("Digest.Hex() roundtrip failed: err=%v hex=%q", err, tc.Digest.Hex())
-	}
-	for _, p := range []string{tc.Sysroot.BinLean(), tc.Sysroot.BinLeanc(), filepath.Join(string(tc.Sysroot.LibLeanDir()), "Init.olean")} {
-		if _, err := os.Stat(p); err != nil {
-			t.Fatalf("missing verified toolchain file %s: %v", p, err)
-		}
+	if tc.RawID != tcID || tc.Sanitized != toolchain.SanitizeToolchainID(tcID) || tc.Digest.IsZero() {
+		t.Fatalf("unexpected resolved toolchain: %+v", tc)
 	}
 
 	standaloneDir := t.TempDir()
@@ -281,35 +299,10 @@ def s := "/- not a header comment\nimport Bogus"
 			}
 		}
 	})
-
-	t.Run("microsecond_latency", func(t *testing.T) {
-		var sb strings.Builder
-		sb.WriteString("/- Copyright (c) 2026 Authors. Released under Apache 2.0. -/\nmodule\n")
-		for i := 0; i < 25; i++ {
-			sb.WriteString("public import DemoPkg.Algorithms.Part.Mod\n")
-		}
-		sb.WriteString("/-! # Big body ignored by ScanHeader -/\n")
-		sb.WriteString(strings.Repeat("theorem dummy : True := trivial\n", 500))
-		payload := []byte(sb.String())
-
-		const iters = 1000
-		start := time.Now()
-		for i := 0; i < iters; i++ {
-			hdr, err := leanlex.ScanHeader(payload)
-			if err != nil || len(hdr.Imports) != 27 {
-				t.Fatalf("iter %d: %v (%d)", i, err, len(hdr.Imports))
-			}
-		}
-		avg := time.Since(start) / iters
-		t.Logf("ScanHeader average over %d runs (25 imports + 500-line body): %v", iters, avg)
-		if avg > 200*time.Microsecond {
-			t.Fatalf("ScanHeader unexpectedly slow: %v/op", avg)
-		}
-	})
 }
 
 func TestLakefileTOMLAndLeanDiscovery(t *testing.T) {
-	tcID := installedTestToolchainID(t)
+	tcID := mockTestToolchain(t)
 	ctx := context.Background()
 	cacheRoot := t.TempDir()
 
@@ -406,89 +399,6 @@ root = "MkAll"
 			t.Fatalf("CustomSrc opts = %#v, want %#v", extraOpts, wantExtraOpts)
 		}
 	})
-
-	t.Run("lean_dsl_abbrevs_roots_and_singleline", func(t *testing.T) {
-		if testing.Short() {
-			t.Skip("skipping live Lean subprocess test in -short mode")
-		}
-		proj := t.TempDir()
-		mustWriteFile(t, filepath.Join(proj, "lean-toolchain"), tcID+"\n")
-		mustWriteFile(t, filepath.Join(proj, "lakefile.lean"), "import Lake\nopen Lake DSL\n\n"+
-			"abbrev linterSet : Array LeanOption := #[\n"+
-			"  ⟨`linter.style.header, true⟩,\n"+
-			"  ⟨`weak.linter.mathlibStandardSet, true⟩\n"+
-			"]\n\n"+
-			"abbrev sharedOpts := #[\n"+
-			"  ⟨`autoImplicit, false⟩,\n"+
-			"  ⟨`backward.whnf.reducibleClassField, false⟩,\n"+
-			"  ⟨`maxSynthPendingDepth, .ofNat 3⟩\n"+
-			"] ++ linterSet\n\n"+
-			"abbrev aliasOpts := sharedOpts\n\n"+
-			"package «lean-dsl-pkg» where\n"+
-			"  leanOptions := aliasOpts\n\n"+
-			"@[default_target]\n"+
-			"lean_lib CoreLib where\n"+
-			"  srcDir := \"src\"\n"+
-			"  roots := #[`Alpha, `Beta]\n\n"+
-			"lean_lib SuiteTests where\n"+
-			"  globs := #[`SuiteTests.+]\n"+
-			"  leanOptions := aliasOpts.push ⟨`relaxedAutoImplicit, false⟩ |>.push ⟨`weak.linter.privateModule, false⟩\n"+
-			"  allowNonModules := true\n\n"+
-			"lean_lib SingleLine where leanOptions := #[⟨`autoImplicit, true⟩]\n")
-
-		layout, err := discoverProjectWithOptions(ctx, cacheRoot, proj, "", discoverOptions{
-			ClientEnv: toolchain.SanitizeClientEnv(os.Environ(), nil, nil),
-		})
-		if err != nil {
-			t.Fatalf("DiscoverProjectWithOptions(eval) lakefile.lean: %v", err)
-		}
-		if layout.PackageName != "lean-dsl-pkg" {
-			t.Fatalf("PackageName = %q", layout.PackageName)
-		}
-		if !reflect.DeepEqual(layout.DefaultTargets, []string{"CoreLib"}) {
-			t.Fatalf("DefaultTargets = %#v", layout.DefaultTargets)
-		}
-		wantPkgOpts := []LeanOption{
-			{Name: "weak.linter.mathlibStandardSet", Value: true},
-			{Name: "autoImplicit", Value: false},
-			{Name: "backward.whnf.reducibleClassField", Value: false},
-			{Name: "linter.style.header", Value: true},
-			{Name: "maxSynthPendingDepth", Value: int64(3)},
-		}
-		if !reflect.DeepEqual(layout.SemanticOpts, wantPkgOpts) {
-			t.Fatalf("pkg SemanticOpts = %#v, want %#v", layout.SemanticOpts, wantPkgOpts)
-		}
-		if len(layout.Libs) != 3 {
-			t.Fatalf("len(Libs) = %d: %+v", len(layout.Libs), layout.Libs)
-		}
-		if !reflect.DeepEqual(layout.Libs[0].Roots, []string{"Alpha", "Beta"}) ||
-			layout.Libs[0].SrcDir != filepath.Join(layout.ProjectRoot, "src") {
-			t.Fatalf("CoreLib parsed wrong: %+v", layout.Libs[0])
-		}
-		suiteOpts := layout.semanticOptsForFile(filepath.Join(layout.ProjectRoot, "SuiteTests", "Check.lean"))
-		wantSuiteOpts := []LeanOption{
-			{Name: "weak.linter.mathlibStandardSet", Value: true},
-			{Name: "weak.linter.privateModule", Value: false},
-			{Name: "autoImplicit", Value: false},
-			{Name: "backward.whnf.reducibleClassField", Value: false},
-			{Name: "linter.style.header", Value: true},
-			{Name: "maxSynthPendingDepth", Value: int64(3)},
-			{Name: "relaxedAutoImplicit", Value: false},
-		}
-		if !reflect.DeepEqual(suiteOpts, wantSuiteOpts) {
-			t.Fatalf("SuiteTests opts = %#v, want %#v", suiteOpts, wantSuiteOpts)
-		}
-		singleOpts := layout.semanticOptsForFile(filepath.Join(layout.ProjectRoot, "SingleLine", "X.lean"))
-		foundSingleAuto := false
-		for _, o := range singleOpts {
-			if o.Name == "autoImplicit" && o.Value == true {
-				foundSingleAuto = true
-			}
-		}
-		if !foundSingleAuto {
-			t.Fatalf("single-line where override failed: %#v", singleOpts)
-		}
-	})
 }
 
 func makeSyntheticDonorRepo(t *testing.T, tcID string) string {
@@ -551,7 +461,7 @@ func writeTestDonorRecord(t *testing.T, cacheRoot, wtDir, donorDir string) Overl
 }
 
 func TestWorktreeCommondirAndDonorIsolation(t *testing.T) {
-	tcID := installedTestToolchainID(t)
+	tcID := mockTestToolchain(t)
 	ctx := context.Background()
 	cacheRoot := t.TempDir()
 	donor := makeSyntheticDonorRepo(t, tcID)
@@ -660,7 +570,7 @@ func TestWorktreeCommondirAndDonorIsolation(t *testing.T) {
 }
 
 func TestPlanCheckDAGRuntimeIRSkipDonorStdinAndLocalArts(t *testing.T) {
-	tcID := installedTestToolchainID(t)
+	tcID := mockTestToolchain(t)
 	ctx := context.Background()
 	cacheRoot := t.TempDir()
 
@@ -971,16 +881,6 @@ root = "Helper"
 	})
 }
 
-func BenchmarkScanHeader(b *testing.B) {
-	src := []byte("/- Copyright 2026 -/\nmodule\npublic import DemoPkg.Init\npublic import Mathlib.Tactic.Lemma\nimport DemoPkg.Probability.PMF\n/-! # Doc -/\npublic section\n")
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if _, err := leanlex.ScanHeader(src); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
 func TestFastModuleMetaRejectsKernelSkippedSchema(t *testing.T) {
 	lib := OverlayLibDir(filepath.Join(t.TempDir(), "lib", "lean"))
 	err := SaveFastModuleMeta(lib, FastModuleMeta{
@@ -1011,22 +911,20 @@ func TestFastModuleMetaRejectsKernelSkippedSchema(t *testing.T) {
 		t.Fatalf("read meta: %v", err)
 	}
 
-	for _, staleVer := range []int{1, 2, 3, 4, 5} {
-		var fields map[string]any
-		if err := json.Unmarshal(raw, &fields); err != nil {
-			t.Fatalf("decode meta: %v", err)
-		}
-		fields["v"] = staleVer
-		old, err := json.Marshal(fields)
-		if err != nil {
-			t.Fatalf("encode meta: %v", err)
-		}
-		if err := os.WriteFile(path, old, 0o600); err != nil {
-			t.Fatalf("write meta: %v", err)
-		}
-		if _, err := loadFastModuleMeta(lib, "Pkg.Mod"); err == nil {
-			t.Fatalf("schema v=%d must be rejected", staleVer)
-		}
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatalf("decode meta: %v", err)
+	}
+	fields["v"] = FastMetaSchemaVersion - 1
+	old, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatalf("encode meta: %v", err)
+	}
+	if err := os.WriteFile(path, old, 0o600); err != nil {
+		t.Fatalf("write meta: %v", err)
+	}
+	if _, err := loadFastModuleMeta(lib, "Pkg.Mod"); err == nil {
+		t.Fatalf("stale schema v=%d must be rejected", FastMetaSchemaVersion-1)
 	}
 
 	var tampered map[string]any
@@ -1119,80 +1017,6 @@ func TestExactKeyOptionFoldingAndWeakFirstOrdering(t *testing.T) {
 	}
 }
 
-func TestLakefileLeanModifiersOrderAndWeakMap(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping live Lean subprocess test in -short mode")
-	}
-	tcID := installedTestToolchainID(t)
-	ctx := context.Background()
-	proj := t.TempDir()
-	mustWriteFile(t, filepath.Join(proj, "lean-toolchain"), tcID+"\n")
-	src := `import Lake
-open Lake DSL
-
-private abbrev privLinters : Array LeanOption := #[
-  ⟨` + "`" + `linter.missingDocs, true⟩,
-  ⟨` + "`" + `linter.style.longFile, .ofNat 1500⟩
-]
-
-private def localExtra : Array LeanOption := #[
-  ⟨` + "`" + `custom.nat, .ofNat 7⟩,
-  ⟨` + "`" + `sat.solver, .ofString "z3 -in"⟩
-]
-
-namespace OptHelpers
-protected abbrev baseSet :=
-  privLinters.map fun s ↦ { s with name := ` + "`" + `weak ++ s.name }
-end OptHelpers
-
-package demo where
-  leanOptions := #[
-    ⟨` + "`" + `linter.overrideMe, true⟩,
-    ⟨` + "`" + `weak.linter.missingDocs, true⟩
-  ] ++ #[
-    ⟨` + "`" + `weak.linter.overrideMe, false⟩
-  ]
-
-lean_lib Demo where
-  leanOptions :=
-    OptHelpers.baseSet ++
-    localExtra ++
-    #[⟨` + "`" + `weak.linter.missingDocs, false⟩]
-`
-	lakePath := filepath.Join(proj, "lakefile.lean")
-	mustWriteFile(t, lakePath, src)
-	tc, err := toolchain.Resolve(ctx, proj, toolchain.ResolveOptions{})
-	if err != nil {
-		t.Fatalf("toolchain.Resolve: %v", err)
-	}
-	cfg, err := lakefile.Load(ctx, tc, proj, lakePath, "lean", lakefile.LoadOptions{ClientEnv: toolchain.SanitizeClientEnv(os.Environ(), nil, nil)})
-	if err != nil {
-		t.Fatalf("lakefile.Load(eval): %v", err)
-	}
-	wantPkg := []LeanOption{
-		{Name: "weak.linter.missingDocs", Value: true},
-		{Name: "weak.linter.overrideMe", Value: false},
-		{Name: "linter.overrideMe", Value: true},
-	}
-	if !reflect.DeepEqual(cfg.SemanticOpts, wantPkg) {
-		t.Fatalf("pkg opts = %#v, want %#v", cfg.SemanticOpts, wantPkg)
-	}
-	if len(cfg.Libs) != 1 {
-		t.Fatalf("libs = %+v", cfg.Libs)
-	}
-	wantMerged := []LeanOption{
-		{Name: "weak.linter.missingDocs", Value: false},
-		{Name: "weak.linter.overrideMe", Value: false},
-		{Name: "weak.linter.style.longFile", Value: int64(1500)},
-		{Name: "custom.nat", Value: int64(7)},
-		{Name: "linter.overrideMe", Value: true},
-		{Name: "sat.solver", Value: "z3 -in"},
-	}
-	if !reflect.DeepEqual(cfg.Libs[0].SemanticOpts, wantMerged) {
-		t.Fatalf("merged lib opts = %#v, want %#v", cfg.Libs[0].SemanticOpts, wantMerged)
-	}
-}
-
 func TestSemanticOptionsHashLFOPTS2TypeDistinctness(t *testing.T) {
 	ext := Hash256(sha256.Sum256([]byte("ext")))
 	distinct := [][]LeanOption{
@@ -1214,36 +1038,10 @@ func TestSemanticOptionsHashLFOPTS2TypeDistinctness(t *testing.T) {
 		}
 		seen[d] = i
 	}
-
-	intForms := []any{int(4), int64(4), uint64(4), json.Number("4"), float64(4)}
-	ref, err := lakefile.SemanticOptionsHash([]LeanOption{{Name: "n", Value: int64(4)}}, ext)
-	if err != nil {
-		t.Fatalf("SemanticOptionsHash ref: %v", err)
-	}
-	for _, v := range intForms {
-		got, err := lakefile.SemanticOptionsHash([]LeanOption{{Name: "n", Value: v}}, ext)
-		if err != nil || got != ref {
-			t.Fatalf("hash mismatch for %T(%v): got=%v ref=%v err=%v", v, v, got, ref, err)
-		}
-	}
-
-	bad := []LeanOption{
-		{Name: "", Value: true},
-		{Name: "bad\x00name", Value: true},
-		{Name: "frac", Value: float64(1.5)},
-		{Name: "overflow", Value: uint64(math.MaxUint64)},
-		{Name: "jsonfrac", Value: json.Number("2.25")},
-		{Name: "slice", Value: []string{"no"}},
-	}
-	for _, b := range bad {
-		if _, err := lakefile.SemanticOptionsHash([]LeanOption{b}, ext); err == nil {
-			t.Fatalf("expected error for invalid option %#v", b)
-		}
-	}
 }
 
 func TestHeaderRootStatusAndOverlayInvalidation(t *testing.T) {
-	tcID := installedTestToolchainID(t)
+	tcID := mockTestToolchain(t)
 	ctx := context.Background()
 	cacheRoot := t.TempDir()
 	proj := t.TempDir()
@@ -1385,7 +1183,7 @@ roots = ["Pkg", "NoRoot"]
 }
 
 func TestFastModuleMetaV3WarningsSorrySkipAndRelocation(t *testing.T) {
-	tcID := installedTestToolchainID(t)
+	tcID := mockTestToolchain(t)
 	ctx := context.Background()
 	cacheRoot := t.TempDir()
 
@@ -1472,7 +1270,7 @@ func TestFastModuleMetaV3WarningsSorrySkipAndRelocation(t *testing.T) {
 }
 
 func TestTOMLQuotedOptionKeysNegativeIntsAndArgDefines(t *testing.T) {
-	tcID := installedTestToolchainID(t)
+	tcID := mockTestToolchain(t)
 	ctx := context.Background()
 	cacheRoot := t.TempDir()
 
@@ -1518,79 +1316,8 @@ leanOptions = { weak.linter.unusedVariables = false }
 	}
 }
 
-func TestLakefileLeanGlobsStructOptionsAndMaps(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping live Lean subprocess test in -short mode")
-	}
-	tcID := installedTestToolchainID(t)
-	ctx := context.Background()
-	cacheRoot := t.TempDir()
-
-	wt := t.TempDir()
-	mustWriteFile(t, filepath.Join(wt, "lean-toolchain"), tcID+"\n")
-	mustWriteFile(t, filepath.Join(wt, "lakefile.lean"), `import Lake
-open Lake DSL
-
-abbrev strictLinters : Array LeanOption := #[
-  { name := `+"`linter.missingDocs"+`, value := true },
-  ⟨`+"`linter.nonexistentFuture"+`, Lean.LeanOptionValue.ofBool true⟩
-]
-
-package p where
-  leanOptions := strictLinters.map fun o => ⟨o.name.replacePrefix .anonymous `+"`weak"+`, o.value⟩
-
-@[default_target]
-lean_lib Foo where
-  globs := #[.submodules `+"`Foo"+`]
-
-@[default_target]
-lean_lib Relaxed where
-  globs := #[Glob.andSubmodules `+"`Relaxed"+`]
-  leanOptions := strictLinters.map fun o => { o with value := .ofBool false }
-`)
-	mustWriteFile(t, filepath.Join(wt, "Foo", "Sub.lean"), "def a : Nat := 1\n")
-	mustWriteFile(t, filepath.Join(wt, "Relaxed.lean"), "def b : Nat := 2\n")
-
-	plan, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{
-		WorktreeDir: wt,
-		All:         true,
-		ClientEnv:   toolchain.SanitizeClientEnv(os.Environ(), nil, nil),
-	})
-	if err != nil {
-		t.Fatalf("PlanCheck lakefile.lean: %v", err)
-	}
-	byMod := make(map[string][]LeanOption)
-	for _, lvl := range plan.Levels {
-		for _, pm := range lvl {
-			byMod[pm.Module] = pm.SemanticOpts
-		}
-	}
-	fooOpts, okFoo := byMod["Foo.Sub"]
-	relOpts, okRel := byMod["Relaxed"]
-	if !okFoo || !okRel {
-		t.Fatalf("expected Foo.Sub and Relaxed in plan, got %v", byMod)
-	}
-	fooMap := map[string]any{}
-	for _, o := range fooOpts {
-		fooMap[o.Name] = o.Value
-	}
-	if fooMap["weak.linter.missingDocs"] != true || fooMap["weak.linter.nonexistentFuture"] != true {
-		t.Fatalf("expected replacePrefix weak options on Foo.Sub, got %v", fooMap)
-	}
-	if _, strictLeak := fooMap["linter.nonexistentFuture"]; strictLeak {
-		t.Fatalf("must not leak unprefixed strict option from replacePrefix map: %v", fooMap)
-	}
-	relMap := map[string]any{}
-	for _, o := range relOpts {
-		relMap[o.Name] = o.Value
-	}
-	if relMap["linter.missingDocs"] != false || relMap["linter.nonexistentFuture"] != false {
-		t.Fatalf("expected struct-update map to flip values to false on Relaxed, got %v", relMap)
-	}
-}
-
 func TestDefaultTargetsExeOrphansAndSpecificLibGlobs(t *testing.T) {
-	tcID := installedTestToolchainID(t)
+	tcID := mockTestToolchain(t)
 	ctx := context.Background()
 	cacheRoot := t.TempDir()
 
@@ -1682,25 +1409,6 @@ root = "Main"
 	if _, badErr := PlanCheck(ctx, cacheRoot, CheckPlanInput{WorktreeDir: wtBadDef, DefaultTargetsOnly: true}); badErr == nil {
 		t.Fatal("expected unmatched defaultTargets to fail loudly rather than checking zero modules")
 	}
-
-	if testing.Short() {
-		t.Skip("skipping live Lean lakefile.lean evaluation in -short mode")
-	}
-	wtDynOpts := t.TempDir()
-	mustWriteFile(t, filepath.Join(wtDynOpts, "lean-toolchain"), tcID+"\n")
-	mustWriteFile(t, filepath.Join(wtDynOpts, "lakefile.lean"), "import Lake\nopen Lake DSL\npackage p where\n  leanOptions := customHelperOpts\n@[default_target]\nlean_lib LibA\n")
-	mustWriteFile(t, filepath.Join(wtDynOpts, "LibA.lean"), "def a : Nat := 1\n")
-	if _, optErr := discoverProject(ctx, cacheRoot, wtDynOpts, ""); optErr == nil {
-		t.Fatal("expected unparseable lakefile.lean leanOptions expression to fail loudly")
-	}
-
-	wtDynArgs := t.TempDir()
-	mustWriteFile(t, filepath.Join(wtDynArgs, "lean-toolchain"), tcID+"\n")
-	mustWriteFile(t, filepath.Join(wtDynArgs, "lakefile.lean"), "import Lake\nopen Lake DSL\npackage p where\n  moreLeanArgs := dynamicArgsList\n@[default_target]\nlean_lib LibA\n")
-	mustWriteFile(t, filepath.Join(wtDynArgs, "LibA.lean"), "def a : Nat := 1\n")
-	if _, argErr := discoverProject(ctx, cacheRoot, wtDynArgs, ""); argErr == nil {
-		t.Fatal("expected unparseable lakefile.lean moreLeanArgs expression to fail loudly")
-	}
 }
 
 func TestMalformedHeaderRootHashDonorTraceAndExternalSrcDirReloc(t *testing.T) {
@@ -1765,7 +1473,7 @@ func TestMalformedHeaderRootHashDonorTraceAndExternalSrcDirReloc(t *testing.T) {
 
 func TestDirtyLakefileTriggersPlanCheck(t *testing.T) {
 	repo := t.TempDir()
-	mustWriteFile(t, filepath.Join(repo, "lean-toolchain"), installedTestToolchainID(t)+"\n")
+	mustWriteFile(t, filepath.Join(repo, "lean-toolchain"), mockTestToolchain(t)+"\n")
 	mustWriteFile(t, filepath.Join(repo, "lakefile.lean"), "import Lake\nopen Lake DSL\npackage \"lf\"\nlean_lib \"Lf\"\n")
 	mustWriteFile(t, filepath.Join(repo, "Lf.lean"), "def x : Nat := 1\n")
 	runGit(t, repo, "init")

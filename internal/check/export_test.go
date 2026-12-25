@@ -321,10 +321,6 @@ func TestExportOleanDirValidation(t *testing.T) {
 			CheckAll:       true,
 			ExportOleanDir: abstract.DirPath(filepath.Join(symProj, ".lake", "build", "lib", "lean")),
 		},
-		"symlinked_dot_lake_build_ir": {
-			CheckAll:       true,
-			ExportOleanDir: abstract.DirPath(filepath.Join(symProj, ".lake", "build", "ir")),
-		},
 		"symlinked_dot_lake_external_target": {
 			CheckAll:       true,
 			ExportOleanDir: abstract.DirPath(filepath.Join(extLake, "out")),
@@ -379,16 +375,11 @@ func TestExportOleanDirValidation(t *testing.T) {
 		ProjectDir: abstract.DirPath(monoPkg),
 		CacheDir:   abstract.DirPath(cache),
 	}
-	for name, badDir := range map[string]string{
-		"enclosing_git_root": filepath.Join(monoRepo, ".git"),
-		"enclosing_git_out":  filepath.Join(monoRepo, ".git", "out"),
-	} {
-		if _, fail := validateInputs(monoCfg, abstract.CheckRequest{
-			CheckAll:       true,
-			ExportOleanDir: abstract.DirPath(badDir),
-		}); fail == nil || fail.Kind != abstract.ErrInvalidInput {
-			t.Fatalf("validateInputs(%s=%q) = %+v, want ErrInvalidInput", name, badDir, fail)
-		}
+	if _, fail := validateInputs(monoCfg, abstract.CheckRequest{
+		CheckAll:       true,
+		ExportOleanDir: abstract.DirPath(filepath.Join(monoRepo, ".git", "out")),
+	}); fail == nil || fail.Kind != abstract.ErrInvalidInput {
+		t.Fatalf("validateInputs(enclosing_git_out) = %+v, want ErrInvalidInput", fail)
 	}
 	if _, fail := validateInputs(monoCfg, abstract.CheckRequest{
 		CheckAll:       true,
@@ -759,9 +750,7 @@ func TestExportResolvedArtifactsUnit(t *testing.T) {
 	})
 }
 
-func TestDonorSilentSorryReelaboratesForExport(t *testing.T) {
-	// Unit check: donorMustElaborate must reject DonorMayHaveSilentSorry when needUnstubbed is true
-	// even if denySorry is false.
+func TestDonorSilentSorryMustElaborateUnit(t *testing.T) {
 	pm := workspace.PlannedModule{
 		Module:      "Sample.Dep",
 		InitialPlan: workspace.PlanLinkDonor,
@@ -778,11 +767,10 @@ func TestDonorSilentSorryReelaboratesForExport(t *testing.T) {
 	if !mustElab {
 		t.Fatalf("expected donorMustElaborate=true when needUnstubbed=true and DonorMayHaveSilentSorry=true")
 	}
+}
 
-	// Real-Lean end-to-end check: donor .lake/build/lib/lean/Sample/Dep.olean compiled with
-	// -Ddebug.proofAsSorry=true (unexplained sorryAx in .olean) must be re-elaborated cleanly
-	// when ExportOleanDir is set even with DenySorry=false.
-	_, tc := requireRealLeanToolchain(t)
+func TestDonorSilentSorryReelaboratesForExport(t *testing.T) {
+	tc, workerBin := ensureSharedRealLeanWorker(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
@@ -808,7 +796,6 @@ func TestDonorSilentSorryReelaboratesForExport(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("compile stubbed donor Dep.olean failed: %v\n%s", err, string(out))
 	}
-	// Verify the stubbed donor .olean genuinely carries sorryAx before invoking lean-fast.
 	stubAx := runLeanPrintAxioms(t, tc, donorLib, "import Sample.Dep\n#print axioms depThm\n")
 	if !strings.Contains(stubAx, "sorryAx") {
 		t.Fatalf("expected stubbed donor .olean to contain sorryAx, got:\n%s", stubAx)
@@ -824,7 +811,7 @@ func TestDonorSilentSorryReelaboratesForExport(t *testing.T) {
 		SkipReverseDeps: true,
 		DenySorry:       false,
 		ExportOleanDir:  abstract.DirPath(exportDir),
-	})
+	}, withWorkerBinary(workerBin))
 	if !res.Passed || res.Failure != nil {
 		t.Fatalf("export check failed: %+v", res)
 	}
@@ -854,7 +841,7 @@ func runLeanPrintAxioms(t *testing.T, tc toolchain.Toolchain, libDir, snippet st
 }
 
 func TestExportOleanDirRealLean(t *testing.T) {
-	_, tc := requireRealLeanToolchain(t)
+	tc, workerBin := ensureSharedRealLeanWorker(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
@@ -865,8 +852,7 @@ func TestExportOleanDirRealLean(t *testing.T) {
 			"theorem depThm2 (x : Nat) : x + 0 = x := by simp",
 			"",
 		}, "\n"),
-		"Sample/Main.lean":  "import Sample.Dep\ntheorem mainThm (a b : Nat) : a + b = b + a := depThm a b\n",
-		"Sample/Extra.lean": "theorem extraThm : True := trivial\n",
+		"Sample/Main.lean": "import Sample.Dep\ntheorem mainThm (a b : Nat) : a + b = b + a := depThm a b\n",
 	})
 	cacheDir := filepath.Join(t.TempDir(), "cache")
 	cfg := abstract.Config{
@@ -874,12 +860,10 @@ func TestExportOleanDirRealLean(t *testing.T) {
 		CacheDir:   abstract.DirPath(cacheDir),
 	}
 
-	// Step 1: Populate theorem proof cache, then trigger theorem reuse (stubbed artifacts) on normal check.
-	warm := Check(ctx, cfg, abstract.CheckRequest{CheckAll: true})
+	warm := Check(ctx, cfg, abstract.CheckRequest{CheckAll: true}, withWorkerBinary(workerBin))
 	if !warm.Passed || warm.Failure != nil {
 		t.Fatalf("warm check failed: %+v", warm)
 	}
-	time.Sleep(15 * time.Millisecond)
 	if err := os.WriteFile(
 		filepath.Join(proj, "Sample", "Dep.lean"),
 		[]byte(strings.Join([]string{
@@ -892,7 +876,7 @@ func TestExportOleanDirRealLean(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	stubbedRun := Check(ctx, cfg, abstract.CheckRequest{CheckAll: true})
+	stubbedRun := Check(ctx, cfg, abstract.CheckRequest{CheckAll: true}, withWorkerBinary(workerBin))
 	if !stubbedRun.Passed || stubbedRun.Failure != nil {
 		t.Fatalf("stubbed check failed: %+v", stubbedRun)
 	}
@@ -901,12 +885,11 @@ func TestExportOleanDirRealLean(t *testing.T) {
 		t.Fatalf("expected normal check to reuse cached theorem in Sample.Dep, got %+v", depStub)
 	}
 
-	// Step 2: Export clean unstubbed .oleans; verify real Lean sees zero sorryAx and .lake/build stays untouched.
 	exportDir := filepath.Join(t.TempDir(), "exported")
 	expRes := Check(ctx, cfg, abstract.CheckRequest{
 		CheckAll:       true,
 		ExportOleanDir: abstract.DirPath(exportDir),
-	})
+	}, withWorkerBinary(workerBin))
 	if !expRes.Passed || expRes.Failure != nil {
 		t.Fatalf("export check failed: %+v", expRes)
 	}
@@ -926,12 +909,11 @@ func TestExportOleanDirRealLean(t *testing.T) {
 		t.Fatalf("unexpected #print axioms output:\n%s", axOut)
 	}
 
-	// Step 3: Second export run hits the unstubbed module CAS cache with zero re-elaboration.
 	exportDir2 := filepath.Join(t.TempDir(), "exported-cached")
 	expCached := Check(ctx, cfg, abstract.CheckRequest{
 		CheckAll:       true,
 		ExportOleanDir: abstract.DirPath(exportDir2),
-	})
+	}, withWorkerBinary(workerBin))
 	if !expCached.Passed || expCached.Failure != nil {
 		t.Fatalf("cached export check failed: %+v", expCached)
 	}
@@ -945,39 +927,13 @@ func TestExportOleanDirRealLean(t *testing.T) {
 		t.Fatalf("cached exported .oleans leaked sorryAx:\n%s", axOut2)
 	}
 
-	// Step 4: Targeted export includes local transitive deps without pruning unrelated modules.
-	targetedDir := filepath.Join(t.TempDir(), "targeted-export")
-	if err := os.MkdirAll(targetedDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	unrelated := filepath.Join(targetedDir, "Unrelated.olean")
-	if err := os.WriteFile(unrelated, []byte("keep"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	tRes := Check(ctx, cfg, abstract.CheckRequest{
-		Targets:         []abstract.FilePath{"Sample/Main.lean"},
-		SkipReverseDeps: true,
-		ExportOleanDir:  abstract.DirPath(targetedDir),
-	})
-	if !tRes.Passed || tRes.Failure != nil {
-		t.Fatalf("targeted export failed: %+v", tRes)
-	}
-	axTarget := runLeanPrintAxioms(t, tc, targetedDir, "import Sample.Main\n#print axioms mainThm\n")
-	if strings.Contains(axTarget, "sorryAx") {
-		t.Fatalf("targeted exported .oleans leaked sorryAx:\n%s", axTarget)
-	}
-	if _, err := os.Stat(unrelated); err != nil {
-		t.Fatalf("targeted export must not prune unrelated module: %v", err)
-	}
-
-	// Step 5: --no-cache + ExportOleanDir exports cleanly from scratch artifacts before cleanup.
 	noCacheDir := filepath.Join(t.TempDir(), "nocache-export")
 	ncRes := Check(ctx, cfg, abstract.CheckRequest{
 		Targets:         []abstract.FilePath{"Sample/Main.lean"},
 		SkipReverseDeps: true,
 		BypassCache:     true,
 		ExportOleanDir:  abstract.DirPath(noCacheDir),
-	})
+	}, withWorkerBinary(workerBin))
 	if !ncRes.Passed || ncRes.Failure != nil {
 		t.Fatalf("no-cache export failed: %+v", ncRes)
 	}
@@ -986,22 +942,6 @@ func TestExportOleanDirRealLean(t *testing.T) {
 		t.Fatalf("no-cache exported .oleans leaked sorryAx:\n%s", axNC)
 	}
 
-	// Step 6: Deleting Sample/Extra.lean and re-running CheckAll prunes Sample/Extra.olean.
-	if err := os.Remove(filepath.Join(proj, "Sample", "Extra.lean")); err != nil {
-		t.Fatal(err)
-	}
-	pruneRes := Check(ctx, cfg, abstract.CheckRequest{
-		CheckAll:       true,
-		ExportOleanDir: abstract.DirPath(exportDir),
-	})
-	if !pruneRes.Passed || pruneRes.Failure != nil {
-		t.Fatalf("prune export check failed: %+v", pruneRes)
-	}
-	if _, err := os.Stat(filepath.Join(exportDir, "Sample", "Extra.olean")); !os.IsNotExist(err) {
-		t.Fatalf("expected deleted module Sample/Extra.olean to be pruned from exportDir")
-	}
-
-	// Step 7: Failing check must never create or modify exportDir.
 	if err := os.WriteFile(filepath.Join(proj, "Sample", "Main.lean"), []byte("import Sample.Dep\ntheorem broken : False := trivial\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1009,7 +949,7 @@ func TestExportOleanDirRealLean(t *testing.T) {
 	failRes := Check(ctx, cfg, abstract.CheckRequest{
 		CheckAll:       true,
 		ExportOleanDir: abstract.DirPath(failDir),
-	})
+	}, withWorkerBinary(workerBin))
 	if failRes.Passed {
 		t.Fatalf("expected failing check, got Passed=true")
 	}

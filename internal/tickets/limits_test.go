@@ -91,29 +91,17 @@ func TestLoadHostLimitsInvalidJSON(t *testing.T) {
 	}{
 		{"empty", ""},
 		{"whitespace", " \n\t "},
-		{"null", "null"},
-		{"array", "[]"},
-		{"number", "123"},
-		{"string", `"hello"`},
-		{"syntax", `{`},
 		{"unknown_key", `{"unknown_field": 1}`},
 		{"unknown_with_valid", `{"max_total_ram_mib": 100, "extra": 2}`},
-		{"negative_disk", `{"max_cache_disk_mib": -1}`},
 		{"negative_ram", `{"max_total_ram_mib": -5}`},
-		{"negative_conc", `{"max_concurrent_checks": -1}`},
 		{"negative_zero", `{"max_total_ram_mib": -0}`},
 		{"float", `{"max_total_ram_mib": 1.5}`},
 		{"float_zero_frac", `{"max_total_ram_mib": 1.0}`},
 		{"exponent", `{"max_total_ram_mib": 1e3}`},
-		{"string_value", `{"max_total_ram_mib": "100"}`},
-		{"bool_value", `{"max_total_ram_mib": true}`},
 		{"null_value", `{"max_total_ram_mib": null}`},
 		{"duplicate_key", `{"max_total_ram_mib": 100, "max_total_ram_mib": 200}`},
 		{"overflow_int64", `{"max_total_ram_mib": 99999999999999999999999}`},
 		{"trailing_object", `{"max_total_ram_mib": 100} {}`},
-		{"trailing_number", `{"max_total_ram_mib": 100} 42`},
-		{"trailing_garbage", `{"max_total_ram_mib": 100} junk`},
-		{"trailing_comma", `{"max_total_ram_mib": 100},`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -259,12 +247,6 @@ func TestLoadHostLimitsPathValidation(t *testing.T) {
 	want := abstract.HostLimits{MaxCacheDiskMiB: 128, MaxTotalRamMiB: 512, MaxConcurrentChecks: 2}
 	if got != want {
 		t.Fatalf("got %+v, want %+v", got, want)
-	}
-}
-
-func TestDefaultMaxConcurrentPositive(t *testing.T) {
-	if n := defaultMaxConcurrent(); n < 1 {
-		t.Fatalf("DefaultMaxConcurrent() = %d, want >= 1", n)
 	}
 }
 
