@@ -1654,7 +1654,10 @@ func TestRippleSkipReverseDepsAndUpstreamFailure(t *testing.T) {
 		t.Fatalf("expected downstream User skipped without spawning worker, calls=%d", countLines(t, callLog))
 	}
 	if rFail.Modules[0].Passed || rFail.Modules[1].Passed {
-		t.Fatalf("expected both modules failed, got %+v", rFail.Modules)
+		t.Fatalf("expected neither module to pass, got %+v", rFail.Modules)
+	}
+	if rFail.Modules[0].Skipped || !rFail.Modules[1].Skipped {
+		t.Fatalf("expected only the downstream module to be skipped, got %+v", rFail.Modules)
 	}
 }
 

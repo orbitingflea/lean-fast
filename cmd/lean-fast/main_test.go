@@ -594,3 +594,31 @@ func TestCleanCLI(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckDependencySkips(t *testing.T) {
+	const msg = "skipped because an upstream dependency failed"
+	diag := []abstract.Diagnostic{{Line: 1, Severity: abstract.SeverityError, Message: msg}}
+	// Even a real diagnostic with the same text must survive.
+	res := abstract.CheckResult{Modules: []abstract.ModuleResult{
+		{File: "A.lean", Diagnostics: diag},
+		{File: "B.lean", Skipped: true, Diagnostics: diag},
+		{File: "C.lean", Skipped: true, Diagnostics: diag},
+		{File: "D.lean", Passed: true},
+	}}
+	var out, errBuf bytes.Buffer
+	writeCheckHuman(&out, &errBuf, res)
+	want := "A.lean:1:0: error: " + msg + "\n" +
+		"lean-fast: skipped 2 module(s) because an upstream dependency failed\n" +
+		"fail: 1/2 module(s) failed (0s)\n"
+	if out.Len() != 0 || errBuf.String() != want {
+		t.Fatalf("unexpected human output: stdout=%q stderr=%q", out.String(), errBuf.String())
+	}
+	writeCheckJSON(&out, res)
+	var result checkResultJSON
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Modules) != 4 || strings.Count(out.String(), msg) != 3 {
+		t.Fatalf("missing per-module diagnostics in JSON: %s", out.String())
+	}
+}
