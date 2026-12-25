@@ -662,19 +662,21 @@ func (s *Store) planDeadWorktreeSweep(ctx context.Context, now time.Time) (deadW
 	}
 	_ = modRows.Close()
 
-	if err := collectOrphanTemps(s.cacheDir, nil, seenPaths, now, s.orphanTempGrace, true, &plan.removePaths); err != nil {
+	if err := collectOrphanTemps(s.cacheDir, nil, seenPaths, now, s.orphanTempGrace, &plan.removePaths); err != nil {
 		return plan, err
 	}
-	if err := collectOrphanTemps(s.worktreesDir, liveWorktreeKeys, seenPaths, now, s.orphanTempGrace, true, &plan.removePaths); err != nil {
+	if err := collectOrphanTemps(s.worktreesDir, liveWorktreeKeys, seenPaths, now, s.orphanTempGrace, &plan.removePaths); err != nil {
 		return plan, err
 	}
-	if err := collectOrphanTemps(s.modulesDir, liveModuleRoots, seenPaths, now, s.orphanTempGrace, true, &plan.removePaths); err != nil {
+	if err := collectOrphanTemps(s.modulesDir, liveModuleRoots, seenPaths, now, s.orphanTempGrace, &plan.removePaths); err != nil {
 		return plan, err
 	}
 	return plan, nil
 }
 
-func collectOrphanTemps(dir string, keep map[string]struct{}, seen map[string]struct{}, now time.Time, grace time.Duration, skipLivePIDs bool, out *[]string) error {
+const orphanLivePIDMaxAge = 24 * time.Hour
+
+func collectOrphanTemps(dir string, keep map[string]struct{}, seen map[string]struct{}, now time.Time, grace time.Duration, out *[]string) error {
 	dirEntries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -690,11 +692,6 @@ func collectOrphanTemps(dir string, keep map[string]struct{}, seen map[string]st
 		if _, skip := keep[name]; skip {
 			continue
 		}
-		if skipLivePIDs {
-			if pid, ok := parseTempOwnerPID(name); ok && isProcessAlive(pid) {
-				continue
-			}
-		}
 		p := filepath.Join(dir, name)
 		if _, dup := seen[p]; dup {
 			continue
@@ -704,9 +701,14 @@ func collectOrphanTemps(dir string, keep map[string]struct{}, seen map[string]st
 			if merr != nil {
 				return merr
 			}
-			if !exists || now.Sub(newest) < grace {
-				// Skip fresh or future-dated temp entries that may belong to an in-flight check.
+			age := now.Sub(newest)
+			if !exists || age < grace {
 				continue
+			}
+			if age < max(orphanLivePIDMaxAge, grace) {
+				if pid, ok := parseTempOwnerPID(name); ok && isSameUserProcessAlive(pid) {
+					continue
+				}
 			}
 		}
 		seen[p] = struct{}{}

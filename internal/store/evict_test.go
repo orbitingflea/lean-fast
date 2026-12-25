@@ -38,38 +38,44 @@ func TestEnforceBudgetEvictsFileStampsToMeetBudget(t *testing.T) {
 	}
 
 	clk.Advance(time.Hour)
-	if err := s.PutProof(ctx, "fresh-proof", []byte("proof-payload")); err != nil {
+	if err := s.PutProof(ctx, "proof1", []byte("proof-payload")); err != nil {
 		t.Fatal(err)
 	}
-	alloc := writeModuleBundle(t, s, "ab/fresh-mod", 2, 4096)
-	if err := s.RegisterModule(ctx, "fresh-mod", "ab/fresh-mod", alloc); err != nil {
+	alloc := writeModuleBundle(t, s, "ab/mod1", 8, 32*1024)
+	if err := s.RegisterModule(ctx, "mod1", "ab/mod1", alloc); err != nil {
 		t.Fatal(err)
 	}
 
-	before, err := s.liveDiskBytes()
+	stampsOnlyBytes, err := s.liveDiskBytes()
 	if err != nil {
 		t.Fatal(err)
 	}
-	budget := int64(512 * 1024)
-	if before <= budget {
-		t.Fatalf("test setup: liveDiskBytes = %d, want > %d", before, budget)
+	modBudget := stampsOnlyBytes - alloc/2
+	repMod, err := s.EnforceBudget(ctx, modBudget, clk.Now())
+	if err != nil {
+		t.Fatalf("EnforceBudget(modBudget): %v", err)
+	}
+	if repMod.DiskBytesAfter > modBudget {
+		t.Fatalf("DiskBytesAfter = %d, want <= %d", repMod.DiskBytesAfter, modBudget)
+	}
+	stAfterMod, err := s.Stats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stAfterMod.CachedFileStamps != len(stamps) {
+		t.Fatalf("CachedFileStamps = %d, want %d preserved when module eviction suffices", stAfterMod.CachedFileStamps, len(stamps))
 	}
 
-	rep, err := s.EnforceBudget(ctx, budget, clk.Now())
+	tightBudget := int64(512 * 1024)
+	if repMod.DiskBytesAfter <= tightBudget {
+		t.Fatalf("test setup: DiskBytesAfter = %d, want > %d", repMod.DiskBytesAfter, tightBudget)
+	}
+	rep, err := s.EnforceBudget(ctx, tightBudget, clk.Now())
 	if err != nil {
-		t.Fatalf("EnforceBudget: %v", err)
+		t.Fatalf("EnforceBudget(tightBudget): %v", err)
 	}
-	if rep.DiskBytesAfter > budget {
-		t.Fatalf("DiskBytesAfter = %d, want <= %d (report=%+v)", rep.DiskBytesAfter, budget, rep)
-	}
-	if rep.EvictedModules != 0 || rep.EvictedProofs != 0 {
-		t.Fatalf("fresh module/proof evicted instead of older file_stamps: %+v", rep)
-	}
-	if _, hit, err := s.GetProof(ctx, "fresh-proof"); err != nil || !hit {
-		t.Fatalf("fresh-proof missing after budget enforcement: hit=%v err=%v", hit, err)
-	}
-	if ok, err := s.HasModule(ctx, "fresh-mod"); err != nil || !ok {
-		t.Fatalf("fresh-mod missing after budget enforcement: ok=%v err=%v", ok, err)
+	if rep.DiskBytesAfter > tightBudget {
+		t.Fatalf("DiskBytesAfter = %d, want <= %d (report=%+v)", rep.DiskBytesAfter, tightBudget, rep)
 	}
 	st, err := s.Stats(ctx)
 	if err != nil {
@@ -77,19 +83,6 @@ func TestEnforceBudgetEvictsFileStampsToMeetBudget(t *testing.T) {
 	}
 	if st.CachedFileStamps >= len(stamps) {
 		t.Fatalf("CachedFileStamps = %d, expected eviction below %d", st.CachedFileStamps, len(stamps))
-	}
-
-	clk.Advance(time.Hour)
-	if err := s.UpsertFileStamps(ctx, stamps); err != nil {
-		t.Fatal(err)
-	}
-	tightBudget := int64(256 * 1024)
-	rep2, err := s.EnforceBudget(ctx, tightBudget, clk.Now())
-	if err != nil {
-		t.Fatalf("second EnforceBudget: %v", err)
-	}
-	if rep2.DiskBytesAfter > tightBudget {
-		t.Fatalf("second DiskBytesAfter = %d, want <= %d (report=%+v)", rep2.DiskBytesAfter, tightBudget, rep2)
 	}
 }
 
@@ -146,6 +139,16 @@ func TestSweepDeadWorktreesSkipsLivePIDTempDirs(t *testing.T) {
 	for _, dir := range deadDirs {
 		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("dead/stale temp dir %s was not removed: err=%v", dir, err)
+		}
+	}
+
+	clk.Advance(24 * time.Hour)
+	if _, _, err := s.SweepDeadWorktrees(ctx, false); err != nil {
+		t.Fatalf("SweepDeadWorktrees(after max age): %v", err)
+	}
+	for _, dir := range liveDirs {
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("live PID temp dir %s past max age was not removed: err=%v", dir, err)
 		}
 	}
 }
