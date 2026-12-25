@@ -33,25 +33,18 @@ func (s *Store) LoadFileStamps(ctx context.Context, paths []string) (map[string]
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	unique := make([]string, 0, len(paths))
-	seen := make(map[string]struct{}, len(paths))
 	for _, p := range paths {
 		if err := validateKey(p); err != nil {
 			return nil, err
 		}
-		if _, dup := seen[p]; dup {
-			continue
-		}
-		seen[p] = struct{}{}
-		unique = append(unique, p)
 	}
 	if err := s.rlock(); err != nil {
 		return nil, err
 	}
 	defer s.opMu.RUnlock()
 
-	out := make(map[string]FileStamp, len(unique))
-	if len(unique) == 0 {
+	out := make(map[string]FileStamp, len(paths))
+	if len(paths) == 0 {
 		return out, nil
 	}
 
@@ -61,12 +54,8 @@ func (s *Store) LoadFileStamps(ctx context.Context, paths []string) (map[string]
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	for start := 0; start < len(unique); start += fileStampLoadChunkSize {
-		end := start + fileStampLoadChunkSize
-		if end > len(unique) {
-			end = len(unique)
-		}
-		chunk := unique[start:end]
+	for start := 0; start < len(paths); start += fileStampLoadChunkSize {
+		chunk := paths[start:min(start+fileStampLoadChunkSize, len(paths))]
 		if err := loadFileStampsChunk(ctx, tx, chunk, out); err != nil {
 			return nil, err
 		}
@@ -79,17 +68,10 @@ func loadFileStampsChunk(ctx context.Context, tx *sql.Tx, chunk []string, out ma
 	for i, p := range chunk {
 		args[i] = p
 	}
-	var q strings.Builder
-	q.WriteString(`SELECT path, size_bytes, mtime_ns, ino, sha256, imports_json, updated_unix FROM file_stamps WHERE path IN (`)
-	for i := range chunk {
-		if i > 0 {
-			q.WriteByte(',')
-		}
-		q.WriteByte('?')
-	}
-	q.WriteByte(')')
+	q := `SELECT path, size_bytes, mtime_ns, ino, sha256, imports_json, updated_unix FROM file_stamps WHERE path IN (?` +
+		strings.Repeat(",?", len(chunk)-1) + `)`
 
-	rows, err := tx.QueryContext(ctx, q.String(), args...)
+	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return err
 	}
@@ -102,20 +84,12 @@ func scanFileStampRows(rows *sql.Rows, out map[string]FileStamp) error {
 	for rows.Next() {
 		var st FileStamp
 		var rawIno int64
-		var sha sql.RawBytes
 		if err := rows.Scan(
-			&st.Path, &st.SizeBytes, &st.MtimeNS, &rawIno, &sha, &st.ImportsJSON, &st.UpdatedUnix,
+			&st.Path, &st.SizeBytes, &st.MtimeNS, &rawIno, &st.SHA256, &st.ImportsJSON, &st.UpdatedUnix,
 		); err != nil {
 			return err
 		}
 		st.Ino = uint64(rawIno)
-		if len(sha) == 0 {
-			st.SHA256 = []byte{}
-		} else {
-			cp := make([]byte, len(sha))
-			copy(cp, sha)
-			st.SHA256 = cp
-		}
 		out[st.Path] = st
 	}
 	return rows.Err()
@@ -152,13 +126,7 @@ func (s *Store) LoadFileStampsByPrefix(ctx context.Context, dirPrefix string) (m
 	defer s.opMu.RUnlock()
 
 	lo, hi := dirPrefixBounds(dirPrefix)
-	tx, err := s.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	rows, err := tx.QueryContext(ctx,
+	rows, err := s.readDB.QueryContext(ctx,
 		`SELECT path, size_bytes, mtime_ns, ino, sha256, imports_json, updated_unix
 		 FROM file_stamps
 		 WHERE path >= ? AND path < ?`,

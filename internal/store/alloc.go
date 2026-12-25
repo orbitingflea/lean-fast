@@ -30,23 +30,7 @@ func computeAllocBytesInto(seen map[inodeKey]struct{}, paths ...string) (int64, 
 	var total int64
 
 	for _, p := range paths {
-		if p == "" {
-			continue
-		}
-		info, err := os.Lstat(p)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return 0, err
-		}
-		if !info.IsDir() {
-			if info.Mode().IsRegular() {
-				total += recordAlloc(seen, info)
-			}
-			continue
-		}
-		err = filepath.WalkDir(p, func(_ string, d fs.DirEntry, walkErr error) error {
+		err := filepath.WalkDir(p, func(_ string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				if errors.Is(walkErr, os.ErrNotExist) {
 					return nil
@@ -141,22 +125,13 @@ func collapseNestedPaths(paths []string) []string {
 // belongs to this removal set.
 func measureRemovableTrees(paths []string) (files int, reclaimedBytes int64, err error) {
 	inodes := make(map[inodeKey]*inodeBatchEntry)
-	roots := collapseNestedPaths(paths)
 
-	for _, clean := range roots {
-		info, lerr := os.Lstat(clean)
-		if lerr != nil {
+	for _, clean := range collapseNestedPaths(paths) {
+		if _, lerr := os.Lstat(clean); lerr != nil {
 			if errors.Is(lerr, os.ErrNotExist) {
 				continue
 			}
 			return 0, 0, lerr
-		}
-		if !info.IsDir() {
-			files++
-			if info.Mode().IsRegular() {
-				addBatchInode(inodes, info, &reclaimedBytes)
-			}
-			continue
 		}
 
 		subEntries := 0

@@ -80,15 +80,9 @@ func ensureNoSymlinkUnder(baseDir, target string) error {
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrPathEscape, err)
 	}
-	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("%w: %q escapes %q", ErrPathEscape, target, baseDir)
-	}
 
 	cur := baseDir
 	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
-		if seg == "" || seg == "." {
-			continue
-		}
 		cur = filepath.Join(cur, seg)
 		info, lerr := os.Lstat(cur)
 		if lerr != nil {
@@ -140,9 +134,6 @@ func pathMaxModTime(root string) (time.Time, bool, error) {
 		return time.Time{}, false, err
 	}
 	newest := info.ModTime()
-	if !info.IsDir() {
-		return newest, true, nil
-	}
 	werr := filepath.WalkDir(root, func(_ string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if errors.Is(walkErr, os.ErrNotExist) {

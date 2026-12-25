@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -62,10 +61,7 @@ func (s *Store) GetProof(ctx context.Context, key string) ([]byte, bool, error) 
 		}
 	}
 
-	if payload == nil {
-		return []byte{}, true, nil
-	}
-	return slices.Clone(payload), true, nil
+	return payload, true, nil
 }
 
 // PutProof inserts or updates a proof payload by content-addressed key.
@@ -132,19 +128,15 @@ func (s *Store) RegisterModule(ctx context.Context, key, relDir string, allocByt
 	if allocBytes < 0 {
 		return fmt.Errorf("%w: allocBytes %d must be non-negative", ErrInvalidPath, allocBytes)
 	}
-	relSlash, err := validateRelDir(relDir)
-	if err != nil {
-		return err
-	}
 
 	if err := s.rlockWrite(); err != nil {
 		return err
 	}
-	if _, err := s.resolveModulePath(relSlash); err != nil {
+	if _, err := s.resolveModulePath(relDir); err != nil {
 		s.opMu.RUnlock()
 		return err
 	}
-	needsReplace, err := s.upsertModuleFast(ctx, key, relSlash, allocBytes)
+	needsReplace, err := s.upsertModuleFast(ctx, key, relDir, allocBytes)
 	s.opMu.RUnlock()
 	if err != nil || !needsReplace {
 		return err
@@ -157,7 +149,7 @@ func (s *Store) RegisterModule(ctx context.Context, key, relDir string, allocByt
 	}
 	defer s.opMu.Unlock()
 
-	if _, err := s.resolveModulePath(relSlash); err != nil {
+	if _, err := s.resolveModulePath(relDir); err != nil {
 		return err
 	}
 	tx, err := s.writeDB.BeginTx(ctx, nil)
@@ -177,7 +169,7 @@ func (s *Store) RegisterModule(ctx context.Context, key, relDir string, allocByt
 	var trashPath string
 	var prevTarget string
 	var staged bool
-	if hasPrev && prevRel != relSlash && !relDirsOverlap(prevRel, relSlash) {
+	if hasPrev && prevRel != relDir && !relDirsOverlap(prevRel, relDir) {
 		hasOther, cerr := hasOverlappingModuleRef(ctx, tx, prevRel, key)
 		if cerr != nil {
 			return cerr
@@ -205,7 +197,7 @@ func (s *Store) RegisterModule(ctx context.Context, key, relDir string, allocByt
 			rel_dir = excluded.rel_dir,
 			alloc_bytes = excluded.alloc_bytes,
 			last_used_unix = excluded.last_used_unix
-	`, key, relSlash, allocBytes, nowUnix, nowUnix); err != nil {
+	`, key, relDir, allocBytes, nowUnix, nowUnix); err != nil {
 		if staged {
 			_ = os.Rename(trashPath, prevTarget)
 		}
@@ -648,10 +640,7 @@ func (s *Store) planDeadWorktreeSweep(ctx context.Context, now time.Time) (deadW
 		if err := validateWorktreeKey(r.key); err != nil {
 			return plan, err
 		}
-		target, err := resolveSubpath(s.worktreesDir, r.key)
-		if err != nil {
-			return plan, err
-		}
+		target := filepath.Join(s.worktreesDir, r.key)
 		if err := ensureNoSymlinkUnder(s.worktreesDir, target); err != nil {
 			return plan, err
 		}
