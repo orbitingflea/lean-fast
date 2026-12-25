@@ -210,17 +210,6 @@ func canonPath(p string) string {
 	return filepath.Clean(p)
 }
 
-func subPath(base, raw string) string {
-	if raw = strings.TrimSpace(raw); raw == "" {
-		return filepath.Clean(base)
-	}
-	if p := filepath.FromSlash(raw); filepath.IsAbs(p) {
-		return filepath.Clean(p)
-	} else {
-		return filepath.Clean(filepath.Join(base, p))
-	}
-}
-
 func safeJoinRel(base, rel string) (string, error) {
 	r := filepath.FromSlash(strings.TrimSpace(rel))
 	if fsutil.ContainsNUL(rel) || filepath.IsAbs(r) {
@@ -366,7 +355,6 @@ func (idx *projectIndex) canonCache() *canonCache {
 }
 
 func readManifestEntries(ctx context.Context, projRoot string) (manifestName, lakeDir, pkgsDir string, entries []manifestEntry, hasManaged bool, err error) {
-	projRoot = canonPath(projRoot)
 	mp := filepath.Join(projRoot, "lake-manifest.json")
 	_, exists, isDir, err := resolveFileInside(projRoot, mp)
 	if err != nil {
@@ -392,11 +380,11 @@ func readManifestEntries(ctx context.Context, projRoot string) (manifestName, la
 	manifestName = lakefile.TrimGuillemets(strings.TrimSpace(m.Name))
 	lakeDir = filepath.Join(projRoot, ".lake")
 	if strings.TrimSpace(m.LakeDir) != "" {
-		lakeDir = subPath(projRoot, m.LakeDir)
+		lakeDir = lakefile.ResolveSubPath(projRoot, strings.TrimSpace(m.LakeDir))
 	}
 	pkgsDir = filepath.Join(lakeDir, "packages")
 	if strings.TrimSpace(m.PackagesDir) != "" {
-		pkgsDir = subPath(projRoot, m.PackagesDir)
+		pkgsDir = lakefile.ResolveSubPath(projRoot, strings.TrimSpace(m.PackagesDir))
 	}
 	entries = make([]manifestEntry, 0, len(m.Packages))
 	for _, p := range m.Packages {
@@ -411,14 +399,11 @@ func readManifestEntries(ctx context.Context, projRoot string) (manifestName, la
 			return "", "", "", nil, false, errInvalid("manifest contains package with empty name")
 		}
 		managed := p.Type != "path" || p.Copy
-		base := subPath(projRoot, p.Dir)
+		base := lakefile.ResolveSubPath(projRoot, strings.TrimSpace(p.Dir))
 		if managed {
 			trim := lakefile.TrimGuillemets(name)
 			if !isSafeSeg(name) {
-				if !isSafeSeg(trim) {
-					return "", "", "", nil, false, errInvalid("invalid manifest package name %q", p.Name)
-				}
-				name = trim
+				return "", "", "", nil, false, errInvalid("invalid manifest package name %q", p.Name)
 			}
 			base = filepath.Join(pkgsDir, name)
 			if _, sErr := os.Stat(base); sErr != nil && trim != name && isSafeSeg(trim) {
@@ -486,7 +471,6 @@ func applyDynamicLakefileHints(pkgDir string, data []byte) (lakefile.Config, lak
 // seeding still walks local dirs.
 func loadLakefile(ctx context.Context, pkgDir, explicit string) (lakefile.Config, lakefile.DynamicHints, bool, error) {
 	var fallback lakefile.Config
-	lakefile.FinalizeConfig(&fallback, pkgDir)
 	canon := canonPath(pkgDir)
 	if exp := strings.TrimSpace(explicit); exp != "" {
 		p, err := safeJoinRel(canon, exp)
@@ -909,9 +893,6 @@ func newPkgModuleResolver(pkgs []*pkgInfo, cc *canonCache, includeExe bool) *pkg
 				}
 			}
 			for _, g := range l.Globs {
-				if g = strings.TrimSpace(g); g == "" {
-					continue
-				}
 				if b, ok := strings.CutSuffix(g, ".+"); ok && b != "" {
 					setFirst(r.strictPrefixMatch, b, p)
 				} else if b, ok := strings.CutSuffix(g, ".*"); ok && b != "" {
@@ -1005,9 +986,6 @@ func resolvePkgModule(pkgs []*pkgInfo, mod string, includeExe bool) (*pkgInfo, s
 				}
 			}
 			for _, g := range l.Globs {
-				if g = strings.TrimSpace(g); g == "" {
-					continue
-				}
 				if b, ok := strings.CutSuffix(g, ".+"); ok && b != "" && strings.HasPrefix(mod, b+".") && len(b) > bestLen {
 					bestLen, best = len(b), p
 				} else if b, ok := strings.CutSuffix(g, ".*"); ok && b != "" && (mod == b || strings.HasPrefix(mod, b+".")) && len(b) > bestLen {
@@ -1027,7 +1005,6 @@ func resolvePkgModule(pkgs []*pkgInfo, mod string, includeExe bool) (*pkgInfo, s
 }
 
 func validateTargets(ctx context.Context, projRoot string, targets []abstract.FilePath) ([]string, error) {
-	projRoot = canonPath(projRoot)
 	seen, out := map[string]struct{}{}, make([]string, 0, len(targets))
 	for _, t := range targets {
 		if err := ctx.Err(); err != nil {
@@ -1037,7 +1014,7 @@ func validateTargets(ctx context.Context, projRoot string, targets []abstract.Fi
 		if fsutil.ContainsNUL(string(t)) || raw == "" {
 			return nil, errInvalid("target file path is empty or contains NUL")
 		}
-		p := subPath(projRoot, raw)
+		p := lakefile.ResolveSubPath(projRoot, raw)
 		if !pathWithin(projRoot, p) && !pathWithin(projRoot, canonPath(p)) {
 			return nil, errInvalid("target path %q escapes project directory %s", raw, projRoot)
 		}
@@ -1133,9 +1110,6 @@ func (idx *projectIndex) collectSeeds(ctx context.Context, targets []abstract.Fi
 		return walkSub(cSub)
 	}
 	for _, l := range idx.rootCfg.Libs {
-		if strings.TrimSpace(l.SrcDir) == "" {
-			continue
-		}
 		for _, g := range l.Globs {
 			b := strings.TrimSuffix(strings.TrimSuffix(g, ".+"), ".*")
 			if !strings.HasSuffix(g, ".+") {
@@ -1388,8 +1362,6 @@ func readModuleImports(fp string, buf []byte) ([]string, []byte, error) {
 	}
 }
 
-// scanModuleImports uses leanlex.ScanHeader and continues across Lean 4.36
-// `private [meta] import [all]` directives.
 func scanModuleImports(src []byte) ([]string, error) {
 	imps, _, err := scanModuleImportsPrefix(src, true)
 	return imps, err
@@ -1403,18 +1375,6 @@ func scanModuleImportsPrefix(src []byte, eof bool) ([]string, bool, error) {
 		}
 		return nil, true, err
 	}
-	seen, out := map[string]struct{}{}, []string(nil)
-	add := func(specs []leanlex.ImportSpec, skipInit bool) {
-		if skipInit && len(specs) >= 2 && specs[0].Module == "Init" && specs[1].Module == "Init" {
-			specs = specs[2:]
-		}
-		for _, sp := range specs {
-			if sp.Module != "" && !hasKey(seen, sp.Module) {
-				seen[sp.Module], out = struct{}{}, append(out, sp.Module)
-			}
-		}
-	}
-	add(hdr.Imports, !hdr.Prelude)
 	rest := src[hdr.HeaderEndByte:]
 	if hdr.HeaderEndByte == 0 {
 		if !eof && len(rest) < 3 {
@@ -1422,63 +1382,27 @@ func scanModuleImportsPrefix(src []byte, eof bool) ([]string, bool, error) {
 		}
 		rest = bytes.TrimPrefix(rest, []byte{0xEF, 0xBB, 0xBF})
 	}
-	for {
-		var ok bool
-		if rest, err = trimHeaderTrivia(rest); err != nil {
-			if !eof {
-				return nil, false, nil
-			}
-			return nil, true, err
-		}
-		if !eof && !hasCompleteNonHeaderLookahead(rest) {
+	rest, err = trimHeaderTrivia(rest)
+	if err != nil {
+		if !eof {
 			return nil, false, nil
 		}
-		if rest, ok = cutKW(rest, "private"); !ok {
-			return out, true, nil
-		}
-		if rest, err = trimHeaderTrivia(rest); err != nil {
-			if !eof {
-				return nil, false, nil
-			}
-			return nil, true, err
-		}
-		if !eof && len(rest) < headerMinLookahead {
-			return nil, false, nil
-		}
-		if _, ok = cutKW(rest, "import"); !ok {
-			m, mOK := cutKW(rest, "meta")
-			if !mOK {
-				return out, true, nil
-			}
-			if m, err = trimHeaderTrivia(m); err != nil {
-				if !eof {
-					return nil, false, nil
-				}
-				return nil, true, err
-			}
-			if !eof && len(m) < headerMinLookahead {
-				return nil, false, nil
-			}
-			if _, ok = cutKW(m, "import"); !ok {
-				return out, true, nil
-			}
-		}
-		sub, err := leanlex.ScanHeader(rest)
-		if err != nil {
-			if !eof {
-				return nil, false, nil
-			}
-			return nil, true, err
-		}
-		if sub.HeaderEndByte == 0 {
-			if !eof {
-				return nil, false, nil
-			}
-			return out, true, nil
-		}
-		add(sub.Imports, true)
-		rest = rest[sub.HeaderEndByte:]
+		return nil, true, err
 	}
+	if !eof && !hasCompleteNonHeaderLookahead(rest) {
+		return nil, false, nil
+	}
+	specs := hdr.Imports
+	if !hdr.Prelude && len(specs) >= 2 && specs[0].Module == "Init" && specs[1].Module == "Init" {
+		specs = specs[2:]
+	}
+	seen, out := map[string]struct{}{}, []string(nil)
+	for _, sp := range specs {
+		if sp.Module != "" && !hasKey(seen, sp.Module) {
+			seen[sp.Module], out = struct{}{}, append(out, sp.Module)
+		}
+	}
+	return out, true, nil
 }
 
 // hasCompleteNonHeaderLookahead reports whether rest (already trimmed of

@@ -23,43 +23,23 @@ import (
 type CommandRunner func(ctx context.Context, bin string, args []string, workDir string, env []string) (stdout, stderr []byte, err error)
 
 type fetchOptions struct {
-	runner  CommandRunner
-	lakeBin string
-	env     []string
-}
-
-// Option customizes FetchDeps command execution, binary path, or environment.
-type Option func(*fetchOptions)
-
-// WithRunner replaces the subprocess executor used for `lake` commands.
-func WithRunner(r CommandRunner) Option { return func(o *fetchOptions) { o.runner = r } }
-
-// WithLakeBin overrides the `lake` binary path or executable name.
-func WithLakeBin(bin string) Option { return func(o *fetchOptions) { o.lakeBin = bin } }
-
-// WithEnv overrides the baseline environment passed to `lake` child processes.
-func WithEnv(env []string) Option {
-	return func(o *fetchOptions) { o.env = append([]string(nil), env...) }
+	runner CommandRunner
+	env    []string
 }
 
 // FetchDeps validates inputs, runs `lake script list` to materialize/verify
 // pinned manifest packages (unless DryRun), scans imports from req.Targets (or
 // project roots when empty), fetches remote-cached dependency roots via
 // `lake exe cache get`, and optionally prunes non-proof external build files.
-func FetchDeps(ctx context.Context, cfg abstract.Config, req abstract.FetchDepsRequest, opts ...Option) abstract.FetchDepsResult {
+func FetchDeps(ctx context.Context, cfg abstract.Config, req abstract.FetchDepsRequest) abstract.FetchDepsResult {
+	return fetchDeps(ctx, cfg, req, fetchOptions{})
+}
+
+func fetchDeps(ctx context.Context, cfg abstract.Config, req abstract.FetchDepsRequest, fo fetchOptions) abstract.FetchDepsResult {
 	start := time.Now()
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	done := func(r abstract.FetchDepsResult, f *abstract.Failure) abstract.FetchDepsResult {
 		r.Elapsed, r.Failure = time.Since(start), f
 		return r
-	}
-	var fo fetchOptions
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&fo)
-		}
 	}
 	if err := ctx.Err(); err != nil {
 		return done(abstract.FetchDepsResult{}, toFailure(ctx, "fetch", err))
@@ -91,11 +71,8 @@ func FetchDeps(ctx context.Context, cfg abstract.Config, req abstract.FetchDepsR
 				return toFailure(ctx, label, eErr)
 			}
 			if fo.runner != nil {
-				runner, lakeBin = fo.runner, strings.TrimSpace(fo.lakeBin)
-				if lakeBin == "" {
-					lakeBin = "lake"
-				}
-			} else if bin, bErr := resolveLakeBin(projRoot, strings.TrimSpace(fo.lakeBin), base); bErr != nil {
+				runner, lakeBin = fo.runner, "lake"
+			} else if bin, bErr := resolveLakeBin(projRoot, base); bErr != nil {
 				return toFailure(ctx, label, bErr)
 			} else {
 				lakeBin = bin
@@ -205,14 +182,10 @@ func buildLakeEnv(base []string, depCacheDir abstract.DirPath) ([]string, error)
 			return nil, err
 		}
 	}
-	out, xdg := make([]string, 0, len(base)+4), ""
+	out := make([]string, 0, len(base)+3)
 	for _, kv := range base {
-		k, v, ok := strings.Cut(kv, "=")
+		k, _, ok := strings.Cut(kv, "=")
 		if !ok || envEq(k, "LAKE_CACHE_DIR") || envEq(k, "MATHLIB_CACHE_DIR") || envEq(k, "GIT_TERMINAL_PROMPT") {
-			continue
-		}
-		if envEq(k, "XDG_CACHE_HOME") {
-			xdg = strings.TrimSpace(v)
 			continue
 		}
 		out = append(out, kv)
@@ -221,16 +194,10 @@ func buildLakeEnv(base []string, depCacheDir abstract.DirPath) ([]string, error)
 	if resolved != "" {
 		out = append(out, "MATHLIB_CACHE_DIR="+resolved)
 	}
-	if xdg != "" && !fsutil.ContainsNUL(xdg) {
-		out = append(out, "XDG_CACHE_HOME="+absClean(xdg))
-	}
 	return out, nil
 }
 
-func resolveLakeBin(projRoot, explicit string, env []string) (string, error) {
-	if fsutil.ContainsNUL(explicit) {
-		return "", errInvalid("lake executable path contains NUL byte")
-	}
+func resolveLakeBin(projRoot string, env []string) (string, error) {
 	check := func(p string) (string, bool) {
 		st, err := os.Stat(p)
 		if err != nil || st.IsDir() || (runtime.GOOS != "windows" && st.Mode()&0o111 == 0) {
@@ -264,18 +231,6 @@ func resolveLakeBin(projRoot, explicit string, env []string) (string, error) {
 			}
 		}
 		return "", false
-	}
-	if explicit != "" {
-		if strings.ContainsAny(explicit, `/\`) {
-			if abs, ok := check(explicit); ok {
-				return abs, nil
-			}
-			return "", errMissing("lake executable %q not available", explicit)
-		}
-		if abs, ok := look(explicit); ok {
-			return abs, nil
-		}
-		return "", errMissing("lake executable %q not found in PATH", explicit)
 	}
 	for d := filepath.Clean(projRoot); ; d = filepath.Dir(d) {
 		if data, err := os.ReadFile(filepath.Join(d, "lean-toolchain")); err == nil {

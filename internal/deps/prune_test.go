@@ -272,7 +272,7 @@ func TestPruneHardlinkAccountingAndMiB(t *testing.T) {
 	noop := func(context.Context, string, []string, string, []string) ([]byte, []byte, error) {
 		return nil, nil, nil
 	}
-	live := FetchDeps(context.Background(), cfg, abstract.FetchDepsRequest{DropNonProofFiles: true}, WithRunner(noop))
+	live := fetchDeps(context.Background(), cfg, abstract.FetchDepsRequest{DropNonProofFiles: true}, fetchOptions{runner: noop})
 	if live.Failure != nil {
 		t.Fatalf("live FetchDeps failed: %+v", live.Failure)
 	}
