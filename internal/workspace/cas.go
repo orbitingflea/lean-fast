@@ -2,12 +2,14 @@ package workspace
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -434,39 +436,60 @@ func BuildLocalArtsForModule(
 	return out, nil
 }
 
-// ComputeLocalAutoDigest computes a deterministic digest of transitive dependency automation hashes.
-func ComputeLocalAutoDigest(transitiveDeps []string, resolved map[string]ResolvedModuleArtifact) string {
-	sorted := append([]string(nil), transitiveDeps...)
-	sort.Strings(sorted)
-	h := sha256.New()
-	fsutil.WriteFramed(h, []byte("LFLOCALAUTO1"))
-	for _, m := range sorted {
-		if r, ok := resolved[m]; ok {
-			fsutil.WriteFramed(h, []byte(m))
-			fsutil.WriteFramed(h, []byte(r.ModuleAutomationHash))
+func sortedStringsIfNeeded(in []string) []string {
+	if slices.IsSorted(in) {
+		return in
+	}
+	out := slices.Clone(in)
+	slices.Sort(out)
+	return out
+}
+
+func upstreamExportHash(usePrivate bool, depMod string, resolved map[string]ResolvedModuleArtifact) string {
+	if usePrivate {
+		if ph := resolved[depMod].PrivateExportHash; ph != "" {
+			return ph
 		}
 	}
-	return fmt.Sprintf("%x", h.Sum(nil))
+	return resolved[depMod].OleanExportHash
+}
+
+// ComputeLocalAutoDigest computes a deterministic digest of transitive dependency automation hashes.
+func ComputeLocalAutoDigest(transitiveDeps []string, resolved map[string]ResolvedModuleArtifact) string {
+	sorted := sortedStringsIfNeeded(transitiveDeps)
+	h := fsutil.AcquireFramedSHA256()
+	defer h.Release()
+	h.WriteFramedString("LFLOCALAUTO1")
+	for _, m := range sorted {
+		if r, ok := resolved[m]; ok {
+			h.WriteFramedString(m)
+			h.WriteFramedString(r.ModuleAutomationHash)
+		}
+	}
+	return h.SumHex()
 }
 
 func sortCanonicalImports(imports []ImportSpec) []ImportSpec {
-	if len(imports) == 0 {
-		return nil
+	less := func(a, b ImportSpec) bool {
+		if a.Module != b.Module {
+			return a.Module < b.Module
+		}
+		if a.ImportAll != b.ImportAll {
+			return !a.ImportAll && b.ImportAll
+		}
+		if a.IsExported != b.IsExported {
+			return !a.IsExported && b.IsExported
+		}
+		return !a.IsMeta && b.IsMeta
 	}
-	out := append([]ImportSpec(nil), imports...)
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Module != out[j].Module {
-			return out[i].Module < out[j].Module
+	for i := 1; i < len(imports); i++ {
+		if less(imports[i], imports[i-1]) {
+			out := slices.Clone(imports)
+			sort.Slice(out, func(i, j int) bool { return less(out[i], out[j]) })
+			return out
 		}
-		if out[i].ImportAll != out[j].ImportAll {
-			return !out[i].ImportAll && out[j].ImportAll
-		}
-		if out[i].IsExported != out[j].IsExported {
-			return !out[i].IsExported && out[j].IsExported
-		}
-		return !out[i].IsMeta && out[j].IsMeta
-	})
-	return out
+	}
+	return imports
 }
 
 func directImportsEqual(a, b []ImportSpec) bool {
@@ -490,51 +513,47 @@ func ComputeModuleCASKeyForModule(
 	pm PlannedModule,
 	resolved map[string]ResolvedModuleArtifact,
 ) string {
-	sorted := append([]string(nil), pm.TransitiveDeps...)
-	sort.Strings(sorted)
+	sorted := sortedStringsIfNeeded(pm.TransitiveDeps)
 	sortedImports := sortCanonicalImports(pm.Header.Imports)
-	h := sha256.New()
-	writeBool := func(b bool) {
-		if b {
-			fsutil.WriteFramed(h, []byte{1})
-		} else {
-			fsutil.WriteFramed(h, []byte{0})
-		}
-	}
-	fsutil.WriteFramed(h, []byte("LFMODCAS6"))
-	fsutil.WriteFramed(h, tcDigest[:])
-	fsutil.WriteFramed(h, []byte(pkgName))
-	fsutil.WriteFramed(h, []byte(pm.Module))
-	writeBool(pm.Header.IsModule)
-	writeBool(pm.Header.Prelude)
-	fsutil.WriteFramed(h, []byte{byte(pm.HeaderRootStatus)})
-	fsutil.WriteFramed(h, []byte(pm.HeaderRootHash))
-	writeBool(pm.NeedsRuntimeIR)
-	fsutil.WriteFramed(h, pm.SourceHash[:])
-	fsutil.WriteFramed(h, pm.OptsHash[:])
-	fsutil.WriteFramed(h, []byte(strconv.Itoa(len(sortedImports))))
+	h := fsutil.AcquireFramedSHA256()
+	defer h.Release()
+
+	h.WriteFramedString("LFMODCAS6")
+	h.WriteFramed(tcDigest[:])
+	h.WriteFramedString(pkgName)
+	h.WriteFramedString(pm.Module)
+	h.WriteFramedBool(pm.Header.IsModule)
+	h.WriteFramedBool(pm.Header.Prelude)
+	h.WriteFramedByte(byte(pm.HeaderRootStatus))
+	h.WriteFramedString(pm.HeaderRootHash)
+	h.WriteFramedBool(pm.NeedsRuntimeIR)
+	h.WriteFramed(pm.SourceHash[:])
+	h.WriteFramed(pm.OptsHash[:])
+	h.WriteFramedInt(len(sortedImports))
 	for _, imp := range sortedImports {
-		fsutil.WriteFramed(h, []byte(imp.Module))
-		writeBool(imp.ImportAll)
-		writeBool(imp.IsExported)
-		writeBool(imp.IsMeta)
+		h.WriteFramedString(imp.Module)
+		h.WriteFramedBool(imp.ImportAll)
+		h.WriteFramedBool(imp.IsExported)
+		h.WriteFramedBool(imp.IsMeta)
 	}
+	isNonModule := !pm.Header.IsModule
 	for _, td := range sorted {
-		fsutil.WriteFramed(h, []byte(td))
-		writeBool(pm.PrivateExportDeps[td])
-		fsutil.WriteFramed(h, []byte(EffectiveUpstreamExportHash(&pm, td, resolved[td])))
+		h.WriteFramedString(td)
+		isPriv := pm.PrivateExportDeps[td]
+		h.WriteFramedBool(isPriv)
+		h.WriteFramedString(upstreamExportHash(isNonModule || isPriv, td, resolved))
 	}
-	writeBool(pm.InspectsAxioms)
+	h.WriteFramedBool(pm.InspectsAxioms)
 	if pm.InspectsAxioms {
 		for _, td := range sorted {
-			fsutil.WriteFramed(h, []byte(td))
-			fsutil.WriteFramed(h, []byte(resolved[td].AxiomDigest))
+			h.WriteFramedString(td)
+			h.WriteFramedString(resolved[td].AxiomDigest)
 		}
 	}
-	writeBool(pm.NeedsBackendCompile)
-	writeBool(pm.RequireUnstubbed)
-	fsutil.WriteFramed(h, []byte(pm.TrackedInputsDigest))
-	return fmt.Sprintf("%x", h.Sum(nil))
+	h.WriteFramedBool(pm.NeedsBackendCompile)
+	h.WriteFramedBool(pm.RequireUnstubbed)
+	h.WriteFramedString(pm.TrackedInputsDigest)
+	return h.SumHex()
 }
 
 // ModuleCASOverlayLib returns `<cacheRoot>/modules/<prefix>/<casKey>/lib/lean`.
@@ -922,28 +941,30 @@ func checkDonorFreshParts(baseOlean string, isModule, wantIR bool, srcStat os.Fi
 
 // hashDonorExportedOlean hashes a fresh donor module's stat stamps and transitive exports.
 func hashDonorExportedOlean(pm *PlannedModule, oParts, iParts []string, resolved map[string]ResolvedModuleArtifact) (string, string, error) {
-	h := sha256.New()
-	fsutil.WriteFramed(h, []byte("LFDONOREXP2"))
-	fsutil.WriteFramed(h, []byte(pm.Module))
+	h := fsutil.AcquireFramedSHA256()
+	defer h.Release()
+
+	h.WriteFramedString("LFDONOREXP2")
+	h.WriteFramedString(pm.Module)
 	if pm.Header.IsModule {
-		_, _ = h.Write([]byte{1})
+		h.WriteRawByte(1)
 	} else {
-		_, _ = h.Write([]byte{0})
+		h.WriteRawByte(0)
 	}
-	_, _ = h.Write([]byte{byte(pm.HeaderRootStatus)})
-	fsutil.WriteFramed(h, []byte(pm.HeaderRootHash))
-	fsutil.WriteFramed(h, pm.OptsHash[:])
+	h.WriteRawByte(byte(pm.HeaderRootStatus))
+	h.WriteFramedString(pm.HeaderRootHash)
+	h.WriteFramed(pm.OptsHash[:])
 
 	hashParts := func(tag byte, parts []string) error {
-		_, _ = h.Write([]byte{tag})
-		fsutil.WriteFramed(h, []byte(strconv.Itoa(len(parts))))
+		h.WriteRawByte(tag)
+		h.WriteFramedInt(len(parts))
 		for _, p := range parts {
 			st, err := os.Stat(p)
 			if err != nil {
 				return err
 			}
-			fsutil.WriteFramed(h, []byte(p))
-			fsutil.WriteStatStamp(h, st)
+			h.WriteFramedString(p)
+			h.WriteStatStamp(st)
 		}
 		return nil
 	}
@@ -953,13 +974,17 @@ func hashDonorExportedOlean(pm *PlannedModule, oParts, iParts []string, resolved
 	if err := hashParts('I', iParts); err != nil {
 		return "", "", err
 	}
+	isNonModule := !pm.Header.IsModule
 	for _, td := range pm.TransitiveDeps {
-		fsutil.WriteFramed(h, []byte(td))
-		fsutil.WriteFramed(h, []byte(EffectiveUpstreamExportHash(pm, td, resolved[td])))
+		h.WriteFramedString(td)
+		h.WriteFramedString(upstreamExportHash(isNonModule || pm.PrivateExportDeps[td], td, resolved))
 	}
-	exp := fmt.Sprintf("%x", h.Sum(nil))
-	ah := sha256.Sum256([]byte("LFDONORAUTO2:" + exp))
-	return exp, fmt.Sprintf("%x", ah[:]), nil
+	exp := h.SumHex()
+	var autoBuf [len("LFDONORAUTO2:") + 64]byte
+	copy(autoBuf[:], "LFDONORAUTO2:")
+	copy(autoBuf[len("LFDONORAUTO2:"):], exp)
+	ah := sha256.Sum256(autoBuf[:])
+	return exp, hex.EncodeToString(ah[:]), nil
 }
 
 func leanFileStem(p string) string {

@@ -3,12 +3,17 @@ package fsutil
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -530,5 +535,77 @@ func TestBytesToMiB(t *testing.T) {
 		if got := BytesToMiBCeil(tc.in); got != tc.ceil {
 			t.Errorf("BytesToMiBCeil(%d) = %d, want %d", tc.in, got, tc.ceil)
 		}
+	}
+}
+
+func TestWriteFramedAndFramedSHA256Parity(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "stamp.bin")
+	if err := os.WriteFile(p, []byte("hello-world"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify WriteFramed across empty, small, scratch-boundary (504/505/512), and multi-chunk lengths.
+	for _, n := range []int{0, 1, 7, 503, 504, 505, 512, 1500} {
+		payload := bytes.Repeat([]byte{byte(n%251 + 1)}, n)
+		var got, want bytes.Buffer
+		WriteFramed(&got, payload)
+		var lenBuf [8]byte
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(payload)))
+		want.Write(lenBuf[:])
+		want.Write(payload)
+		if !bytes.Equal(got.Bytes(), want.Bytes()) {
+			t.Fatalf("WriteFramed(len=%d) mismatch: got %d bytes want %d bytes", n, got.Len(), want.Len())
+		}
+	}
+
+	// Verify FramedSHA256 matches raw sha256 + WriteFramed/WriteStatStamp across buffer flushes.
+	ref := sha256.New()
+	fw := AcquireFramedSHA256()
+	defer fw.Release()
+
+	strs := []string{
+		"",
+		"short",
+		strings.Repeat("a", 4088),
+		strings.Repeat("b", 4096),
+		strings.Repeat("c", 9001),
+	}
+	for _, s := range strs {
+		WriteFramed(ref, []byte(s))
+		fw.WriteFramedString(s)
+	}
+	for _, b := range [][]byte{nil, {}, {0x42}, bytes.Repeat([]byte{0x7f}, 5000)} {
+		WriteFramed(ref, b)
+		fw.WriteFramed(b)
+	}
+	for _, v := range []bool{false, true} {
+		var bv byte
+		if v {
+			bv = 1
+		}
+		WriteFramed(ref, []byte{bv})
+		fw.WriteFramedBool(v)
+	}
+	for _, b := range []byte{0, 1, 255} {
+		_, _ = ref.Write([]byte{b})
+		fw.WriteRawByte(b)
+		WriteFramed(ref, []byte{b})
+		fw.WriteFramedByte(b)
+	}
+	for _, iv := range []int{0, 1, -42, 1234567} {
+		WriteFramed(ref, []byte(strconv.Itoa(iv)))
+		fw.WriteFramedInt(iv)
+	}
+	WriteStatStamp(ref, st)
+	fw.WriteStatStamp(st)
+
+	wantHex := hex.EncodeToString(ref.Sum(nil))
+	gotHex := fw.SumHex()
+	if gotHex != wantHex {
+		t.Fatalf("FramedSHA256.SumHex() = %s, want %s", gotHex, wantHex)
 	}
 }
