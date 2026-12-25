@@ -4,6 +4,7 @@ package fsutil
 
 import "io/fs"
 
-func strictKeyFromStat(fs.FileInfo) (strictContentKey, bool) {
-	return strictContentKey{}, false
+// StrictStampFromStat returns false on platforms without inode/ctime metadata.
+func StrictStampFromStat(fs.FileInfo) (StrictFileStamp, bool) {
+	return StrictFileStamp{}, false
 }

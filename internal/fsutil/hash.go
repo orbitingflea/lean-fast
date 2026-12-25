@@ -58,16 +58,6 @@ type StrictFileStamp struct {
 	ctimeNsec int64
 }
 
-// StrictStampFromStat extracts a StrictFileStamp from info when the host OS
-// exposes inode and nanosecond ctime metadata (Linux/Darwin) for a regular file.
-func StrictStampFromStat(info fs.FileInfo) (StrictFileStamp, bool) {
-	k, ok := strictKeyFromStat(info)
-	if !ok {
-		return StrictFileStamp{}, false
-	}
-	return StrictFileStamp(k), true
-}
-
 // NewStrictFileStamp builds a StrictFileStamp from explicit stat tuple fields.
 func NewStrictFileStamp(dev, ino uint64, size, mtimeSec, mtimeNsec, ctimeSec, ctimeNsec int64) StrictFileStamp {
 	return StrictFileStamp{
@@ -122,16 +112,6 @@ type HashOptions struct {
 	NoCache bool
 }
 
-type strictContentKey struct {
-	dev       uint64
-	ino       uint64
-	size      int64
-	mtimeSec  int64
-	mtimeNsec int64
-	ctimeSec  int64
-	ctimeNsec int64
-}
-
 // Cap the in-memory digest cache above one toolchain (~15.5k files) plus
 // dependency packages (~119k files with Mathlib) so checks stay warm without
 // thrashing, while keeping worst-case map memory under ~50 MiB (vs ~380 MiB at 2.5M).
@@ -139,34 +119,25 @@ const maxStrictContentCacheEntries = 262_144
 
 var (
 	strictContentMu    sync.Mutex
-	strictContentCache = make(map[strictContentKey]Hash256, 1024)
+	strictContentCache = make(map[StrictFileStamp]Hash256, 1024)
 )
 
-func putStrictContentCache(k strictContentKey, sum Hash256) {
+func putStrictContentCache(k StrictFileStamp, sum Hash256) {
 	putStrictContentCacheWithCap(k, sum, maxStrictContentCacheEntries)
 }
 
-func putStrictContentCacheWithCap(k strictContentKey, sum Hash256, maxEntries int) {
-	if maxEntries <= 0 {
-		return
-	}
+func putStrictContentCacheWithCap(k StrictFileStamp, sum Hash256, maxEntries int) {
 	strictContentMu.Lock()
 	if _, exists := strictContentCache[k]; !exists {
 		if len(strictContentCache) >= maxEntries {
 			// Copy retained entries into a fresh map instead of deleting in place
 			// so Go SwissMap sub-tables do not retain inflated heap capacity.
-			evict := maxEntries / 4
-			if evict < 1 {
-				evict = 1
-			}
-			keep := maxEntries - evict
-			next := make(map[strictContentKey]Hash256, keep+1)
-			if keep > 0 {
-				for oldKey, oldSum := range strictContentCache {
-					next[oldKey] = oldSum
-					if len(next) >= keep {
-						break
-					}
+			keep := maxEntries - maxEntries/4
+			next := make(map[StrictFileStamp]Hash256, keep+1)
+			for oldKey, oldSum := range strictContentCache {
+				next[oldKey] = oldSum
+				if len(next) >= keep {
+					break
 				}
 			}
 			strictContentCache = next
@@ -181,23 +152,23 @@ func sha256FileWithBuf(path string, buf []byte) (Hash256, error) {
 	return sum, err
 }
 
-func sha256FileWithBufAndStat(path string, buf []byte) (Hash256, strictContentKey, bool, error) {
+func sha256FileWithBufAndStat(path string, buf []byte) (Hash256, StrictFileStamp, bool, error) {
 	var zero Hash256
 	f, err := os.Open(path)
 	if err != nil {
-		return zero, strictContentKey{}, false, err
+		return zero, StrictFileStamp{}, false, err
 	}
 	defer func() { _ = f.Close() }()
 	h := sha256.New()
 	if _, err := io.CopyBuffer(h, f, buf); err != nil {
-		return zero, strictContentKey{}, false, err
+		return zero, StrictFileStamp{}, false, err
 	}
 	copy(zero[:], h.Sum(nil))
 	fdInfo, fdErr := f.Stat()
 	if fdErr != nil {
-		return zero, strictContentKey{}, false, nil
+		return zero, StrictFileStamp{}, false, nil
 	}
-	fdKey, ok := strictKeyFromStat(fdInfo)
+	fdKey, ok := StrictStampFromStat(fdInfo)
 	return zero, fdKey, ok, nil
 }
 
@@ -211,7 +182,7 @@ func hashAndCacheFile(path string, info fs.FileInfo, buf []byte, opts HashOption
 	if opts.NoCache {
 		return sha256FileWithBuf(path, buf)
 	}
-	k, ok := strictKeyFromStat(info)
+	k, ok := StrictStampFromStat(info)
 	if !ok {
 		return sha256FileWithBuf(path, buf)
 	}
@@ -221,10 +192,10 @@ func hashAndCacheFile(path string, info fs.FileInfo, buf []byte, opts HashOption
 	}
 	if fdOK && fdKey == k {
 		if postInfo, sErr := os.Stat(path); sErr == nil {
-			if postKey, postOK := strictKeyFromStat(postInfo); postOK && postKey == k {
+			if postKey, postOK := StrictStampFromStat(postInfo); postOK && postKey == k {
 				putStrictContentCache(k, sum)
 				if opts.Cache != nil {
-					opts.Cache.StoreDigest(filepath.Clean(path), StrictFileStamp(k), sum)
+					opts.Cache.StoreDigest(filepath.Clean(path), k, sum)
 				}
 			}
 		}
@@ -242,35 +213,23 @@ func StrictHashFile(path string) (Hash256, error) {
 // a full StrictFileStamp. When opts.NoCache is true, disk bytes are always read
 // fresh and neither cache is queried or populated.
 func StrictHashFileWithOptions(path string, info fs.FileInfo, opts HashOptions) (Hash256, error) {
-	return strictHashFileWithBuf(path, info, nil, opts)
-}
-
-func strictHashFileWithBuf(path string, info fs.FileInfo, buf []byte, opts HashOptions) (Hash256, error) {
-	if opts.NoCache {
-		if buf == nil {
-			buf = make([]byte, 128*1024)
-		}
-		return sha256FileWithBuf(path, buf)
-	}
-	if k, ok := strictKeyFromStat(info); ok {
-		strictContentMu.Lock()
-		sum, hit := strictContentCache[k]
-		strictContentMu.Unlock()
-		if hit {
-			return sum, nil
-		}
-		if opts.Cache != nil {
-			if cached, cHit := opts.Cache.LookupDigest(filepath.Clean(path), StrictFileStamp(k)); cHit {
-				putStrictContentCache(k, cached)
-				return cached, nil
+	if !opts.NoCache {
+		if k, ok := StrictStampFromStat(info); ok {
+			strictContentMu.Lock()
+			sum, hit := strictContentCache[k]
+			strictContentMu.Unlock()
+			if hit {
+				return sum, nil
+			}
+			if opts.Cache != nil {
+				if cached, cHit := opts.Cache.LookupDigest(filepath.Clean(path), k); cHit {
+					putStrictContentCache(k, cached)
+					return cached, nil
+				}
 			}
 		}
-		return hashAndCacheFile(path, info, buf, opts)
 	}
-	if buf == nil {
-		buf = make([]byte, 128*1024)
-	}
-	return sha256FileWithBuf(path, buf)
+	return hashAndCacheFile(path, info, nil, opts)
 }
 
 // WriteStatStampOrContentWithOptions writes either a SHA-256 content hash (when strict is true,
@@ -310,9 +269,6 @@ func CollectDirTree(root string, skip func(rel string, d fs.DirEntry) (bool, err
 		if walkErr != nil {
 			return walkErr
 		}
-		if d == nil {
-			return fmt.Errorf("nil DirEntry walking %s", path)
-		}
 		rel, err := filepath.Rel(root, path)
 		if err != nil {
 			return err
@@ -340,54 +296,35 @@ func CollectDirTree(root string, skip func(rel string, d fs.DirEntry) (bool, err
 		return nil, nil
 	}
 	infos := make([]fs.FileInfo, len(cands))
-	if len(cands) < 64 {
-		for i, c := range cands {
-			info, sErr := os.Stat(c.path)
-			if sErr != nil {
-				return nil, fmt.Errorf("stat %s: %w", c.path, sErr)
-			}
-			infos[i] = info
-		}
-	} else {
-		workers := runtime.NumCPU()
-		if workers > 8 {
-			workers = 8
-		}
-		if workers < 1 {
-			workers = 1
-		}
-		statErrs := make([]error, workers)
-		var next atomic.Int64
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for w := 0; w < workers; w++ {
-			go func(w int) {
-				defer wg.Done()
-				for {
-					start := int(next.Add(64) - 64)
-					if start >= len(cands) {
+	workers := min(runtime.NumCPU(), 8, (len(cands)+63)/64)
+	statErrs := make([]error, workers)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func(w int) {
+			defer wg.Done()
+			for {
+				start := int(next.Add(64) - 64)
+				if start >= len(cands) {
+					return
+				}
+				end := min(start+64, len(cands))
+				for i := start; i < end; i++ {
+					info, sErr := os.Stat(cands[i].path)
+					if sErr != nil {
+						statErrs[w] = fmt.Errorf("stat %s: %w", cands[i].path, sErr)
 						return
 					}
-					end := start + 64
-					if end > len(cands) {
-						end = len(cands)
-					}
-					for i := start; i < end; i++ {
-						info, sErr := os.Stat(cands[i].path)
-						if sErr != nil {
-							statErrs[w] = fmt.Errorf("stat %s: %w", cands[i].path, sErr)
-							return
-						}
-						infos[i] = info
-					}
+					infos[i] = info
 				}
-			}(w)
-		}
-		wg.Wait()
-		for _, sErr := range statErrs {
-			if sErr != nil {
-				return nil, sErr
 			}
+		}(w)
+	}
+	wg.Wait()
+	for _, sErr := range statErrs {
+		if sErr != nil {
+			return nil, sErr
 		}
 	}
 	entries := make([]TreeFileEntry, 0, len(cands))
@@ -409,14 +346,9 @@ func CollectDirTree(root string, skip func(rel string, d fs.DirEntry) (bool, err
 // SHA-256 content hashes in parallel when strict is true (using opts for persistent digest
 // caching or cache bypass) and failing on any read error.
 func WriteTreeFileHashesWithOptions(w io.Writer, entries []TreeFileEntry, strict bool, opts HashOptions) error {
-	sorted := entries
-	if !sort.SliceIsSorted(sorted, func(i, j int) bool { return sorted[i].Rel < sorted[j].Rel }) {
-		sorted = append([]TreeFileEntry(nil), entries...)
-		sort.Slice(sorted, func(i, j int) bool { return sorted[i].Rel < sorted[j].Rel })
-	}
-	WriteUint64(w, uint64(len(sorted)))
+	WriteUint64(w, uint64(len(entries)))
 	if !strict {
-		for _, e := range sorted {
+		for _, e := range entries {
 			WriteFramed(w, []byte(e.Rel))
 			WriteStatStamp(w, e.Info)
 		}
@@ -424,23 +356,19 @@ func WriteTreeFileHashesWithOptions(w io.Writer, entries []TreeFileEntry, strict
 	}
 
 	WriteFramed(w, []byte("LF_STRICT_TREE_V1"))
-	results := make([]Hash256, len(sorted))
-	uncached := make([]int, 0, len(sorted))
+	results := make([]Hash256, len(entries))
+	uncached := make([]int, 0, len(entries))
 	if opts.NoCache {
-		for i := range sorted {
+		for i := range entries {
 			uncached = append(uncached, i)
 		}
 	} else {
-		type memoEntry struct {
-			key strictContentKey
-			sum Hash256
-		}
-		keys := make([]strictContentKey, len(sorted))
-		hasKey := make([]bool, len(sorted))
-		inMemHit := make([]bool, len(sorted))
+		keys := make([]StrictFileStamp, len(entries))
+		hasKey := make([]bool, len(entries))
+		inMemHit := make([]bool, len(entries))
 		strictContentMu.Lock()
-		for i, e := range sorted {
-			if k, ok := strictKeyFromStat(e.Info); ok {
+		for i, e := range entries {
+			if k, ok := StrictStampFromStat(e.Info); ok {
 				keys[i] = k
 				hasKey[i] = true
 				if sum, hit := strictContentCache[k]; hit {
@@ -451,35 +379,25 @@ func WriteTreeFileHashesWithOptions(w io.Writer, entries []TreeFileEntry, strict
 		}
 		strictContentMu.Unlock()
 
-		var promote []memoEntry
-		for i, e := range sorted {
+		for i, e := range entries {
 			if inMemHit[i] {
 				continue
 			}
 			if hasKey[i] && opts.Cache != nil {
-				if cached, cHit := opts.Cache.LookupDigest(filepath.Clean(e.Path), StrictFileStamp(keys[i])); cHit {
+				if cached, cHit := opts.Cache.LookupDigest(filepath.Clean(e.Path), keys[i]); cHit {
 					results[i] = cached
-					promote = append(promote, memoEntry{key: keys[i], sum: cached})
+					putStrictContentCache(keys[i], cached)
 					continue
 				}
 			}
 			uncached = append(uncached, i)
 		}
-		for _, p := range promote {
-			putStrictContentCache(p.key, p.sum)
-		}
 	}
 
 	if len(uncached) > 0 {
-		workers := runtime.NumCPU()
-		if workers > 16 {
-			workers = 16
-		}
-		if workers < 1 || len(uncached) < 32 {
-			workers = 1
-		}
-		if workers > len(uncached) {
-			workers = len(uncached)
+		workers := 1
+		if len(uncached) >= 32 {
+			workers = min(runtime.NumCPU(), 16)
 		}
 		errs := make([]error, len(uncached))
 		var next atomic.Int64
@@ -495,7 +413,7 @@ func WriteTreeFileHashesWithOptions(w io.Writer, entries []TreeFileEntry, strict
 						return
 					}
 					idx := uncached[pos]
-					e := sorted[idx]
+					e := entries[idx]
 					sum, err := hashAndCacheFile(e.Path, e.Info, buf, opts)
 					if err != nil {
 						errs[pos] = fmt.Errorf("strict hash %s: %w", e.Path, err)
@@ -513,7 +431,7 @@ func WriteTreeFileHashesWithOptions(w io.Writer, entries []TreeFileEntry, strict
 		}
 	}
 
-	for i, e := range sorted {
+	for i, e := range entries {
 		WriteFramed(w, []byte(e.Rel))
 		WriteFramed(w, []byte{1})
 		WriteFramed(w, results[i][:])
