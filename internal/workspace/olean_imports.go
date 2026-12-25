@@ -28,6 +28,8 @@ const (
 	oleanMaxImports             = 65536
 	oleanMaxNameDepth           = 64
 	oleanMaxStringBytes         = 4096
+	oleanPageSize               = 32 * 1024
+	oleanMaxPages               = 4
 	maxOleanImportsCacheEntries = 65_536
 )
 
@@ -145,33 +147,43 @@ func readOleanImportsWithStat(path string) ([]string, bool, os.FileInfo, error) 
 		return nil, false, postSt, nil
 	}
 
-	var magic [5]byte
-	if _, err := f.ReadAt(magic[:], 0); err != nil {
-		return nil, false, nil, err
+	page0 := make([]byte, min(fileSize, int64(oleanPageSize)))
+	n, readErr := f.ReadAt(page0, 0)
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return nil, false, nil, readErr
 	}
-	if !bytes.Equal(magic[:], []byte(oleanMagicPrefix)) {
+	if n < len(oleanMagicPrefix) {
+		if readErr == nil {
+			readErr = io.ErrUnexpectedEOF
+		}
+		return nil, false, nil, readErr
+	}
+	if !bytes.Equal(page0[:len(oleanMagicPrefix)], []byte(oleanMagicPrefix)) {
 		postSt, _ := f.Stat()
 		return nil, false, postSt, nil
 	}
 	if fileSize < oleanV2HeaderSize {
 		return nil, false, nil, fmt.Errorf("%w: %s too short (%d bytes)", errUnsupportedOlean, path, fileSize)
 	}
-
-	var hdr [oleanV2HeaderSize]byte
-	if _, err := f.ReadAt(hdr[:], 0); err != nil {
-		return nil, false, nil, err
+	if n < oleanV2HeaderSize {
+		if readErr == nil {
+			readErr = io.ErrUnexpectedEOF
+		}
+		return nil, false, nil, readErr
 	}
-	if hdr[5] != oleanVersion2 {
-		return nil, false, nil, fmt.Errorf("%w: %s has version %d (expected %d)", errUnsupportedOlean, path, hdr[5], oleanVersion2)
+	if page0[5] != oleanVersion2 {
+		return nil, false, nil, fmt.Errorf("%w: %s has version %d (expected %d)", errUnsupportedOlean, path, page0[5], oleanVersion2)
 	}
-	baseAddr := binary.LittleEndian.Uint64(hdr[80:88])
-	rootPtr := binary.LittleEndian.Uint64(hdr[88:96])
+	baseAddr := binary.LittleEndian.Uint64(page0[80:88])
+	rootPtr := binary.LittleEndian.Uint64(page0[88:96])
 
 	r := oleanRegionReader{
 		ra:       f,
 		baseAddr: baseAddr,
 		fileSize: uint64(fileSize),
+		clock:    1,
 	}
+	r.pages[0] = oleanPage{off: 0, data: page0[:n], used: 1}
 	imports, err := r.decodeModuleImports(rootPtr)
 	if err != nil {
 		return nil, false, nil, fmt.Errorf("%w: %s: %v", errUnsupportedOlean, path, err)
@@ -180,13 +192,27 @@ func readOleanImportsWithStat(path string) ([]string, bool, os.FileInfo, error) 
 	return imports, true, postSt, nil
 }
 
+type oleanPage struct {
+	off  int64
+	data []byte
+	used uint64
+}
+
+type oleanNameEntry struct {
+	formatted string
+	height    uint8
+}
+
 type oleanRegionReader struct {
 	ra       io.ReaderAt
 	baseAddr uint64
 	fileSize uint64
+	pages    [oleanMaxPages]oleanPage
+	clock    uint64
+	nameMemo map[uint64]oleanNameEntry
 }
 
-func (r oleanRegionReader) ptrOffset(ptr uint64, need uint64) (int64, error) {
+func (r *oleanRegionReader) ptrOffset(ptr uint64, need uint64) (int64, error) {
 	if ptr&1 != 0 {
 		return 0, errors.New("unexpected scalar pointer")
 	}
@@ -200,131 +226,230 @@ func (r oleanRegionReader) ptrOffset(ptr uint64, need uint64) (int64, error) {
 	return int64(off), nil
 }
 
-func (r oleanRegionReader) readBytesAt(ptr uint64, buf []byte) error {
-	off, err := r.ptrOffset(ptr, uint64(len(buf)))
-	if err != nil {
-		return err
+func (r *oleanRegionReader) loadPage(pageOff int64) (*oleanPage, error) {
+	evict := 0
+	for i := range r.pages {
+		p := &r.pages[i]
+		if len(p.data) > 0 && p.off == pageOff {
+			r.clock++
+			p.used = r.clock
+			return p, nil
+		}
+		if len(p.data) == 0 {
+			evict = i
+		} else if len(r.pages[evict].data) > 0 && p.used < r.pages[evict].used {
+			evict = i
+		}
 	}
-	n, err := r.ra.ReadAt(buf, off)
-	if err != nil && !(err == io.EOF && n == len(buf)) {
-		return err
+	rem := int64(r.fileSize) - pageOff
+	if rem <= 0 {
+		return nil, io.ErrUnexpectedEOF
 	}
-	if n != len(buf) {
-		return io.ErrUnexpectedEOF
+	want := int(min(rem, int64(oleanPageSize)))
+	p := &r.pages[evict]
+	buf := p.data
+	p.data = buf[:0]
+	if cap(buf) < want {
+		buf = make([]byte, want)
+	} else {
+		buf = buf[:want]
+	}
+	n, err := r.ra.ReadAt(buf, pageOff)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	r.clock++
+	p.off = pageOff
+	p.data = buf[:n]
+	p.used = r.clock
+	return p, nil
+}
+
+func (r *oleanRegionReader) readAtOffset(off int64, dst []byte) error {
+	for len(dst) > 0 {
+		pageOff := off &^ (oleanPageSize - 1)
+		p, err := r.loadPage(pageOff)
+		if err != nil {
+			return err
+		}
+		rel := int(off - pageOff)
+		if rel >= len(p.data) {
+			return io.ErrUnexpectedEOF
+		}
+		n := copy(dst, p.data[rel:])
+		dst = dst[n:]
+		off += int64(n)
 	}
 	return nil
 }
 
-func (r oleanRegionReader) readObjHeader(ptr uint64) (numObjs uint8, tag uint8, err error) {
-	var buf [8]byte
-	if err := r.readBytesAt(ptr, buf[:]); err != nil {
+func (r *oleanRegionReader) readObjHeader(ptr uint64) (numObjs uint8, tag uint8, err error) {
+	hdr, err := r.readU64At(ptr, 0)
+	if err != nil {
 		return 0, 0, err
 	}
-	return buf[6], buf[7], nil
+	return uint8(hdr >> 48), uint8(hdr >> 56), nil
 }
 
-func (r oleanRegionReader) readU64At(ptr uint64, delta uint64) (uint64, error) {
+func (r *oleanRegionReader) readU64At(ptr uint64, delta uint64) (uint64, error) {
 	if ptr > ^uint64(0)-delta {
 		return 0, errors.New("pointer arithmetic overflow")
 	}
+	off, err := r.ptrOffset(ptr+delta, 8)
+	if err != nil {
+		return 0, err
+	}
 	var buf [8]byte
-	if err := r.readBytesAt(ptr+delta, buf[:]); err != nil {
+	if err := r.readAtOffset(off, buf[:]); err != nil {
 		return 0, err
 	}
 	return binary.LittleEndian.Uint64(buf[:]), nil
 }
 
-func (r oleanRegionReader) readString(ptr uint64) (string, error) {
+// readStringBytes returns the UTF-8 payload of a lean_string_object. The returned
+// slice may alias a cached page buffer and must be consumed before any further reader calls.
+func (r *oleanRegionReader) readStringBytes(ptr uint64) ([]byte, error) {
 	_, tag, err := r.readObjHeader(ptr)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if tag != oleanTagString {
-		return "", fmt.Errorf("expected string tag %d, got %d", oleanTagString, tag)
+		return nil, fmt.Errorf("expected string tag %d, got %d", oleanTagString, tag)
 	}
 	// lean_string_object: 8-byte header + size (u64) + capacity (u64) + length (u64) + NUL-terminated UTF-8 bytes.
 	sz, err := r.readU64At(ptr, 8)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if sz == 0 || sz > oleanMaxStringBytes {
-		return "", fmt.Errorf("invalid string size %d", sz)
+		return nil, fmt.Errorf("invalid string size %d", sz)
 	}
-	raw := make([]byte, sz-1)
-	if len(raw) == 0 {
-		return "", nil
+	n := sz - 1
+	if n == 0 {
+		return nil, nil
 	}
 	if ptr > ^uint64(0)-32 {
-		return "", errors.New("string payload pointer overflow")
+		return nil, errors.New("string payload pointer overflow")
 	}
-	if err := r.readBytesAt(ptr+32, raw); err != nil {
-		return "", err
-	}
-	return string(raw), nil
-}
-
-func (r oleanRegionReader) readName(ptr uint64, depth int) ([]string, error) {
-	if depth > oleanMaxNameDepth {
-		return nil, errors.New("name depth exceeds limit")
-	}
-	if ptr&1 != 0 {
-		if ptr>>1 == 0 {
-			return nil, nil // Name.anonymous
-		}
-		return nil, fmt.Errorf("unexpected scalar name value %d", ptr>>1)
-	}
-	numObjs, tag, err := r.readObjHeader(ptr)
+	off, err := r.ptrOffset(ptr+32, n)
 	if err != nil {
 		return nil, err
 	}
-	switch tag {
-	case 1: // Name.str (pre : Name) (s : String)
-		if numObjs < 2 {
-			return nil, fmt.Errorf("Name.str expects >=2 obj fields, got %d", numObjs)
-		}
-		pre, err := r.readU64At(ptr, 8)
+	pageOff := off &^ (oleanPageSize - 1)
+	if rel := int(off - pageOff); rel+int(n) <= oleanPageSize {
+		p, err := r.loadPage(pageOff)
 		if err != nil {
 			return nil, err
 		}
-		strPtr, err := r.readU64At(ptr, 16)
-		if err != nil {
-			return nil, err
+		if rel+int(n) > len(p.data) {
+			return nil, io.ErrUnexpectedEOF
 		}
-		prefix, err := r.readName(pre, depth+1)
-		if err != nil {
-			return nil, err
-		}
-		part, err := r.readString(strPtr)
-		if err != nil {
-			return nil, err
-		}
-		return append(prefix, part), nil
-	case 2: // Name.num (pre : Name) (i : Nat)
-		if numObjs < 2 {
-			return nil, fmt.Errorf("Name.num expects >=2 obj fields, got %d", numObjs)
-		}
-		pre, err := r.readU64At(ptr, 8)
-		if err != nil {
-			return nil, err
-		}
-		numPtr, err := r.readU64At(ptr, 16)
-		if err != nil {
-			return nil, err
-		}
-		if numPtr&1 == 0 {
-			return nil, errors.New("non-scalar Name.num component unsupported")
-		}
-		prefix, err := r.readName(pre, depth+1)
-		if err != nil {
-			return nil, err
-		}
-		return append(prefix, strconv.FormatUint(numPtr>>1, 10)), nil
-	default:
-		return nil, fmt.Errorf("unexpected Name tag %d", tag)
+		return p.data[rel : rel+int(n)], nil
 	}
+	raw := make([]byte, n)
+	if err := r.readAtOffset(off, raw); err != nil {
+		return nil, err
+	}
+	return raw, nil
 }
 
-func (r oleanRegionReader) decodeModuleImports(rootPtr uint64) ([]string, error) {
+func joinNameSegment(prefix oleanNameEntry, part []byte) oleanNameEntry {
+	needsFmt := false
+	for _, b := range part {
+		if b == '.' || b <= ' ' || b >= 0x80 {
+			needsFmt = true
+			break
+		}
+	}
+	if prefix.height == 0 {
+		s := string(part)
+		if needsFmt {
+			s = leanlex.FormatModuleSegments([]string{s})
+		}
+		return oleanNameEntry{formatted: s, height: 1}
+	}
+	var b strings.Builder
+	b.Grow(len(prefix.formatted) + 1 + len(part))
+	b.WriteString(prefix.formatted)
+	b.WriteByte('.')
+	if needsFmt {
+		b.WriteString(leanlex.FormatModuleSegments([]string{string(part)}))
+	} else {
+		b.Write(part)
+	}
+	return oleanNameEntry{formatted: b.String(), height: prefix.height + 1}
+}
+
+func (r *oleanRegionReader) readName(ptr uint64, depth int) (oleanNameEntry, error) {
+	if depth > oleanMaxNameDepth {
+		return oleanNameEntry{}, errors.New("name depth exceeds limit")
+	}
+	if ptr&1 != 0 {
+		if ptr>>1 == 0 {
+			return oleanNameEntry{}, nil // Name.anonymous
+		}
+		return oleanNameEntry{}, fmt.Errorf("unexpected scalar name value %d", ptr>>1)
+	}
+	if entry, ok := r.nameMemo[ptr]; ok {
+		if depth+int(entry.height) > oleanMaxNameDepth {
+			return oleanNameEntry{}, errors.New("name depth exceeds limit")
+		}
+		return entry, nil
+	}
+	numObjs, tag, err := r.readObjHeader(ptr)
+	if err != nil {
+		return oleanNameEntry{}, err
+	}
+	var entry oleanNameEntry
+	switch tag {
+	case 1, 2: // Name.str (pre : Name) (s : String) | Name.num (pre : Name) (i : Nat)
+		if numObjs < 2 {
+			kind := "Name.str"
+			if tag == 2 {
+				kind = "Name.num"
+			}
+			return oleanNameEntry{}, fmt.Errorf("%s expects >=2 obj fields, got %d", kind, numObjs)
+		}
+		pre, err := r.readU64At(ptr, 8)
+		if err != nil {
+			return oleanNameEntry{}, err
+		}
+		arg, err := r.readU64At(ptr, 16)
+		if err != nil {
+			return oleanNameEntry{}, err
+		}
+		if tag == 2 && arg&1 == 0 {
+			return oleanNameEntry{}, errors.New("non-scalar Name.num component unsupported")
+		}
+		prefix, err := r.readName(pre, depth+1)
+		if err != nil {
+			return oleanNameEntry{}, err
+		}
+		var part []byte
+		var numBuf [20]byte
+		if tag == 1 {
+			part, err = r.readStringBytes(arg)
+			if err != nil {
+				return oleanNameEntry{}, err
+			}
+		} else {
+			part = strconv.AppendUint(numBuf[:0], arg>>1, 10)
+		}
+		entry = joinNameSegment(prefix, part)
+	default:
+		return oleanNameEntry{}, fmt.Errorf("unexpected Name tag %d", tag)
+	}
+	if r.nameMemo == nil {
+		r.nameMemo = make(map[uint64]oleanNameEntry, 32)
+	}
+	r.nameMemo[ptr] = entry
+	return entry, nil
+}
+
+func (r *oleanRegionReader) decodeModuleImports(rootPtr uint64) ([]string, error) {
 	numObjs, tag, err := r.readObjHeader(rootPtr)
 	if err != nil {
 		return nil, err
@@ -357,10 +482,21 @@ func (r oleanRegionReader) decodeModuleImports(rootPtr uint64) ([]string, error)
 	if arrPtr > ^uint64(0)-24 {
 		return nil, errors.New("import array data pointer overflow")
 	}
-	rawPtrs := make([]byte, sz*8)
-	if err := r.readBytesAt(arrPtr+24, rawPtrs); err != nil {
+	rawOff, err := r.ptrOffset(arrPtr+24, sz*8)
+	if err != nil {
 		return nil, err
 	}
+	var stackPtrs [64 * 8]byte
+	var rawPtrs []byte
+	if sz <= 64 {
+		rawPtrs = stackPtrs[:sz*8]
+	} else {
+		rawPtrs = make([]byte, sz*8)
+	}
+	if err := r.readAtOffset(rawOff, rawPtrs); err != nil {
+		return nil, err
+	}
+	r.nameMemo = make(map[uint64]oleanNameEntry, min(int(sz)*2, 1024))
 	out := make([]string, 0, sz)
 	seen := make(map[string]bool, sz)
 	for i := uint64(0); i < sz; i++ {
@@ -376,17 +512,16 @@ func (r oleanRegionReader) decodeModuleImports(rootPtr uint64) ([]string, error)
 		if err != nil {
 			return nil, err
 		}
-		segs, err := r.readName(modNamePtr, 0)
+		name, err := r.readName(modNamePtr, 0)
 		if err != nil {
 			return nil, err
 		}
-		if len(segs) == 0 {
+		if name.height == 0 {
 			continue
 		}
-		modName := leanlex.FormatModuleSegments(segs)
-		if !seen[modName] {
-			seen[modName] = true
-			out = append(out, modName)
+		if !seen[name.formatted] {
+			seen[name.formatted] = true
+			out = append(out, name.formatted)
 		}
 	}
 	return out, nil

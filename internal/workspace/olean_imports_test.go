@@ -1,14 +1,21 @@
 package workspace
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/orbitingflea/lean-fast/internal/fsutil"
 	"github.com/orbitingflea/lean-fast/internal/toolchain"
@@ -567,4 +574,450 @@ func TestPersistentOleanImportsCacheWaveBatchAndBypass(t *testing.T) {
 	if raceCache.oleanStores != 0 {
 		t.Fatalf("TOCTOU overwrite must NOT be cached in OleanImportsCache, got stores=%d", raceCache.oleanStores)
 	}
+}
+
+type testOleanBuilder struct {
+	baseAddr uint64
+	buf      []byte
+	strings  map[string]uint64
+	names    map[string]uint64
+}
+
+func newTestOleanBuilder(baseAddr uint64) *testOleanBuilder {
+	b := &testOleanBuilder{
+		baseAddr: baseAddr,
+		buf:      make([]byte, oleanV2HeaderSize),
+		strings:  make(map[string]uint64),
+		names:    make(map[string]uint64),
+	}
+	copy(b.buf[0:5], oleanMagicPrefix)
+	b.buf[5] = oleanVersion2
+	binary.LittleEndian.PutUint64(b.buf[80:88], baseAddr)
+	return b
+}
+
+func (b *testOleanBuilder) align8() {
+	for len(b.buf)%8 != 0 {
+		b.buf = append(b.buf, 0)
+	}
+}
+
+func (b *testOleanBuilder) padTo(offset int) {
+	if len(b.buf) < offset {
+		b.buf = append(b.buf, make([]byte, offset-len(b.buf))...)
+	}
+}
+
+func (b *testOleanBuilder) addString(s string) uint64 {
+	if ptr, ok := b.strings[s]; ok {
+		return ptr
+	}
+	b.align8()
+	ptr := b.baseAddr + uint64(len(b.buf))
+	var hdr [32]byte
+	hdr[7] = oleanTagString
+	sz := uint64(len(s) + 1)
+	binary.LittleEndian.PutUint64(hdr[8:16], sz)
+	binary.LittleEndian.PutUint64(hdr[16:24], sz)
+	binary.LittleEndian.PutUint64(hdr[24:32], uint64(utf8.RuneCountInString(s)))
+	b.buf = append(b.buf, hdr[:]...)
+	b.buf = append(b.buf, s...)
+	b.buf = append(b.buf, 0)
+	b.align8()
+	b.strings[s] = ptr
+	return ptr
+}
+
+func (b *testOleanBuilder) addNameStr(pre uint64, s string) uint64 {
+	strPtr := b.addString(s)
+	b.align8()
+	ptr := b.baseAddr + uint64(len(b.buf))
+	var obj [24]byte
+	obj[6] = 2
+	obj[7] = 1
+	binary.LittleEndian.PutUint64(obj[8:16], pre)
+	binary.LittleEndian.PutUint64(obj[16:24], strPtr)
+	b.buf = append(b.buf, obj[:]...)
+	return ptr
+}
+
+func (b *testOleanBuilder) addNameNum(pre uint64, n uint64) uint64 {
+	b.align8()
+	ptr := b.baseAddr + uint64(len(b.buf))
+	var obj [24]byte
+	obj[6] = 2
+	obj[7] = 2
+	binary.LittleEndian.PutUint64(obj[8:16], pre)
+	binary.LittleEndian.PutUint64(obj[16:24], (n<<1)|1)
+	b.buf = append(b.buf, obj[:]...)
+	return ptr
+}
+
+func (b *testOleanBuilder) addName(segs []string) uint64 {
+	if len(segs) == 0 {
+		return 1
+	}
+	key := strings.Join(segs, "\x00")
+	if ptr, ok := b.names[key]; ok {
+		return ptr
+	}
+	ptr := b.addNameStr(b.addName(segs[:len(segs)-1]), segs[len(segs)-1])
+	b.names[key] = ptr
+	return ptr
+}
+
+func (b *testOleanBuilder) addImport(namePtr uint64) uint64 {
+	b.align8()
+	ptr := b.baseAddr + uint64(len(b.buf))
+	var obj [16]byte
+	obj[6] = 1
+	obj[7] = 0
+	binary.LittleEndian.PutUint64(obj[8:16], namePtr)
+	b.buf = append(b.buf, obj[:]...)
+	return ptr
+}
+
+func (b *testOleanBuilder) finishWithImports(impPtrs []uint64, padMiddle int) []byte {
+	b.align8()
+	arrPtr := b.baseAddr + uint64(len(b.buf))
+	var arrHdr [24]byte
+	arrHdr[7] = oleanTagArray
+	binary.LittleEndian.PutUint64(arrHdr[8:16], uint64(len(impPtrs)))
+	binary.LittleEndian.PutUint64(arrHdr[16:24], uint64(len(impPtrs)))
+	b.buf = append(b.buf, arrHdr[:]...)
+	for _, p := range impPtrs {
+		var u [8]byte
+		binary.LittleEndian.PutUint64(u[:], p)
+		b.buf = append(b.buf, u[:]...)
+	}
+	if padMiddle > 0 {
+		b.buf = append(b.buf, make([]byte, padMiddle)...)
+	}
+	b.align8()
+	rootPtr := b.baseAddr + uint64(len(b.buf))
+	var mod [16]byte
+	mod[6] = 1
+	mod[7] = 0
+	binary.LittleEndian.PutUint64(mod[8:16], arrPtr)
+	b.buf = append(b.buf, mod[:]...)
+	binary.LittleEndian.PutUint64(b.buf[88:96], rootPtr)
+	return b.buf
+}
+
+type countingReaderAt struct {
+	ra    io.ReaderAt
+	calls int
+	errAt map[int64]error
+}
+
+func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	c.calls++
+	if err, ok := c.errAt[off]; ok {
+		return 0, err
+	}
+	return c.ra.ReadAt(p, off)
+}
+
+func TestReadOleanImportsSyntheticFeaturesAndFormatting(t *testing.T) {
+	b := newTestOleanBuilder(0x10000000)
+	nShared := b.addName([]string{"Mathlib", "Algebra"})
+	n1 := b.addNameStr(nShared, "Basic")
+	n2 := b.addNameStr(nShared, "Defs")
+	nNum := b.addNameNum(nShared, 42)
+	nRootNum := b.addNameNum(1, 7)
+	nGuillemet := b.addName([]string{"Foo.Bar", "Baz Qux", "Uni\u00a0Space"})
+	nEmptySeg := b.addNameStr(1, "")
+	nEmptyPre := b.addNameStr(nEmptySeg, "Tail")
+
+	data := b.finishWithImports([]uint64{
+		b.addImport(n1),
+		b.addImport(n2),
+		b.addImport(n1),         // duplicate ptr should deduplicate
+		b.addImport(1),          // Name.anonymous should be skipped
+		b.addImport(nNum),       // Name.num with prefix
+		b.addImport(nRootNum),   // Name.num at root
+		b.addImport(nGuillemet), // dot, ASCII space, Unicode NBSP
+		b.addImport(nEmptySeg),  // single empty segment
+		b.addImport(nEmptyPre),  // empty prefix + non-empty child
+	}, 0)
+
+	p := filepath.Join(t.TempDir(), "Features.olean")
+	if err := os.WriteFile(p, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	imps, isV2, postSt, err := readOleanImportsWithStat(p)
+	if err != nil || !isV2 || postSt == nil {
+		t.Fatalf("readOleanImportsWithStat = (%v, %v, %v, %v)", imps, isV2, postSt, err)
+	}
+	want := []string{
+		"Mathlib.Algebra.Basic",
+		"Mathlib.Algebra.Defs",
+		"Mathlib.Algebra.42",
+		"7",
+		"«Foo.Bar».«Baz Qux».«Uni\u00a0Space»",
+		"",
+		".Tail",
+	}
+	if !slices.Equal(imps, want) {
+		t.Fatalf("got imports %q, want %q", imps, want)
+	}
+}
+
+func TestReadOleanImportsNameDepthLimitAndCycles(t *testing.T) {
+	makeChain := func(b *testOleanBuilder, pre uint64, count int, pfx string) uint64 {
+		cur := pre
+		for i := 0; i < count; i++ {
+			cur = b.addNameStr(cur, fmt.Sprintf("%s%d", pfx, i))
+		}
+		return cur
+	}
+
+	t.Run("depth_64_accepted", func(t *testing.T) {
+		b := newTestOleanBuilder(0x10000000)
+		n64 := makeChain(b, 1, oleanMaxNameDepth, "S")
+		data := b.finishWithImports([]uint64{b.addImport(n64)}, 0)
+		p := filepath.Join(t.TempDir(), "D64.olean")
+		if err := os.WriteFile(p, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		imps, ok, err := readOleanImports(p)
+		if err != nil || !ok || len(imps) != 1 {
+			t.Fatalf("depth 64 failed: (%v, %v, %v)", imps, ok, err)
+		}
+		if got := strings.Count(imps[0], ".") + 1; got != oleanMaxNameDepth {
+			t.Fatalf("got %d segments, want %d", got, oleanMaxNameDepth)
+		}
+	})
+
+	t.Run("depth_65_rejected", func(t *testing.T) {
+		b := newTestOleanBuilder(0x10000000)
+		n65 := makeChain(b, 1, oleanMaxNameDepth+1, "S")
+		data := b.finishWithImports([]uint64{b.addImport(n65)}, 0)
+		p := filepath.Join(t.TempDir(), "D65.olean")
+		if err := os.WriteFile(p, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, err := readOleanImports(p); err == nil || ok || !strings.Contains(err.Error(), "name depth exceeds limit") {
+			t.Fatalf("depth 65 got (ok=%v, err=%v), want depth limit error", ok, err)
+		}
+	})
+
+	t.Run("memoized_depth_64_prefix_rejects_depth_65_child", func(t *testing.T) {
+		b := newTestOleanBuilder(0x10000000)
+		n64 := makeChain(b, 1, oleanMaxNameDepth, "P")
+		n65 := b.addNameStr(n64, "Overflow")
+		data := b.finishWithImports([]uint64{b.addImport(n64), b.addImport(n65)}, 0)
+		p := filepath.Join(t.TempDir(), "MemoD65.olean")
+		if err := os.WriteFile(p, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, err := readOleanImports(p); err == nil || ok || !strings.Contains(err.Error(), "name depth exceeds limit") {
+			t.Fatalf("memoized depth 65 got (ok=%v, err=%v), want depth limit error", ok, err)
+		}
+	})
+
+	t.Run("shared_prefix_32_accepts_64_rejects_65", func(t *testing.T) {
+		b := newTestOleanBuilder(0x10000000)
+		p32 := makeChain(b, 1, 32, "Base")
+		ok64 := makeChain(b, p32, 32, "Ok")
+		dataOK := b.finishWithImports([]uint64{b.addImport(p32), b.addImport(ok64)}, 0)
+		pOK := filepath.Join(t.TempDir(), "Shared64.olean")
+		if err := os.WriteFile(pOK, dataOK, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if imps, ok, err := readOleanImports(pOK); err != nil || !ok || len(imps) != 2 {
+			t.Fatalf("shared depth 64 got (%v, %v, %v)", imps, ok, err)
+		}
+
+		b2 := newTestOleanBuilder(0x10000000)
+		p32b := makeChain(b2, 1, 32, "Base")
+		bad65 := makeChain(b2, p32b, 33, "Bad")
+		dataBad := b2.finishWithImports([]uint64{b2.addImport(p32b), b2.addImport(bad65)}, 0)
+		pBad := filepath.Join(t.TempDir(), "Shared65.olean")
+		if err := os.WriteFile(pBad, dataBad, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, err := readOleanImports(pBad); err == nil || ok || !strings.Contains(err.Error(), "name depth exceeds limit") {
+			t.Fatalf("shared depth 65 got (ok=%v, err=%v), want depth limit error", ok, err)
+		}
+	})
+
+	t.Run("self_and_two_node_cycles_rejected", func(t *testing.T) {
+		for _, twoNode := range []bool{false, true} {
+			b := newTestOleanBuilder(0x10000000)
+			strPtr := b.addString("Loop")
+			b.align8()
+			off1 := len(b.buf)
+			ptr1 := b.baseAddr + uint64(off1)
+			var obj1 [24]byte
+			obj1[6] = 2
+			obj1[7] = 1
+			binary.LittleEndian.PutUint64(obj1[8:16], ptr1)
+			binary.LittleEndian.PutUint64(obj1[16:24], strPtr)
+			b.buf = append(b.buf, obj1[:]...)
+			if twoNode {
+				ptr2 := b.baseAddr + uint64(len(b.buf))
+				var obj2 [24]byte
+				obj2[6] = 2
+				obj2[7] = 1
+				binary.LittleEndian.PutUint64(obj2[8:16], ptr1)
+				binary.LittleEndian.PutUint64(obj2[16:24], strPtr)
+				b.buf = append(b.buf, obj2[:]...)
+				binary.LittleEndian.PutUint64(b.buf[off1+8:off1+16], ptr2)
+			}
+			data := b.finishWithImports([]uint64{b.addImport(ptr1)}, 0)
+			p := filepath.Join(t.TempDir(), fmt.Sprintf("Cycle_%v.olean", twoNode))
+			if err := os.WriteFile(p, data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok, err := readOleanImports(p); err == nil || ok || !strings.Contains(err.Error(), "name depth exceeds limit") {
+				t.Fatalf("cycle(twoNode=%v) got (ok=%v, err=%v), want depth limit error", twoNode, ok, err)
+			}
+		}
+	})
+}
+
+func TestOleanRegionReaderBoundarySpanningEvictionAndBoundedReads(t *testing.T) {
+	t.Run("boundary_spanning_objects_and_lru_eviction", func(t *testing.T) {
+		b := newTestOleanBuilder(0x20000000)
+		// String crossing page 0 -> page 1 (oleanPageSize).
+		b.padTo(oleanPageSize - 40)
+		longSeg := strings.Repeat("Boundary", 12) // 96 bytes, crosses oleanPageSize
+		strPtr := b.addString(longSeg)
+
+		// Name.str crossing page 1 -> page 2 (2*oleanPageSize): header before boundary, pre/strPtr across boundary.
+		prePtr := b.addName([]string{"Pkg", "Cross"})
+		b.padTo(2*oleanPageSize - 12)
+		crossNamePtr := b.baseAddr + uint64(len(b.buf))
+		var nameObj [24]byte
+		nameObj[6] = 2
+		nameObj[7] = 1
+		binary.LittleEndian.PutUint64(nameObj[8:16], prePtr)
+		binary.LittleEndian.PutUint64(nameObj[16:24], strPtr)
+		b.buf = append(b.buf, nameObj[:]...)
+
+		// Spread additional imports across 6 distinct pages to force LRU evictions (> oleanMaxPages).
+		impPtrs := []uint64{b.addImport(crossNamePtr)}
+		want := []string{"Pkg.Cross." + longSeg}
+		for pg := 3; pg <= 6; pg++ {
+			b.padTo(pg*oleanPageSize + 64)
+			mod := fmt.Sprintf("ModPage%d", pg)
+			impPtrs = append(impPtrs, b.addImport(b.addNameStr(prePtr, mod)))
+			want = append(want, "Pkg.Cross."+mod)
+		}
+		// Place Import array straddling page 6 -> page 7.
+		b.padTo(7*oleanPageSize - 32)
+		arrPtr := b.baseAddr + uint64(len(b.buf))
+		var arrHdr [24]byte
+		arrHdr[7] = oleanTagArray
+		binary.LittleEndian.PutUint64(arrHdr[8:16], uint64(len(impPtrs)))
+		binary.LittleEndian.PutUint64(arrHdr[16:24], uint64(len(impPtrs)))
+		b.buf = append(b.buf, arrHdr[:]...)
+		for _, p := range impPtrs {
+			var u [8]byte
+			binary.LittleEndian.PutUint64(u[:], p)
+			b.buf = append(b.buf, u[:]...)
+		}
+		rootPtr := b.baseAddr + uint64(len(b.buf))
+		var mod [16]byte
+		mod[6] = 1
+		mod[7] = 0
+		binary.LittleEndian.PutUint64(mod[8:16], arrPtr)
+		b.buf = append(b.buf, mod[:]...)
+		binary.LittleEndian.PutUint64(b.buf[88:96], rootPtr)
+
+		p := filepath.Join(t.TempDir(), "Boundary.olean")
+		if err := os.WriteFile(p, b.buf, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		got, isV2, err := readOleanImports(p)
+		if err != nil || !isV2 {
+			t.Fatalf("readOleanImports(Boundary) = (%v, %v, %v)", got, isV2, err)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("padded_multi_mib_uses_two_reads", func(t *testing.T) {
+		b := newTestOleanBuilder(0x10000000)
+		var impPtrs []uint64
+		for i := 0; i < 80; i++ {
+			impPtrs = append(impPtrs, b.addImport(b.addName([]string{"Mathlib", "Algebra", fmt.Sprintf("M%d", i)})))
+		}
+		data := b.finishWithImports(impPtrs, 4*1024*1024)
+		baseAddr := binary.LittleEndian.Uint64(data[80:88])
+		rootPtr := binary.LittleEndian.Uint64(data[88:96])
+
+		cnt := &countingReaderAt{ra: bytes.NewReader(data)}
+		r := oleanRegionReader{
+			ra:       cnt,
+			baseAddr: baseAddr,
+			fileSize: uint64(len(data)),
+		}
+		got, err := r.decodeModuleImports(rootPtr)
+		if err != nil || len(got) != 80 {
+			t.Fatalf("decodeModuleImports = (len=%d, err=%v)", len(got), err)
+		}
+		if cnt.calls != 2 {
+			t.Fatalf("expected 2 page ReadAt calls for 4 MiB padded olean, got %d", cnt.calls)
+		}
+	})
+}
+
+func TestOleanRegionReaderShrunkAndErrorHandling(t *testing.T) {
+	t.Run("shrunk_file_returns_unexpected_eof", func(t *testing.T) {
+		b := newTestOleanBuilder(0x10000000)
+		data := b.finishWithImports([]uint64{b.addImport(b.addName([]string{"A", "B"}))}, 0)
+		baseAddr := binary.LittleEndian.Uint64(data[80:88])
+		rootPtr := binary.LittleEndian.Uint64(data[88:96])
+
+		// Simulate file shrinking after f.Stat() reported full size.
+		r := oleanRegionReader{
+			ra:       bytes.NewReader(data[:oleanV2HeaderSize+8]),
+			baseAddr: baseAddr,
+			fileSize: uint64(len(data)),
+		}
+		if _, err := r.decodeModuleImports(rootPtr); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("shrunk file got err=%v, want io.ErrUnexpectedEOF", err)
+		}
+	})
+
+	t.Run("io_error_propagates", func(t *testing.T) {
+		b := newTestOleanBuilder(0x10000000)
+		data := b.finishWithImports([]uint64{b.addImport(b.addName([]string{"A"}))}, 0)
+		baseAddr := binary.LittleEndian.Uint64(data[80:88])
+		rootPtr := binary.LittleEndian.Uint64(data[88:96])
+		sentinel := errors.New("simulated EIO")
+		cnt := &countingReaderAt{
+			ra:    bytes.NewReader(data),
+			errAt: map[int64]error{0: sentinel},
+		}
+		r := oleanRegionReader{
+			ra:       cnt,
+			baseAddr: baseAddr,
+			fileSize: uint64(len(data)),
+		}
+		if _, err := r.decodeModuleImports(rootPtr); !errors.Is(err, sentinel) {
+			t.Fatalf("io error got err=%v, want %v", err, sentinel)
+		}
+	})
+
+	t.Run("short_and_large_non_olean_files", func(t *testing.T) {
+		dir := t.TempDir()
+		for name, content := range map[string][]byte{
+			"empty":     nil,
+			"four":      []byte("olea"),
+			"large_non": append([]byte("not-olean"), make([]byte, oleanPageSize+1024)...),
+		} {
+			p := filepath.Join(dir, name)
+			if err := os.WriteFile(p, content, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			imps, ok, st, err := readOleanImportsWithStat(p)
+			if err != nil || ok || len(imps) != 0 || st == nil {
+				t.Fatalf("%s: got (%v, %v, %v, %v), want (nil, false, non-nil, nil)", name, imps, ok, st, err)
+			}
+		}
+	})
 }
