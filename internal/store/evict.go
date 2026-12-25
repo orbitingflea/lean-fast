@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,7 +56,10 @@ type lruCandidate struct {
 	createdUnix  int64
 }
 
-const evictionFlushBatchLimit = 32
+const (
+	evictionFlushBatchLimit  = 32
+	fileStampEvictBatchLimit = 512
+)
 
 // EnforceBudget enforces an upper disk budget on live cache bytes (cache.sqlite,
 // -wal, -shm, and <cacheDir>/modules/, deduplicated by inode). Live worktree
@@ -162,6 +166,38 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 		if cerr := ctx.Err(); cerr != nil {
 			loopErr = cerr
 			break
+		}
+
+		oldestStampUnix, hasStamp, serr := s.oldestFileStampUnix(ctx)
+		if serr != nil {
+			loopErr = serr
+			break
+		}
+		if hasStamp {
+			oldestCandUnix, hasCand, cerr := s.oldestCandidateUnix(ctx)
+			if cerr != nil {
+				loopErr = cerr
+				break
+			}
+			if !hasCand || oldestStampUnix <= oldestCandUnix {
+				cutoff := int64(math.MaxInt64)
+				if hasCand {
+					cutoff = oldestCandUnix
+				}
+				deleted, derr := s.evictFileStampsBatch(ctx, cutoff, fileStampEvictBatchLimit)
+				if derr != nil {
+					loopErr = derr
+					break
+				}
+				if deleted > 0 {
+					pendingDeletes += deleted
+					if ferr := flushAndMeasure(); ferr != nil {
+						loopErr = ferr
+						break
+					}
+					continue
+				}
+			}
 		}
 
 		step, ok, serr := s.evictOldestCandidateTx(ctx, nowUnix)
@@ -366,6 +402,58 @@ SELECT kind, key, rel_dir, byte_size, last_used_unix, created_unix FROM (
 ORDER BY last_used_unix ASC, created_unix ASC, key ASC, kind ASC
 LIMIT 1
 `
+
+func (s *Store) oldestFileStampUnix(ctx context.Context) (int64, bool, error) {
+	var ts int64
+	err := s.writeDB.QueryRowContext(ctx,
+		`SELECT updated_unix FROM file_stamps ORDER BY updated_unix ASC, path ASC LIMIT 1`,
+	).Scan(&ts)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return ts, true, nil
+}
+
+func (s *Store) oldestCandidateUnix(ctx context.Context) (int64, bool, error) {
+	var ts sql.NullInt64
+	err := s.writeDB.QueryRowContext(ctx, `
+		SELECT MIN(ts) FROM (
+			SELECT MIN(last_used_unix) AS ts FROM modules
+			UNION ALL
+			SELECT MIN(last_used_unix) AS ts FROM proofs
+		)
+	`).Scan(&ts)
+	if err != nil {
+		return 0, false, err
+	}
+	if !ts.Valid {
+		return 0, false, nil
+	}
+	return ts.Int64, true, nil
+}
+
+func (s *Store) evictFileStampsBatch(ctx context.Context, maxUpdatedUnix int64, limit int) (int, error) {
+	res, err := s.writeDB.ExecContext(ctx, `
+		DELETE FROM file_stamps
+		WHERE path IN (
+			SELECT path FROM file_stamps
+			WHERE updated_unix <= ?
+			ORDER BY updated_unix ASC, path ASC
+			LIMIT ?
+		)
+	`, maxUpdatedUnix, limit)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return int(n), nil
+}
 
 // reclaimFreelistAndWAL runs bounded PRAGMA incremental_vacuum(N) batches until
 // all reclaimable freelist pages are released, then checkpoints and truncates WAL.
@@ -597,7 +685,7 @@ func (s *Store) cleanFootprintBytes() (int64, error) {
 		s.worktreesDir,
 	}
 	seen := make(map[string]struct{})
-	if err := collectOrphanTemps(s.cacheDir, nil, seen, time.Time{}, 0, &paths); err != nil {
+	if err := collectOrphanTemps(s.cacheDir, nil, seen, time.Time{}, 0, false, &paths); err != nil {
 		return 0, err
 	}
 	return ComputeAllocBytes(paths...)
