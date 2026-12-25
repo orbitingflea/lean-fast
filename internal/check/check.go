@@ -525,8 +525,9 @@ func (r *checkRun) runWave(ctx context.Context, wave int, rip *rippleState, prog
 		return false
 	}
 
+	shouldRipple := !r.req.CheckAll && !r.req.SkipReverseDeps && !r.vin.isStdin
 	var preBaseline map[string]workspace.ModuleBaseline
-	if !r.vin.isStdin {
+	if shouldRipple {
 		preBaseline = rip.baselines.Load(plan.Layout)
 	}
 	r.flushStamps(ctx, prog)
@@ -539,7 +540,6 @@ func (r *checkRun) runWave(ctx context.Context, wave int, rip *rippleState, prog
 		prog.fail(waveFail)
 		return false
 	}
-	shouldRipple := !r.req.CheckAll && !r.req.SkipReverseDeps && !r.vin.isStdin
 	if !prog.allOK || !shouldRipple || len(waveResolved) == 0 {
 		return false
 	}

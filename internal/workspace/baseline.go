@@ -2,6 +2,8 @@ package workspace
 
 import (
 	"encoding/json"
+	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -28,49 +30,143 @@ func (b ModuleBaseline) effectivePrivateExportHash() string {
 	return b.OleanExportHash
 }
 
+type cachedBaselineFile struct {
+	stamp fsutil.StrictFileStamp
+	data  map[string]ModuleBaseline
+}
+
 // BaselineStore persists per-worktree `last_hashes.json` baselines. It is not
 // safe for concurrent use; each Check call owns one and uses it serially.
-type BaselineStore struct{}
+type BaselineStore struct {
+	files map[string]cachedBaselineFile
+}
 
 // NewBaselineStore initializes a BaselineStore.
 func NewBaselineStore() *BaselineStore {
 	return &BaselineStore{}
 }
 
-func (b *BaselineStore) readFile(overlayRootDir string) map[string]ModuleBaseline {
-	if overlayRootDir == "" {
-		return nil
+func (b *BaselineStore) putCache(p string, stamp fsutil.StrictFileStamp, data map[string]ModuleBaseline) {
+	if b.files == nil {
+		b.files = make(map[string]cachedBaselineFile, 2)
 	}
-	raw, err := os.ReadFile(filepath.Join(overlayRootDir, "last_hashes.json"))
+	b.files[p] = cachedBaselineFile{stamp: stamp, data: data}
+}
+
+func (b *BaselineStore) readPath(p string) (map[string]ModuleBaseline, bool) {
+	st, err := os.Stat(p)
 	if err != nil {
-		return nil
+		delete(b.files, p)
+		return nil, false
 	}
+	stamp, hasStamp := fsutil.StrictStampFromStat(st)
+	if hasStamp {
+		if entry, ok := b.files[p]; ok && entry.stamp == stamp {
+			return entry.data, true
+		}
+	}
+	delete(b.files, p)
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, false
+	}
+	raw, readErr := io.ReadAll(f)
+	fdSt, fdErr := f.Stat()
+	_ = f.Close()
 	var m map[string]ModuleBaseline
-	if json.Unmarshal(raw, &m) != nil {
-		return nil
+	if readErr != nil || json.Unmarshal(raw, &m) != nil || m == nil {
+		return nil, false
 	}
-	return m
+	if hasStamp && fdErr == nil {
+		fdStamp, fdOK := fsutil.StrictStampFromStat(fdSt)
+		if postSt, sErr := os.Stat(p); fdOK && fdStamp == stamp && sErr == nil {
+			if postStamp, postOK := fsutil.StrictStampFromStat(postSt); postOK && postStamp == stamp {
+				b.putCache(p, stamp, m)
+			}
+		}
+	}
+	return m, true
 }
 
 // Load merges the donor worktree baseline (if compatible) with the current worktree's baseline.
 func (b *BaselineStore) Load(layout *ProjectLayout) map[string]ModuleBaseline {
-	out := make(map[string]ModuleBaseline)
 	if layout == nil {
-		return out
+		return make(map[string]ModuleBaseline)
 	}
 	wtRootDir := string(layout.OverlayRoot)
+	var donor, wt map[string]ModuleBaseline
 	if layout.DonorOverlayLib != "" {
-		donorRootDir := filepath.Dir(filepath.Dir(string(layout.DonorOverlayLib)))
-		if donorRootDir != "" && donorRootDir != wtRootDir {
-			for k, v := range b.readFile(donorRootDir) {
-				out[k] = v
-			}
+		if donorRootDir := filepath.Dir(filepath.Dir(string(layout.DonorOverlayLib))); donorRootDir != "" && donorRootDir != wtRootDir {
+			donor, _ = b.readPath(filepath.Join(donorRootDir, "last_hashes.json"))
 		}
 	}
-	for k, v := range b.readFile(wtRootDir) {
-		out[k] = v
+	if wtRootDir != "" {
+		wt, _ = b.readPath(filepath.Join(wtRootDir, "last_hashes.json"))
 	}
+	out := make(map[string]ModuleBaseline, max(len(donor), len(wt)))
+	maps.Copy(out, donor)
+	maps.Copy(out, wt)
 	return out
+}
+
+func moduleBaselineEqual(a, b ModuleBaseline) bool {
+	return a.OleanExportHash == b.OleanExportHash &&
+		a.PrivateExportHash == b.PrivateExportHash &&
+		a.AxiomDigest == b.AxiomDigest &&
+		maps.Equal(a.PrivateExportDeps, b.PrivateExportDeps) &&
+		maps.Equal(a.UpstreamExportHashes, b.UpstreamExportHashes) &&
+		maps.Equal(a.UpstreamAxiomDigests, b.UpstreamAxiomDigests)
+}
+
+func baselineMatches(prev ModuleBaseline, pm *PlannedModule, res ResolvedModuleArtifact, resolved map[string]ResolvedModuleArtifact, inspectsAxioms bool) bool {
+	if prev.OleanExportHash != res.OleanExportHash || prev.PrivateExportHash != res.effectivePrivateExportHash() || prev.AxiomDigest != res.AxiomDigest {
+		return false
+	}
+	privCount, expCount := 0, 0
+	matchExp := func(d string) bool {
+		if dr, ok := resolved[d]; ok {
+			if h := EffectiveUpstreamExportHash(pm, d, dr); h != "" {
+				expCount++
+				return prev.UpstreamExportHashes[d] == h
+			}
+		}
+		return true
+	}
+	for d, isPriv := range pm.PrivateExportDeps {
+		if isPriv {
+			if !prev.PrivateExportDeps[d] || !matchExp(d) {
+				return false
+			}
+			privCount++
+		}
+	}
+	if len(prev.PrivateExportDeps) != privCount {
+		return false
+	}
+	for i, d := range pm.LocalDeps {
+		if (i > 0 && d <= pm.LocalDeps[i-1]) || (!pm.PrivateExportDeps[d] && !matchExp(d)) {
+			return false
+		}
+	}
+	if len(prev.UpstreamExportHashes) != expCount {
+		return false
+	}
+	if !inspectsAxioms {
+		return len(prev.UpstreamAxiomDigests) == 0
+	}
+	axCount := 0
+	for i, td := range pm.TransitiveDeps {
+		if i > 0 && td <= pm.TransitiveDeps[i-1] {
+			return false
+		}
+		if r, ok := resolved[td]; ok && r.AxiomDigest != "" {
+			if prev.UpstreamAxiomDigests[td] != r.AxiomDigest {
+				return false
+			}
+			axCount++
+		}
+	}
+	return len(prev.UpstreamAxiomDigests) == axCount
 }
 
 // Update persists updated baseline hashes for every module in okMods checked during a wave.
@@ -88,11 +184,11 @@ func (b *BaselineStore) Update(
 		return
 	}
 	p := filepath.Join(wtRootDir, "last_hashes.json")
-	existing := make(map[string]ModuleBaseline)
-	if raw, err := os.ReadFile(p); err == nil {
-		_ = json.Unmarshal(raw, &existing)
+	existing, existed := b.readPath(p)
+	if !existed {
+		existing = make(map[string]ModuleBaseline)
 	}
-	changed := false
+	dirty := false
 	for _, lvl := range plan.Levels {
 		for _, pm := range lvl {
 			if !okMods[pm.Module] {
@@ -102,36 +198,42 @@ func (b *BaselineStore) Update(
 			if !ok {
 				continue
 			}
+			inspectsAxioms := pm.InspectsAxioms || (!pm.HasAnalysis && leanlex.AnalyzeSource(pm.Source).InspectsAxioms)
+			prev, hasPrev := existing[pm.Module]
+			if existed && hasPrev && baselineMatches(prev, &pm, res, resolved, inspectsAxioms) {
+				continue
+			}
 			var upExp map[string]string
 			var privDeps map[string]bool
-			expDeps := make(map[string]bool, len(pm.LocalDeps)+len(pm.PrivateExportDeps))
+			addUpExp := func(d string) {
+				if dr, ok := resolved[d]; ok {
+					if h := EffectiveUpstreamExportHash(&pm, d, dr); h != "" {
+						if upExp == nil {
+							upExp = make(map[string]string, len(pm.LocalDeps)+len(pm.PrivateExportDeps))
+						}
+						upExp[d] = h
+					}
+				}
+			}
 			for _, d := range pm.LocalDeps {
-				expDeps[d] = true
+				addUpExp(d)
 			}
 			for d, isPriv := range pm.PrivateExportDeps {
 				if isPriv {
-					expDeps[d] = true
 					if privDeps == nil {
 						privDeps = make(map[string]bool, len(pm.PrivateExportDeps))
 					}
 					privDeps[d] = true
-				}
-			}
-			if len(expDeps) > 0 {
-				upExp = make(map[string]string, len(expDeps))
-				for d := range expDeps {
-					if dr, ok := resolved[d]; ok {
-						if h := EffectiveUpstreamExportHash(&pm, d, dr); h != "" {
-							upExp[d] = h
-						}
+					if _, seen := upExp[d]; !seen {
+						addUpExp(d)
 					}
 				}
 			}
 			var upAx map[string]string
-			if pm.InspectsAxioms || (!pm.HasAnalysis && leanlex.AnalyzeSource(pm.Source).InspectsAxioms) {
+			if inspectsAxioms {
 				upAx = BuildUpstreamAxiomDigests(pm.TransitiveDeps, resolved)
 			}
-			existing[pm.Module] = ModuleBaseline{
+			next := ModuleBaseline{
 				OleanExportHash:      res.OleanExportHash,
 				PrivateExportHash:    res.effectivePrivateExportHash(),
 				AxiomDigest:          res.AxiomDigest,
@@ -139,13 +241,27 @@ func (b *BaselineStore) Update(
 				UpstreamExportHashes: upExp,
 				UpstreamAxiomDigests: upAx,
 			}
-			changed = true
+			if existed && hasPrev && moduleBaselineEqual(prev, next) {
+				continue
+			}
+			if !dirty {
+				delete(b.files, p)
+				dirty = true
+			}
+			existing[pm.Module] = next
 		}
 	}
-	if !changed {
+	if !dirty {
 		return
 	}
-	_ = fsutil.WriteJSONAtomic(p, existing)
+	if err := fsutil.WriteJSONAtomic(p, existing); err != nil {
+		return
+	}
+	if st, err := os.Stat(p); err == nil {
+		if stamp, ok := fsutil.StrictStampFromStat(st); ok {
+			b.putCache(p, stamp, existing)
+		}
+	}
 }
 
 // BuildUpstreamAxiomDigests builds a snapshot map of transitive dependency axiom digests.
