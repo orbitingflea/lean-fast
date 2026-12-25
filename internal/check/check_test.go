@@ -1658,6 +1658,86 @@ func TestRippleSkipReverseDepsAndUpstreamFailure(t *testing.T) {
 	}
 }
 
+func TestPartialRecheckTransitiveRippleAndNoopBaselineSkip(t *testing.T) {
+	projDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{
+		"Demo/A.lean": "def a : Nat := 1\n",
+		"Demo/B.lean": "import Demo.A\ndef b : Nat := a + 1\n",
+		"Demo/C.lean": "import Demo.B\ndef c : Nat := a + b\n",
+	})
+	cfg := abstract.Config{ProjectDir: abstract.DirPath(projDir), CacheDir: abstract.DirPath(cacheDir)}
+
+	// 1. Seed baseline for A -> B -> C via CheckAll.
+	okBin := makeFakeWorker(t, fakeWorkerSpec{
+		ExportHashByMod: map[string]string{
+			"Demo.A": "exp-a-v1",
+			"Demo.B": "exp-b-stable",
+			"Demo.C": "exp-c-v1",
+		},
+	})
+	rInit := Check(context.Background(), cfg, abstract.CheckRequest{CheckAll: true},
+		WithBaseEnv(baseEnv), withWorkerBinary(okBin))
+	if !rInit.Passed || len(rInit.Modules) != 3 {
+		t.Fatalf("initial CheckAll failed: %+v", rInit)
+	}
+
+	// Locate worktree last_hashes.json and verify warm no-op CheckAll & SkipReverseDeps skip rewriting it.
+	matches, err := filepath.Glob(filepath.Join(cacheDir, "worktrees", "*", "last_hashes.json"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("expected 1 last_hashes.json, got %v err=%v", matches, err)
+	}
+	hashesPath := matches[0]
+	past := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(hashesPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	for _, req := range []abstract.CheckRequest{
+		{CheckAll: true},
+		{Targets: []abstract.FilePath{"Demo/A.lean"}, SkipReverseDeps: true},
+	} {
+		rNoop := Check(context.Background(), cfg, req, WithBaseEnv(baseEnv), withWorkerBinary(okBin))
+		if !rNoop.Passed {
+			t.Fatalf("warm no-op %+v failed: %+v", req, rNoop)
+		}
+		if st, err := os.Stat(hashesPath); err != nil || !st.ModTime().Equal(past) {
+			t.Fatalf("warm no-op %+v unexpectedly rewrote last_hashes.json (err=%v, mtime=%v vs %v)", req, err, st.ModTime(), past)
+		}
+	}
+
+	// 2. Edit A so its export hash changes and breaks transitive consumer C (while B's own export hash stays stable).
+	if err := os.WriteFile(filepath.Join(projDir, "Demo", "A.lean"), []byte("def a : Bool := true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	breakCBin := makeFakeWorker(t, fakeWorkerSpec{
+		ExportHashByMod: map[string]string{
+			"Demo.A": "exp-a-v2-broken",
+			"Demo.B": "exp-b-stable",
+		},
+		FailModules: map[string]bool{"Demo.C": true},
+		DiagsByMod: map[string][]workerDiagJSON{
+			"Demo.C": {{File: "Demo/C.lean", Line: 2, Col: 0, Severity: "error", Message: "type mismatch from Demo.A"}},
+		},
+	})
+
+	// Run `check Demo/A.lean` TWICE: both runs MUST ripple to Demo.C and fail!
+	for attempt := 1; attempt <= 2; attempt++ {
+		res := Check(context.Background(), cfg, abstract.CheckRequest{
+			Targets: []abstract.FilePath{"Demo/A.lean"},
+		}, WithBaseEnv(baseEnv), withWorkerBinary(breakCBin))
+		if res.Passed || res.Failure != nil {
+			t.Fatalf("attempt %d: expected Passed=false Failure=nil on broken transitive ripple, got %+v", attempt, res)
+		}
+		var sawCFail bool
+		for _, m := range res.Modules {
+			if m.Module == "Demo.C" && !m.Passed {
+				sawCFail = true
+			}
+		}
+		if !sawCFail {
+			t.Fatalf("attempt %d: expected Demo.C to fail via ripple, got modules=%+v", attempt, res.Modules)
+		}
+	}
+}
+
 func TestWorkerProtocolErrorPaths(t *testing.T) {
 	projDir, _, baseEnv := makeFakeProject(t, map[string]string{
 		"Demo/A.lean": "def a := 1\n",

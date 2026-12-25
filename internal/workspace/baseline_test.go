@@ -1,11 +1,16 @@
 package workspace
 
 import (
+	"encoding/json"
 	"fmt"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
+	"github.com/orbitingflea/lean-fast/internal/fsutil"
 	"github.com/orbitingflea/lean-fast/internal/leanlex"
 )
 
@@ -651,4 +656,220 @@ func TestNextRippleTargetsRandomizedEquivalence(t *testing.T) {
 				trial, gotFiles, gotMods, wantFiles, wantMods)
 		}
 	}
+}
+
+func TestBaselineStoreCacheNoopAndInvalidation(t *testing.T) {
+	wtDir := t.TempDir()
+	donorDir := t.TempDir()
+	layout := &ProjectLayout{
+		OverlayRoot:     OverlayDir(wtDir),
+		DonorOverlayLib: OverlayLibDir(filepath.Join(donorDir, "lib", "lean")),
+	}
+	hashesPath := filepath.Join(wtDir, "last_hashes.json")
+
+	basePlan := func(localDeps, transDeps []string, privDeps map[string]bool, inspectsAx bool) *CheckPlan {
+		return &CheckPlan{
+			Layout: layout,
+			Levels: [][]PlannedModule{
+				{
+					{Module: "Demo.A", HasAnalysis: true},
+					{
+						Module:            "Demo.B",
+						HasAnalysis:       true,
+						InspectsAxioms:    inspectsAx,
+						LocalDeps:         localDeps,
+						TransitiveDeps:    transDeps,
+						PrivateExportDeps: privDeps,
+					},
+				},
+			},
+		}
+	}
+	resolved := map[string]ResolvedModuleArtifact{
+		"Demo.A": {Module: "Demo.A", OleanExportHash: "pub-a1", PrivateExportHash: "priv-a1", AxiomDigest: "ax-a1"},
+		"Demo.B": {Module: "Demo.B", OleanExportHash: "pub-b1", PrivateExportHash: "priv-b1", AxiomDigest: "ax-b1"},
+	}
+	okAll := map[string]bool{"Demo.A": true, "Demo.B": true}
+
+	store := NewBaselineStore()
+
+	// Unmatched okMods must not create last_hashes.json when absent.
+	store.Update(layout, basePlan([]string{"Demo.A"}, []string{"Demo.A"}, map[string]bool{"Demo.A": true}, true), map[string]bool{"Demo.Missing": true}, resolved)
+	if _, err := os.Stat(hashesPath); !os.IsNotExist(err) {
+		t.Fatalf("expected no last_hashes.json when no planned module matched, got err=%v", err)
+	}
+
+	// First Update creates last_hashes.json.
+	plan := basePlan([]string{"Demo.A"}, []string{"Demo.A"}, map[string]bool{"Demo.A": true}, true)
+	store.Update(layout, plan, okAll, resolved)
+	past := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(hashesPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	// Prime cache with the adjusted timestamp.
+	pre := store.Load(layout)
+	if pre["Demo.B"].UpstreamExportHashes["Demo.A"] != "priv-a1" || pre["Demo.B"].UpstreamAxiomDigests["Demo.A"] != "ax-a1" {
+		t.Fatalf("unexpected loaded baseline: %+v", pre["Demo.B"])
+	}
+	stBefore, err := os.Stat(hashesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stampBefore, hasStrict := fsutil.StrictStampFromStat(stBefore)
+
+	// No-op Update must skip WriteJSONAtomic (inode/mtime/stamp unchanged).
+	store.Update(layout, plan, okAll, resolved)
+	stAfter, err := os.Stat(hashesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !stAfter.ModTime().Equal(stBefore.ModTime()) {
+		t.Fatalf("expected no-op Update to preserve mtime %v, got %v", stBefore.ModTime(), stAfter.ModTime())
+	}
+	if hasStrict {
+		if stampAfter, ok := fsutil.StrictStampFromStat(stAfter); !ok || stampAfter != stampBefore {
+			t.Fatalf("expected no-op Update to preserve StrictFileStamp %+v, got %+v", stampBefore, stampAfter)
+		}
+	}
+
+	// Unsorted/duplicate LocalDeps & TransitiveDeps exercise moduleBaselineEqual fallback and still skip writes.
+	unsortedPlan := basePlan([]string{"Demo.A", "Demo.A"}, []string{"Demo.A", "Demo.A"}, map[string]bool{"Demo.A": true}, true)
+	store.Update(layout, unsortedPlan, okAll, resolved)
+	if stUnsorted, err := os.Stat(hashesPath); err != nil || !stUnsorted.ModTime().Equal(stBefore.ModTime()) {
+		t.Fatalf("expected unsorted/duplicate no-op Update to preserve mtime, err=%v", err)
+	}
+
+	// Single-field mutations must each trigger a rewrite without mutating earlier Load snapshot `pre`.
+	origB := pre["Demo.B"]
+	mutations := []struct {
+		name string
+		run  func()
+	}{
+		{"olean_export_hash", func() {
+			r := mapsCloneResolved(resolved)
+			a := r["Demo.A"]
+			a.OleanExportHash = "pub-a2"
+			r["Demo.A"] = a
+			store.Update(layout, plan, map[string]bool{"Demo.A": true}, r)
+		}},
+		{"private_export_hash", func() {
+			r := mapsCloneResolved(resolved)
+			a := r["Demo.A"]
+			a.PrivateExportHash = "priv-a2"
+			r["Demo.A"] = a
+			store.Update(layout, plan, okAll, r)
+		}},
+		{"axiom_digest", func() {
+			r := mapsCloneResolved(resolved)
+			a := r["Demo.A"]
+			a.AxiomDigest = "ax-a2"
+			r["Demo.A"] = a
+			store.Update(layout, plan, okAll, r)
+		}},
+		{"private_export_deps", func() {
+			p2 := basePlan([]string{"Demo.A"}, []string{"Demo.A"}, nil, true)
+			store.Update(layout, p2, map[string]bool{"Demo.B": true}, resolved)
+		}},
+		{"inspects_axioms_toggle", func() {
+			p2 := basePlan([]string{"Demo.A"}, []string{"Demo.A"}, map[string]bool{"Demo.A": true}, false)
+			store.Update(layout, p2, map[string]bool{"Demo.B": true}, resolved)
+		}},
+	}
+	for _, tc := range mutations {
+		t.Run("mutation_"+tc.name, func(t *testing.T) {
+			store.Update(layout, plan, okAll, resolved)
+			if err := os.Chtimes(hashesPath, past, past); err != nil {
+				t.Fatal(err)
+			}
+			_ = store.Load(layout)
+			tc.run()
+			stNow, err := os.Stat(hashesPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stNow.ModTime().Equal(past) {
+				t.Fatalf("mutation %s did not rewrite last_hashes.json", tc.name)
+			}
+		})
+	}
+	if !reflect.DeepEqual(pre["Demo.B"], origB) {
+		t.Fatalf("prior Load snapshot was mutated by later Update: got %+v, want %+v", pre["Demo.B"], origB)
+	}
+
+	// Restore baseline, then test external concurrent modification invalidates in-memory cache.
+	store.Update(layout, plan, okAll, resolved)
+	_ = store.Load(layout)
+	extData := map[string]ModuleBaseline{
+		"Demo.A":   {OleanExportHash: "external-a", PrivateExportHash: "external-a"},
+		"Demo.Ext": {OleanExportHash: "ext-keep"},
+	}
+	if err := fsutil.WriteJSONAtomic(hashesPath, extData); err != nil {
+		t.Fatal(err)
+	}
+	loadedExt := store.Load(layout)
+	if loadedExt["Demo.A"].OleanExportHash != "external-a" || loadedExt["Demo.Ext"].OleanExportHash != "ext-keep" {
+		t.Fatalf("expected Load to observe external rewrite, got %+v", loadedExt)
+	}
+	// Update for Demo.A must preserve Demo.Ext and overwrite Demo.A back to resolved value.
+	store.Update(layout, plan, map[string]bool{"Demo.A": true}, resolved)
+	afterMerge := store.Load(layout)
+	if afterMerge["Demo.A"].OleanExportHash != "pub-a1" || afterMerge["Demo.Ext"].OleanExportHash != "ext-keep" {
+		t.Fatalf("expected Update to merge with external file, got %+v", afterMerge)
+	}
+
+	// Corrupt and JSON-null files must invalidate cache and be rewritten cleanly.
+	for _, bad := range []string{"{corrupt", "null"} {
+		if err := os.WriteFile(hashesPath, []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Ensure distinct mtime/ctime if coarse filesystem clock.
+		if err := os.Chtimes(hashesPath, past, past); err != nil {
+			t.Fatal(err)
+		}
+		if got := store.Load(layout); len(got) != 0 {
+			t.Fatalf("expected empty Load on %q file, got %+v", bad, got)
+		}
+		store.Update(layout, plan, okAll, resolved)
+		raw, err := os.ReadFile(hashesPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed map[string]ModuleBaseline
+		if err := json.Unmarshal(raw, &parsed); err != nil || parsed["Demo.A"].OleanExportHash != "pub-a1" {
+			t.Fatalf("expected Update to repair %q file, got raw=%q err=%v", bad, string(raw), err)
+		}
+	}
+
+	// Missing file after warm cache must invalidate cache and be recreated on Update.
+	if err := os.Remove(hashesPath); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.Load(layout); len(got) != 0 {
+		t.Fatalf("expected empty Load after deleting last_hashes.json, got %+v", got)
+	}
+	store.Update(layout, plan, okAll, resolved)
+	if _, err := os.Stat(hashesPath); err != nil {
+		t.Fatalf("expected Update to recreate deleted last_hashes.json: %v", err)
+	}
+
+	// Donor merge: donor entries appear unless overridden by worktree.
+	donorHashesPath := filepath.Join(donorDir, "last_hashes.json")
+	if err := fsutil.WriteJSONAtomic(donorHashesPath, map[string]ModuleBaseline{
+		"Demo.A":     {OleanExportHash: "donor-a"},
+		"Demo.Donor": {OleanExportHash: "donor-only"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	merged := store.Load(layout)
+	if merged["Demo.A"].OleanExportHash != "pub-a1" || merged["Demo.Donor"].OleanExportHash != "donor-only" {
+		t.Fatalf("unexpected donor+worktree merge: %+v", merged)
+	}
+}
+
+func mapsCloneResolved(in map[string]ResolvedModuleArtifact) map[string]ResolvedModuleArtifact {
+	out := make(map[string]ResolvedModuleArtifact, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }
