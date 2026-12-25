@@ -63,21 +63,18 @@ func foregroundTTYFile(stdin io.Reader, stdout, stderr io.Writer) (*os.File, int
 // group to childPGID when stdin is a live TTY currently owned by ownPGID. It
 // avoids SIGTTIN stops when Setpgid puts an interactive subprocess in its own
 // process group, returning an idempotent restore callback.
-func handoffForegroundTTY(stdin *os.File, ownPGID, childPGID int) (func(), bool) {
-	if stdin == nil || childPGID <= 0 {
-		return func() {}, false
-	}
+func handoffForegroundTTY(stdin *os.File, ownPGID, childPGID int) func() {
 	fd := stdin.Fd()
 	savedPGID, ok := tcgetpgrp(fd)
 	if !ok || savedPGID != ownPGID {
 		// Do not steal foreground ownership when running in the background.
-		return func() {}, false
+		return func() {}
 	}
 
 	acquireSIGTTOUIgnore()
 	if !tcsetpgrp(fd, childPGID) {
 		releaseSIGTTOUIgnore()
-		return func() {}, false
+		return func() {}
 	}
 	// Wake the child in case it already stopped on SIGTTIN between fork and
 	// tcsetpgrp.
@@ -94,7 +91,7 @@ func handoffForegroundTTY(stdin *os.File, ownPGID, childPGID int) (func(), bool)
 			}
 		})
 	}
-	return restore, true
+	return restore
 }
 
 // waitPIDWithJobControl waits for pid using WUNTRACED so a stopped foreground

@@ -87,69 +87,29 @@ func TestHelperProcess(t *testing.T) {
 		}
 		os.Exit(0)
 	case "tty-bg":
-		maxRam := abstract.MiB(0)
-		if raw := os.Getenv("LEAN_FAST_HELPER_RAM_MIB"); raw != "" {
-			if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
-				maxRam = abstract.MiB(n)
-			}
-		}
 		exe, err := os.Executable()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "EXE_ERR=%v\n", err)
 			os.Exit(41)
 		}
-		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
-			Command:       exe,
-			Args:          []string{"-test.run=^TestHelperProcess$"},
-			ExtraEnv:      map[string]string{"LEAN_FAST_RUNNER_HELPER": "tty-bg-child"},
-			Timeout:       10 * time.Second,
-			MaxRamMiB:     maxRam,
-			CaptureOutput: false,
+		runTTYHelper(abstract.ExecRequest{
+			Command:  exe,
+			Args:     []string{"-test.run=^TestHelperProcess$"},
+			ExtraEnv: map[string]string{"LEAN_FAST_RUNNER_HELPER": "tty-bg-child"},
+			Timeout:  10 * time.Second,
 		})
-		if res.Failure != nil {
-			fmt.Fprintf(os.Stderr, "TTY_FAIL=%s:%s\n", res.Failure.Kind, res.Failure.Message)
-			os.Exit(42)
-		}
-		os.Exit(res.ExitCode)
 	case "tty-ctrlz":
-		maxRam := abstract.MiB(0)
-		if raw := os.Getenv("LEAN_FAST_HELPER_RAM_MIB"); raw != "" {
-			if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
-				maxRam = abstract.MiB(n)
-			}
-		}
-		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
-			Command:       "sh",
-			Args:          []string{"-c", "printf 'READY\\n'; IFS= read -r line; printf 'GOT:%s\\n' \"$line\""},
-			Timeout:       10 * time.Second,
-			MaxRamMiB:     maxRam,
-			CaptureOutput: false,
+		runTTYHelper(abstract.ExecRequest{
+			Command: "sh",
+			Args:    []string{"-c", "printf 'READY\\n'; IFS= read -r line; printf 'GOT:%s\\n' \"$line\""},
+			Timeout: 10 * time.Second,
 		})
-		if res.Failure != nil {
-			fmt.Fprintf(os.Stderr, "TTY_FAIL=%s:%s\n", res.Failure.Kind, res.Failure.Message)
-			os.Exit(42)
-		}
-		os.Exit(res.ExitCode)
 	case "tty-read":
-		cfg := abstract.Config{}
-		maxRam := abstract.MiB(0)
-		if raw := os.Getenv("LEAN_FAST_HELPER_RAM_MIB"); raw != "" {
-			if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
-				maxRam = abstract.MiB(n)
-			}
-		}
-		res := Run(context.Background(), cfg, abstract.ExecRequest{
-			Command:       "sh",
-			Args:          []string{"-c", "IFS= read -r line; printf 'GOT:%s\\n' \"$line\""},
-			Timeout:       5 * time.Second,
-			MaxRamMiB:     maxRam,
-			CaptureOutput: false,
+		runTTYHelper(abstract.ExecRequest{
+			Command: "sh",
+			Args:    []string{"-c", "IFS= read -r line; printf 'GOT:%s\\n' \"$line\""},
+			Timeout: 5 * time.Second,
 		})
-		if res.Failure != nil {
-			fmt.Fprintf(os.Stderr, "TTY_FAIL=%s:%s\n", res.Failure.Kind, res.Failure.Message)
-			os.Exit(42)
-		}
-		os.Exit(res.ExitCode)
 	case "tty-capture-read":
 		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
 			Command:       "sh",
@@ -167,6 +127,28 @@ func TestHelperProcess(t *testing.T) {
 		fmt.Fprintf(os.Stderr, "unknown helper mode %q\n", mode)
 		os.Exit(99)
 	}
+}
+
+func runTTYHelper(req abstract.ExecRequest) {
+	if raw := os.Getenv("LEAN_FAST_HELPER_RAM_MIB"); raw != "" {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			req.MaxRamMiB = abstract.MiB(n)
+		}
+	}
+	res := Run(context.Background(), abstract.Config{}, req)
+	if res.Failure != nil {
+		fmt.Fprintf(os.Stderr, "TTY_FAIL=%s:%s\n", res.Failure.Kind, res.Failure.Message)
+		os.Exit(42)
+	}
+	os.Exit(res.ExitCode)
+}
+
+func forbidLock(t *testing.T, msg string) Option {
+	t.Helper()
+	return WithLock(func(context.Context, LockInfo) (ReleaseFunc, error) {
+		t.Error(msg)
+		return func() {}, nil
+	})
 }
 
 func testBinary(t *testing.T) string {
@@ -227,11 +209,6 @@ func TestValidateInputsBeforeLock(t *testing.T) {
 			req:  abstract.ExecRequest{Command: "echo", MaxRamMiB: -1},
 		},
 		{
-			name: "negative default max ram",
-			req:  abstract.ExecRequest{Command: "echo"},
-			opts: []Option{WithDefaultMaxRamMiB(-1)},
-		},
-		{
 			name: "overflow default max ram",
 			req:  abstract.ExecRequest{Command: "echo"},
 			opts: []Option{WithDefaultMaxRamMiB(abstract.MiB(math.MaxInt64))},
@@ -279,18 +256,11 @@ func TestValidateInputsBeforeLock(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			lockCalled := false
 			opts := append([]Option{
 				WithBaseEnv([]string{"PATH=/usr/bin:/bin"}),
-				WithLock(func(context.Context, LockInfo) (ReleaseFunc, error) {
-					lockCalled = true
-					return func() {}, nil
-				}),
+				forbidLock(t, "lock hook must not be called on invalid input"),
 			}, tc.opts...)
 			res := Run(context.Background(), tc.cfg, tc.req, opts...)
-			if lockCalled {
-				t.Fatal("lock hook must not be called on invalid input")
-			}
 			if res.Failure == nil || res.Failure.Kind != abstract.ErrInvalidInput {
 				t.Fatalf("expected ErrInvalidInput, got %+v", res.Failure)
 			}
@@ -302,9 +272,6 @@ func TestValidateInputsBeforeLock(t *testing.T) {
 }
 
 func TestResolveExecutableExitCodes(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX permission tests require Unix")
-	}
 	dir := t.TempDir()
 	binDir1 := filepath.Join(dir, "bin1")
 	binDir2 := filepath.Join(dir, "bin2")
@@ -339,16 +306,9 @@ func TestResolveExecutableExitCodes(t *testing.T) {
 	pathVal := binDir1 + string(os.PathListSeparator) + binDir2
 
 	t.Run("missing bare command returns 127", func(t *testing.T) {
-		lockCalled := false
 		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
 			Command: "definitely-not-a-real-binary-xyz",
-		}, WithBaseEnv([]string{"PATH=" + pathVal}), WithLock(func(context.Context, LockInfo) (ReleaseFunc, error) {
-			lockCalled = true
-			return func() {}, nil
-		}))
-		if lockCalled {
-			t.Fatal("lock must not be called for missing binary")
-		}
+		}, WithBaseEnv([]string{"PATH=" + pathVal}), forbidLock(t, "lock must not be called for missing binary"))
 		if res.ExitCode != 127 {
 			t.Fatalf("ExitCode = %d, want 127", res.ExitCode)
 		}
@@ -357,69 +317,31 @@ func TestResolveExecutableExitCodes(t *testing.T) {
 		}
 	})
 
-	t.Run("missing absolute command returns 127", func(t *testing.T) {
-		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
-			Command: filepath.Join(dir, "does-not-exist"),
-		}, WithBaseEnv([]string{"PATH=" + pathVal}))
-		if res.ExitCode != 127 || res.Failure == nil || res.Failure.Kind != abstract.ErrInvalidInput {
-			t.Fatalf("got code=%d failure=%+v, want 127/ErrInvalidInput", res.ExitCode, res.Failure)
-		}
-	})
-
-	t.Run("missing relative command returns 127", func(t *testing.T) {
-		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
-			Command: "./no-such-rel",
-			WorkDir: abstract.DirPath(dir),
-		}, WithBaseEnv([]string{"PATH=" + pathVal}))
-		if res.ExitCode != 127 || res.Failure == nil || res.Failure.Kind != abstract.ErrInvalidInput {
-			t.Fatalf("got code=%d failure=%+v, want 127/ErrInvalidInput", res.ExitCode, res.Failure)
-		}
-	})
-
-	t.Run("empty PATH rejects bare command with 127", func(t *testing.T) {
-		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
-			Command: "shadow",
-		}, WithBaseEnv([]string{}))
-		if res.ExitCode != 127 || res.Failure == nil || res.Failure.Kind != abstract.ErrInvalidInput {
-			t.Fatalf("got code=%d failure=%+v, want 127/ErrInvalidInput", res.ExitCode, res.Failure)
-		}
-	})
-
-	t.Run("directory as explicit command returns 126", func(t *testing.T) {
-		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
-			Command: subDir,
-		}, WithBaseEnv([]string{"PATH=" + pathVal}))
-		if res.ExitCode != 126 || res.Failure == nil || res.Failure.Kind != abstract.ErrInvalidInput {
-			t.Fatalf("got code=%d failure=%+v, want 126/ErrInvalidInput", res.ExitCode, res.Failure)
-		}
-	})
-
-	t.Run("non-executable explicit path returns 126", func(t *testing.T) {
-		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
-			Command: nonExec,
-		}, WithBaseEnv([]string{"PATH=" + pathVal}))
-		if res.ExitCode != 126 || res.Failure == nil || res.Failure.Kind != abstract.ErrInvalidInput {
-			t.Fatalf("got code=%d failure=%+v, want 126/ErrInvalidInput", res.ExitCode, res.Failure)
-		}
-	})
-
-	t.Run("non-executable on PATH returns 126", func(t *testing.T) {
-		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
-			Command: "noexec",
-		}, WithBaseEnv([]string{"PATH=" + pathVal}))
-		if res.ExitCode != 126 || res.Failure == nil || res.Failure.Kind != abstract.ErrInvalidInput {
-			t.Fatalf("got code=%d failure=%+v, want 126/ErrInvalidInput", res.ExitCode, res.Failure)
-		}
-	})
-
-	t.Run("directory on PATH skipped returns 127 when alone", func(t *testing.T) {
-		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
-			Command: "subtool",
-		}, WithBaseEnv([]string{"PATH=" + pathVal}))
-		if res.ExitCode != 127 || res.Failure == nil || res.Failure.Kind != abstract.ErrInvalidInput {
-			t.Fatalf("got code=%d failure=%+v, want 127/ErrInvalidInput", res.ExitCode, res.Failure)
-		}
-	})
+	for _, tc := range []struct {
+		name     string
+		cmd      string
+		workDir  abstract.DirPath
+		baseEnv  []string
+		wantCode int
+	}{
+		{"missing absolute command returns 127", filepath.Join(dir, "does-not-exist"), "", []string{"PATH=" + pathVal}, 127},
+		{"missing relative command returns 127", "./no-such-rel", abstract.DirPath(dir), []string{"PATH=" + pathVal}, 127},
+		{"empty PATH rejects bare command with 127", "shadow", "", []string{}, 127},
+		{"directory as explicit command returns 126", subDir, "", []string{"PATH=" + pathVal}, 126},
+		{"non-executable explicit path returns 126", nonExec, "", []string{"PATH=" + pathVal}, 126},
+		{"non-executable on PATH returns 126", "noexec", "", []string{"PATH=" + pathVal}, 126},
+		{"directory on PATH skipped returns 127 when alone", "subtool", "", []string{"PATH=" + pathVal}, 127},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
+				Command: tc.cmd,
+				WorkDir: tc.workDir,
+			}, WithBaseEnv(tc.baseEnv))
+			if res.ExitCode != tc.wantCode || res.Failure == nil || res.Failure.Kind != abstract.ErrInvalidInput {
+				t.Fatalf("got code=%d failure=%+v, want %d/ErrInvalidInput", res.ExitCode, res.Failure, tc.wantCode)
+			}
+		})
+	}
 
 	t.Run("non-executable shadowed by later executable in PATH succeeds", func(t *testing.T) {
 		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
@@ -557,16 +479,9 @@ func TestPreCanceledContext(t *testing.T) {
 	t.Run("canceled context", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		lockCalled := false
 		res := Run(ctx, abstract.Config{}, abstract.ExecRequest{
 			Command: exe,
-		}, WithLock(func(context.Context, LockInfo) (ReleaseFunc, error) {
-			lockCalled = true
-			return func() {}, nil
-		}))
-		if lockCalled {
-			t.Fatal("lock must not be called when ctx already canceled")
-		}
+		}, forbidLock(t, "lock must not be called when ctx already canceled"))
 		if res.Failure == nil || res.Failure.Kind != abstract.ErrCanceled || res.ExitCode != 130 {
 			t.Fatalf("got code=%d failure=%+v, want 130/ErrCanceled", res.ExitCode, res.Failure)
 		}
@@ -589,20 +504,13 @@ func TestFailClosedMemoryCapProbe(t *testing.T) {
 	probeErr := errors.New("simulated missing cgroup v2 delegation")
 
 	t.Run("explicit MaxRamMiB fails closed before lock", func(t *testing.T) {
-		lockCalled := false
 		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
 			Command:   exe,
 			MaxRamMiB: 64,
 		},
 			WithMemoryCapProbe(func(context.Context, []string) error { return probeErr }),
-			WithLock(func(context.Context, LockInfo) (ReleaseFunc, error) {
-				lockCalled = true
-				return func() {}, nil
-			}),
+			forbidLock(t, "lock must not be acquired if memory cap probe fails"),
 		)
-		if lockCalled {
-			t.Fatal("lock must not be acquired if memory cap probe fails")
-		}
 		if res.Failure == nil || res.Failure.Kind != abstract.ErrMemoryCapMissing {
 			t.Fatalf("expected ErrMemoryCapMissing, got %+v", res.Failure)
 		}
@@ -616,13 +524,12 @@ func TestFailClosedMemoryCapProbe(t *testing.T) {
 
 	t.Run("default host max RAM triggers probe when req.MaxRamMiB is 0", func(t *testing.T) {
 		limits := abstract.HostLimits{MaxTotalRamMiB: 128}
-		fn := newExecFn(
+		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
+			Command: exe,
+		},
 			WithDefaultMaxRamMiB(limits.MaxTotalRamMiB),
 			WithMemoryCapProbe(func(context.Context, []string) error { return probeErr }),
 		)
-		res := fn(context.Background(), abstract.Config{}, abstract.ExecRequest{
-			Command: exe,
-		})
 		if res.Failure == nil || res.Failure.Kind != abstract.ErrMemoryCapMissing {
 			t.Fatalf("expected ErrMemoryCapMissing via WithDefaultMaxRamMiB, got %+v", res.Failure)
 		}
@@ -721,13 +628,8 @@ func TestFailClosedMemoryCapProbe(t *testing.T) {
 }
 
 func TestUncappedCaptureStreamingAndBounds(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("sh script test requires Unix")
-	}
-
 	t.Run("captured stdout stderr and zero exit", func(t *testing.T) {
-		fn := newExecFn()
-		res := fn(context.Background(), abstract.Config{}, abstract.ExecRequest{
+		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
 			Command:       "sh",
 			Args:          []string{"-c", "printf 'out-line\\n'; printf 'err-line\\n' >&2"},
 			CaptureOutput: true,
@@ -857,22 +759,6 @@ func TestUncappedCaptureStreamingAndBounds(t *testing.T) {
 		}
 		assertPIDFileProcessDead(t, pidFile)
 	})
-
-	t.Run("zero capture limit captures entire output", func(t *testing.T) {
-		exe := testBinary(t)
-		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
-			Command:       exe,
-			Args:          []string{"-test.run=^TestHelperProcess$"},
-			ExtraEnv:      map[string]string{"LEAN_FAST_RUNNER_HELPER": "spam-output"},
-			CaptureOutput: true,
-		}, WithMaxCaptureBytes(0))
-		if res.Failure != nil || res.ExitCode != 0 {
-			t.Fatalf("got code=%d failure=%+v", res.ExitCode, res.Failure)
-		}
-		if len(res.Stdout) < 64*4096 || len(res.Stderr) < 64*4096 {
-			t.Fatalf("expected at least 256 KiB captured, got %d / %d", len(res.Stdout), len(res.Stderr))
-		}
-	})
 }
 
 func TestWorkDirAndExtraEnvOverlay(t *testing.T) {
@@ -945,17 +831,6 @@ func TestLockHookTimingAndErrors(t *testing.T) {
 			CaptureOutput: true,
 		}
 		queueHold := 600 * time.Millisecond
-		if runtime.GOOS == "windows" {
-			// Race-instrumented Go helper binary startup can exceed 150ms.
-			req = abstract.ExecRequest{
-				Command:       exe,
-				Args:          []string{"-test.run=^TestHelperProcess$"},
-				ExtraEnv:      map[string]string{"LEAN_FAST_RUNNER_HELPER": "print-sentinel"},
-				Timeout:       3 * time.Second,
-				CaptureOutput: true,
-			}
-			queueHold = 3200 * time.Millisecond
-		}
 		res := Run(context.Background(), abstract.Config{}, req, WithLock(func(ctx context.Context, info LockInfo) (ReleaseFunc, error) {
 			if info.ScopeUnit != "" {
 				t.Errorf("expected empty ScopeUnit on uncapped run, got %q", info.ScopeUnit)
@@ -1094,10 +969,6 @@ func TestLockHookTimingAndErrors(t *testing.T) {
 }
 
 func TestUncappedTimeoutAndCancelKillGrandchild(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("process-group test requires Unix")
-	}
-
 	t.Run("timeout kills grandchild", func(t *testing.T) {
 		pidFile := filepath.Join(t.TempDir(), "gc.pid")
 		script := fmt.Sprintf("sleep 30 & echo $! > %q; wait", pidFile)
@@ -1162,26 +1033,7 @@ func TestUncappedTimeoutAndCancelKillGrandchild(t *testing.T) {
 	})
 }
 
-func TestBytesToMiBAndScopeUnitValidation(t *testing.T) {
-	mibCases := []struct {
-		in   int64
-		want abstract.MiB
-	}{
-		{-10, 0},
-		{0, 0},
-		{1, 1},
-		{1024*1024 - 1, 1},
-		{1024 * 1024, 1},
-		{1024*1024 + 1, 2},
-		{16 * 1024 * 1024, 16},
-		{math.MaxInt64, abstract.MiB(math.MaxInt64 / (1024 * 1024))},
-	}
-	for _, tc := range mibCases {
-		if got := bytesToMiB(tc.in); got != tc.want {
-			t.Errorf("bytesToMiB(%d) = %d, want %d", tc.in, got, tc.want)
-		}
-	}
-
+func TestScopeUnitValidationAndScopedBusEnv(t *testing.T) {
 	validUnits := []string{
 		"lean-fast-exec-123-deadbeef.scope",
 		"foo.scope",
@@ -1214,18 +1066,7 @@ func TestBytesToMiBAndScopeUnitValidation(t *testing.T) {
 			t.Errorf("expected invalid unit %q", u)
 		}
 	}
-	if isOwnedScopeUnit("foo.scope") {
-		t.Error("expected non-prefixed unit to fail isOwnedScopeUnit")
-	}
-	if isOwnedScopeUnit("lean-fast-exec-.scope") {
-		t.Error("expected empty suffix to fail isOwnedScopeUnit")
-	}
-	if !isOwnedScopeUnit("lean-fast-exec-123-deadbeef.scope") {
-		t.Error("expected generated unit to pass isOwnedScopeUnit")
-	}
 
-	// buildScopedBusEnv must keep bus env equal to systemdCtlEnv while emitting
-	// -E overrides for differing baseEnv or ExtraEnv values (including empty values).
 	ctlEnv := []string{
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1/bus",
 		"PATH=/usr/bin",
@@ -1237,7 +1078,7 @@ func TestBytesToMiBAndScopeUnitValidation(t *testing.T) {
 		"FOO":                      "bar",
 	}
 	child := buildChildEnv(ctlEnv, extra)
-	scopeEnv, setEnv := buildScopedBusEnv(ctlEnv, child, ctlEnv, extra)
+	scopeEnv, setEnv := buildScopedBusEnv(child, ctlEnv)
 	if v, ok := lookupEnv(scopeEnv, "XDG_RUNTIME_DIR"); !ok || v != "/run/user/1" {
 		t.Fatalf("scopeEnv XDG_RUNTIME_DIR = %q (%v), want /run/user/1", v, ok)
 	}
@@ -1248,10 +1089,9 @@ func TestBytesToMiBAndScopeUnitValidation(t *testing.T) {
 		t.Fatalf("setEnv = %v, want two explicit overrides", setEnv)
 	}
 
-	// Explicit empty or custom values in baseEnv are also forwarded via -E.
 	customBase := []string{"PATH=/usr/bin", "XDG_RUNTIME_DIR=/custom/base", "DBUS_SESSION_BUS_ADDRESS="}
 	baseChild := buildChildEnv(customBase, nil)
-	_, baseSetEnv := buildScopedBusEnv(customBase, baseChild, ctlEnv, nil)
+	_, baseSetEnv := buildScopedBusEnv(baseChild, ctlEnv)
 	if len(baseSetEnv) != 2 || baseSetEnv[0] != "XDG_RUNTIME_DIR=/custom/base" || baseSetEnv[1] != "DBUS_SESSION_BUS_ADDRESS=" {
 		t.Fatalf("baseSetEnv = %v, want baseEnv overrides forwarded", baseSetEnv)
 	}

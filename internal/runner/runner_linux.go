@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/orbitingflea/lean-fast/abstract"
+	"github.com/orbitingflea/lean-fast/internal/fsutil"
 )
 
 const (
@@ -42,11 +44,11 @@ func probeMemoryCapWithRoot(ctx context.Context, env []string, cgroupRoot string
 
 func probeSystemdUserMemoryCap(ctx context.Context, env []string, cgroupRoot string) (systemdRunBin, systemctlBin, userRootRel string, err error) {
 	pathEnv, _ := lookupEnv(env, "PATH")
-	systemdRunBin, err = lookPathInList("systemd-run", pathEnv)
+	systemdRunBin, _, err = resolveExecutable("systemd-run", "/", pathEnv)
 	if err != nil {
 		return "", "", "", fmt.Errorf("hard memory cap unavailable: systemd-run not found (%w)", err)
 	}
-	systemctlBin, err = lookPathInList("systemctl", pathEnv)
+	systemctlBin, _, err = resolveExecutable("systemctl", "/", pathEnv)
 	if err != nil {
 		return "", "", "", fmt.Errorf("hard memory cap unavailable: systemctl not found (%w)", err)
 	}
@@ -56,11 +58,11 @@ func probeSystemdUserMemoryCap(ctx context.Context, env []string, cgroupRoot str
 	if err != nil {
 		return "", "", "", fmt.Errorf("hard memory cap unavailable: cgroup v2 unified hierarchy not readable at %s: %w", rootControllersPath, err)
 	}
-	if !containsControllerToken(string(rootControllers), "memory") {
+	if !slices.Contains(strings.Fields(string(rootControllers)), "memory") {
 		return "", "", "", fmt.Errorf("hard memory cap unavailable: kernel cgroup v2 root lacks memory controller (%q)", strings.TrimSpace(string(rootControllers)))
 	}
 
-	probeCtx, cancel := boundedContext(ctx, systemdCtlTimeout)
+	probeCtx, cancel := context.WithTimeout(ctx, systemdCtlTimeout)
 	defer cancel()
 
 	userRootRel, err = queryUserRootCgroup(probeCtx, systemctlBin, env)
@@ -77,7 +79,7 @@ func probeSystemdUserMemoryCap(ctx context.Context, env []string, cgroupRoot str
 	if err != nil {
 		return "", "", "", fmt.Errorf("hard memory cap unavailable: cannot read delegated controllers at %s: %w", ctrlPath, err)
 	}
-	if !containsControllerToken(string(ctrlBytes), "memory") {
+	if !slices.Contains(strings.Fields(string(ctrlBytes)), "memory") {
 		return "", "", "", fmt.Errorf("hard memory cap unavailable: memory controller is not delegated to user systemd slice (%s has %q)", ctrlPath, strings.TrimSpace(string(ctrlBytes)))
 	}
 	if _, err := probeSystemdRunCaps(probeCtx, systemdRunBin); err != nil {
@@ -126,15 +128,7 @@ func runScopedLinux(ctx context.Context, p runParams) abstract.ExecResult {
 	defer cancelCtl()
 	state := r.observeExit(ctlCtx, exit)
 
-	// Tear down any detached background descendants (for example double-forked
-	// setsid children) left in the scope AFTER collecting memory.events/Result.
-	cleanupScopeAfterExit(ctlCtx, scopeCleanupSpec{
-		systemctlBin: launch.systemctlBin,
-		env:          p.systemdCtlEnv,
-		tracker:      r.tracker,
-		pid:          exit.pid,
-		state:        state,
-	})
+	r.cleanupAfterExit(ctlCtx, exit.pid, state)
 
 	return r.result(ctlCtx, exit, state, createWatch)
 }
@@ -181,12 +175,12 @@ type scopeExitState struct {
 }
 
 func planScopeLaunch(ctx context.Context, p runParams) (scopeLaunch, abstract.ExecResult, bool) {
-	systemdRunBin, err := lookPathInList("systemd-run", p.controlPath)
+	systemdRunBin, _, err := resolveExecutable("systemd-run", "/", p.controlPath)
 	if err != nil {
 		return scopeLaunch{}, failedResult(exitCodeInfra, abstract.ErrMemoryCapMissing,
 			fmt.Sprintf("hard memory cap unavailable: systemd-run not found (%v)", err), false), false
 	}
-	systemctlBin, err := lookPathInList("systemctl", p.controlPath)
+	systemctlBin, _, err := resolveExecutable("systemctl", "/", p.controlPath)
 	if err != nil {
 		return scopeLaunch{}, failedResult(exitCodeInfra, abstract.ErrMemoryCapMissing,
 			fmt.Sprintf("hard memory cap unavailable: systemctl not found (%v)", err), false), false
@@ -197,13 +191,9 @@ func planScopeLaunch(ctx context.Context, p runParams) (scopeLaunch, abstract.Ex
 		systemctlBin:  systemctlBin,
 		slice:         p.slice,
 	}
-	if l.slice == "" {
-		l.slice = defaultSlice
-	}
-	var pinSlice bool
 	userRootRel := p.userRootRel
 	if userRootRel == "" {
-		rootCtx, cancelRoot := boundedContext(ctx, systemdCtlTimeout)
+		rootCtx, cancelRoot := context.WithTimeout(ctx, systemdCtlTimeout)
 		if rel, err := queryUserRootCgroup(rootCtx, systemctlBin, p.systemdCtlEnv); err == nil {
 			userRootRel = rel
 		}
@@ -213,13 +203,9 @@ func planScopeLaunch(ctx context.Context, p runParams) (scopeLaunch, abstract.Ex
 		if sd, ok := safeCgroupSubdir(p.cgroupRoot, path.Join(userRootRel, l.slice)); ok && dirExists(sd) {
 			l.watchDir = sd
 			l.watchTarget = p.scopeUnit
-			pinSlice = true
 		} else if rootDir, ok := safeCgroupSubdir(p.cgroupRoot, userRootRel); ok && dirExists(rootDir) {
-			// On a fresh idle user session the slice may not exist yet; watch the
-			// parent cgroup so we still detect failure to materialize the slice.
 			l.watchDir = rootDir
 			l.watchTarget = l.slice
-			pinSlice = true
 		}
 		if dir, ok := safeScopeDir(p.cgroupRoot, path.Join(userRootRel, l.slice, p.scopeUnit), p.scopeUnit); ok {
 			l.candidateDir = dir
@@ -235,27 +221,19 @@ func planScopeLaunch(ctx context.Context, p runParams) (scopeLaunch, abstract.Ex
 			fmt.Sprintf("hard memory cap unavailable: %v", err), false), false
 	}
 	l.oomPolicyScope = caps.oomPolicyScope
-	l.args = systemdRunArgs(p, l.slice, pinSlice, caps)
+	l.args = systemdRunArgs(p, l.slice, caps)
 	return l, abstract.ExecResult{}, true
 }
 
-func systemdRunArgs(p runParams, slice string, pinSlice bool, caps systemdRunCaps) []string {
-	// Do NOT pass --collect: systemd releases collected transient scopes within
-	// ~2 ms of exit, erasing memory.events and resetting Result=oom-kill back to
-	// success before callers can observe it. Cleanup resets failed units via
-	// explicit `systemctl --user reset-failed`.
+func systemdRunArgs(p runParams, slice string, caps systemdRunCaps) []string {
 	args := make([]string, 0, 16+2*len(p.scopeSetEnv)+len(p.args))
 	args = append(args,
 		"--user",
 		"--scope",
 		"--unit="+p.scopeUnit,
 		"--quiet",
+		"--slice="+slice,
 	)
-	if pinSlice || slice != defaultSlice {
-		// Pin the slice consistently so candidateDir, inotify, and killScope match
-		// even if the inotify watch could not be created (e.g. EMFILE).
-		args = append(args, "--slice="+slice)
-	}
 	if caps.noExpandEnv {
 		// Modern systemd-run (256+) defaults to --expand-environment=yes for
 		// --scope, rewriting `$VAR`, `${VAR}`, and `$$` inside argv before exec.
@@ -330,9 +308,6 @@ func (r *scopedRun) supervise(ctx context.Context) (scopeExit, error) {
 		cmd = exec.CommandContext(killCtx, r.launch.systemdRunBin, r.launch.args...)
 		cmd.WaitDelay = pipeWaitDelay
 		cmd.Cancel = func() error {
-			if cmd.Process == nil {
-				return os.ErrProcessDone
-			}
 			if r.killTree(cmd.Process.Pid) {
 				killInvoked.Store(true)
 				return nil
@@ -414,7 +389,7 @@ func startScopeSampler(tracker *scopeTracker, pid int) (stop func()) {
 func (r *scopedRun) waitWithJobControl(ctx context.Context, cmd *exec.Cmd, ttyFile *os.File, ownPGID int, reason *atomic.Int32, killInvoked *atomic.Bool) scopeExit {
 	pid := cmd.Process.Pid
 	defer func() { _ = cmd.Process.Release() }()
-	restoreTTY, _ := handoffForegroundTTY(ttyFile, ownPGID, pid)
+	restoreTTY := handoffForegroundTTY(ttyFile, ownPGID, pid)
 	defer restoreTTY()
 
 	var reapMu sync.Mutex
@@ -526,7 +501,7 @@ func (r *scopedRun) result(ctx context.Context, exit scopeExit, state scopeExitS
 	}
 
 	res := abstract.ExecResult{
-		PeakRamMiB: bytesToMiB(peakBytes),
+		PeakRamMiB: abstract.MiB(fsutil.BytesToMiBCeil(peakBytes)),
 	}
 	if p.captureOutput {
 		res.Stdout = exit.stdout.bytesCopy()
@@ -598,12 +573,8 @@ func (r *scopedRun) result(ctx context.Context, exit scopeExit, state scopeExitS
 }
 
 func applyScopeProps(tracker *scopeTracker, props scopeProps) {
-	if props.MemoryPeak > 0 {
-		updateMaxInt64(&tracker.peakBytes, props.MemoryPeak)
-	}
-	if props.MemoryCurrent > 0 {
-		updateMaxInt64(&tracker.currentBytes, props.MemoryCurrent)
-	}
+	updateMaxInt64(&tracker.peakBytes, props.MemoryPeak)
+	updateMaxInt64(&tracker.currentBytes, props.MemoryCurrent)
 	if props.ControlGroup != "" {
 		if dir, ok := safeScopeDir(tracker.cgroupRoot, props.ControlGroup, tracker.unitName); ok {
 			tracker.setDir(dir)
@@ -612,18 +583,8 @@ func applyScopeProps(tracker *scopeTracker, props scopeProps) {
 	}
 }
 
-// scopeCleanupSpec names an exited scope for cleanupScopeAfterExit. The
-// tracker supplies the cgroup root and unit name.
-type scopeCleanupSpec struct {
-	systemctlBin string
-	env          []string
-	tracker      *scopeTracker
-	pid          int
-	state        scopeExitState
-}
-
-func cleanupScopeAfterExit(ctx context.Context, s scopeCleanupSpec) {
-	systemctlBin, env, tracker, props := s.systemctlBin, s.env, s.tracker, s.state.props
+func (r *scopedRun) cleanupAfterExit(ctx context.Context, pid int, state scopeExitState) {
+	systemctlBin, env, tracker, props := r.launch.systemctlBin, r.p.systemdCtlEnv, r.tracker, state.props
 	cgroupRoot := tracker.cgroupRoot
 	observedDir := tracker.dir()
 	dir := observedDir
@@ -643,17 +604,13 @@ func cleanupScopeAfterExit(ctx context.Context, s scopeCleanupSpec) {
 	if !killed && props.isActiveOrStopping() {
 		_ = systemctlKillScope(ctx, systemctlBin, env, tracker.unitName)
 	}
-	// Avoid signaling -pgid after reaping once systemd confirms the scope ended
-	// or a tracked scope directory is already gone (limits PID-reuse window).
-	scopeAlreadyEnded := s.state.propsValid && props.isEnded()
+	scopeAlreadyEnded := state.propsValid && props.isEnded()
 	if !killed && observedDir == "" && !scopeAlreadyEnded {
-		_ = killProcessGroup(s.pid)
+		_ = killProcessGroup(pid)
 	}
 	_ = resetFailedScopeCmd(ctx, systemctlBin, env, tracker.unitName)
 
-	// If memory.events observed oom_kill before systemd transitioned the unit
-	// from active to failed, wait briefly so reset-failed catches the transition.
-	if s.state.oomKilled && props.isTransitioning() {
+	if state.oomKilled && props.isTransitioning() {
 		for _, delay := range defaultOOMRetryDelays {
 			time.Sleep(delay)
 			cur, err := queryScopeProps(ctx, systemctlBin, env, tracker.unitName)
@@ -670,77 +627,6 @@ func cleanupScopeAfterExit(ctx context.Context, s scopeCleanupSpec) {
 		}
 		_ = resetFailedScopeCmd(ctx, systemctlBin, env, tracker.unitName)
 	}
-}
-
-func killScopePlatform(ctx context.Context, env []string, cgroupRoot, slice, unitName string) error {
-	if !isOwnedScopeUnit(unitName) {
-		return fmt.Errorf("invalid systemd scope unit name %q", unitName)
-	}
-	pathEnv, _ := lookupEnv(env, "PATH")
-	systemctlBin, err := lookPathInList("systemctl", pathEnv)
-	if err != nil {
-		return err
-	}
-	ctlCtx, cancel := boundedContext(ctx, systemdCtlTimeout)
-	defer cancel()
-
-	props, propErr := queryScopeProps(ctlCtx, systemctlBin, env, unitName)
-	killed := false
-	if propErr == nil && props.ControlGroup != "" {
-		if dir, ok := safeScopeDir(cgroupRoot, props.ControlGroup, unitName); ok {
-			killed = writeCgroupKill(cgroupRoot, dir, unitName)
-		}
-	}
-	if !killed {
-		if rootRel, err := queryUserRootCgroup(ctlCtx, systemctlBin, env); err == nil {
-			if slice == "" {
-				slice = defaultSlice
-			}
-			if dir, ok := safeScopeDir(cgroupRoot, path.Join(rootRel, slice, unitName), unitName); ok {
-				killed = writeCgroupKill(cgroupRoot, dir, unitName)
-			}
-		}
-	}
-	var killErr error
-	confirmedGone := propErr == nil && props.isEnded()
-	if !killed && !confirmedGone {
-		if err := systemctlKillScope(ctlCtx, systemctlBin, env, unitName); err != nil && !errors.Is(err, errUnitNotLoaded) {
-			// Clear the error only when a follow-up query succeeds and confirms
-			// the scope already unloaded or ended.
-			after, afterErr := queryScopeProps(ctlCtx, systemctlBin, env, unitName)
-			if afterErr != nil || !after.isEnded() {
-				killErr = err
-			}
-		}
-	}
-	_ = resetFailedScopeCmd(ctlCtx, systemctlBin, env, unitName)
-	return killErr
-}
-
-func resetFailedScopePlatform(ctx context.Context, env []string, unitName string) error {
-	if !isOwnedScopeUnit(unitName) {
-		return fmt.Errorf("invalid systemd scope unit name %q", unitName)
-	}
-	pathEnv, _ := lookupEnv(env, "PATH")
-	systemctlBin, err := lookPathInList("systemctl", pathEnv)
-	if err != nil {
-		return err
-	}
-	ctlCtx, cancel := boundedContext(ctx, systemdCtlTimeout)
-	defer cancel()
-	err = resetFailedScopeCmd(ctlCtx, systemctlBin, env, unitName)
-	if errors.Is(err, errUnitNotLoaded) {
-		return nil
-	}
-	if err != nil {
-		// Only swallow non-zero reset-failed when systemctl confirms the unit
-		// is already unloaded or inactive.
-		props, propErr := queryScopeProps(ctlCtx, systemctlBin, env, unitName)
-		if propErr == nil && (props.LoadState == "not-found" || props.ActiveState == "inactive") {
-			return nil
-		}
-	}
-	return err
 }
 
 type scopeTracker struct {
@@ -853,7 +739,6 @@ func (s *scopeTracker) bestPeakBytes() int64 {
 type scopeProps struct {
 	LoadState     string
 	ActiveState   string
-	SubState      string
 	Result        string
 	ControlGroup  string
 	MemoryPeak    int64
@@ -880,21 +765,27 @@ func (p scopeProps) isEnded() bool {
 	return p.LoadState == "not-found" || p.ActiveState == "inactive" || p.ActiveState == "failed"
 }
 
-func queryUserRootCgroup(ctx context.Context, systemctlBin string, env []string) (string, error) {
-	cmd := exec.CommandContext(ctx, systemctlBin,
-		"--user", "show", "-p", "ControlGroup", "--value", "--", "-.slice")
+func runSystemctl(ctx context.Context, systemctlBin string, env []string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, systemctlBin, append([]string{"--user"}, args...)...)
 	cmd.Env = env
 	var out, errBuf bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errBuf
 	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(errBuf.String())
-		if msg != "" {
-			return "", fmt.Errorf("%v: %s", err, msg)
+		if msg := strings.TrimSpace(errBuf.String()); msg != "" {
+			return "", fmt.Errorf("%w: %s", err, msg)
 		}
 		return "", err
 	}
-	rel := strings.TrimSpace(out.String())
+	return out.String(), nil
+}
+
+func queryUserRootCgroup(ctx context.Context, systemctlBin string, env []string) (string, error) {
+	out, err := runSystemctl(ctx, systemctlBin, env, "show", "-p", "ControlGroup", "--value", "--", "-.slice")
+	if err != nil {
+		return "", err
+	}
+	rel := strings.TrimSpace(out)
 	if rel == "" || !strings.HasPrefix(rel, "/") {
 		return "", fmt.Errorf("empty ControlGroup from user systemd manager")
 	}
@@ -902,28 +793,19 @@ func queryUserRootCgroup(ctx context.Context, systemctlBin string, env []string)
 }
 
 func queryScopeProps(ctx context.Context, systemctlBin string, env []string, unitName string) (scopeProps, error) {
-	cmd := exec.CommandContext(ctx, systemctlBin,
-		"--user", "show",
+	out, err := runSystemctl(ctx, systemctlBin, env,
+		"show",
 		"-p", "LoadState",
 		"-p", "ActiveState",
-		"-p", "SubState",
 		"-p", "Result",
 		"-p", "ControlGroup",
 		"-p", "MemoryPeak",
 		"-p", "MemoryCurrent",
 		"--", unitName)
-	cmd.Env = env
-	var out, errBuf bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errBuf
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(errBuf.String())
-		if msg != "" {
-			return scopeProps{}, fmt.Errorf("%w: %s", err, msg)
-		}
+	if err != nil {
 		return scopeProps{}, err
 	}
-	parsed := parseSystemctlShow(out.String())
+	parsed := parseSystemctlShow(out)
 	if parsed.LoadState == "" && parsed.ActiveState == "" {
 		return scopeProps{}, errors.New("empty systemctl show output")
 	}
@@ -944,37 +826,14 @@ func queryScopeDirFromSystemd(systemctlBin string, env []string, cgroupRoot, uni
 	return dir
 }
 
-var errUnitNotLoaded = errors.New("unit not loaded")
-
 func systemctlKillScope(ctx context.Context, systemctlBin string, env []string, unitName string) error {
-	cmd := exec.CommandContext(ctx, systemctlBin,
-		"--user", "kill", "--signal=SIGKILL", "--", unitName)
-	cmd.Env = env
-	var errBuf bytes.Buffer
-	cmd.Stderr = &errBuf
-	err := cmd.Run()
-	if err != nil && isUnitNotLoadedMsg(errBuf.String()) {
-		return errUnitNotLoaded
-	}
+	_, err := runSystemctl(ctx, systemctlBin, env, "kill", "--signal=SIGKILL", "--", unitName)
 	return err
 }
 
 func resetFailedScopeCmd(ctx context.Context, systemctlBin string, env []string, unitName string) error {
-	cmd := exec.CommandContext(ctx, systemctlBin,
-		"--user", "reset-failed", "--", unitName)
-	cmd.Env = env
-	var errBuf bytes.Buffer
-	cmd.Stderr = &errBuf
-	err := cmd.Run()
-	if err != nil && isUnitNotLoadedMsg(errBuf.String()) {
-		return errUnitNotLoaded
-	}
+	_, err := runSystemctl(ctx, systemctlBin, env, "reset-failed", "--", unitName)
 	return err
-}
-
-func isUnitNotLoadedMsg(msg string) bool {
-	lower := strings.ToLower(msg)
-	return strings.Contains(lower, "not loaded") || strings.Contains(lower, "could not be found")
 }
 
 // writeCgroupKill terminates every process inside the transient scope by writing
@@ -1009,7 +868,6 @@ func dirExists(dir string) bool {
 }
 
 type systemdRunCaps struct {
-	majorVersion   int
 	noExpandEnv    bool
 	oomPolicyScope bool
 }
@@ -1025,7 +883,7 @@ func probeSystemdRunCaps(ctx context.Context, systemdRunBin string) (systemdRunC
 		return cached.(systemdRunCaps), nil
 	}
 
-	verCtx, cancelVer := boundedContext(ctx, systemdCtlTimeout)
+	verCtx, cancelVer := context.WithTimeout(ctx, systemdCtlTimeout)
 	defer cancelVer()
 	verOut, err := exec.CommandContext(verCtx, systemdRunBin, "--version").CombinedOutput()
 	if err != nil {
@@ -1036,7 +894,7 @@ func probeSystemdRunCaps(ctx context.Context, systemdRunBin string) (systemdRunC
 		return systemdRunCaps{}, fmt.Errorf("probe systemd-run --version: unrecognized output %q", firstErrorLine(verOut))
 	}
 
-	helpCtx, cancelHelp := boundedContext(ctx, systemdCtlTimeout)
+	helpCtx, cancelHelp := context.WithTimeout(ctx, systemdCtlTimeout)
 	defer cancelHelp()
 	helpOut, err := exec.CommandContext(helpCtx, systemdRunBin, "--help").CombinedOutput()
 	if err != nil {
@@ -1044,7 +902,6 @@ func probeSystemdRunCaps(ctx context.Context, systemdRunBin string) (systemdRunC
 	}
 
 	caps := systemdRunCaps{
-		majorVersion:   major,
 		noExpandEnv:    strings.Contains(string(helpOut), "--expand-environment"),
 		oomPolicyScope: major >= 253,
 	}
@@ -1094,12 +951,7 @@ func safeCgroupSubdir(cgroupRoot, rel string) (string, bool) {
 		return "", false
 	}
 	root := filepath.Clean(cgroupRoot)
-	joined := filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(cleanedRel, "/")))
-	check, err := filepath.Rel(root, joined)
-	if err != nil || check == "." || strings.HasPrefix(check, "..") {
-		return "", false
-	}
-	return joined, true
+	return filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(cleanedRel, "/"))), true
 }
 
 func safeScopeDir(cgroupRoot, rel, unitName string) (string, bool) {
@@ -1129,15 +981,6 @@ func parseCgroupV2Path(content string) (string, bool) {
 	return "", false
 }
 
-func containsControllerToken(content, controller string) bool {
-	for _, tok := range strings.Fields(content) {
-		if tok == controller {
-			return true
-		}
-	}
-	return false
-}
-
 func parseMemoryEventsOOMKill(content string) int64 {
 	var total int64
 	for _, line := range strings.Split(content, "\n") {
@@ -1161,9 +1004,6 @@ func parseSystemctlShow(content string) scopeProps {
 	var p scopeProps
 	for _, line := range strings.Split(content, "\n") {
 		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
 		eq := strings.IndexByte(line, '=')
 		if eq <= 0 {
 			continue
@@ -1175,8 +1015,6 @@ func parseSystemctlShow(content string) scopeProps {
 			p.LoadState = v
 		case "ActiveState":
 			p.ActiveState = v
-		case "SubState":
-			p.SubState = v
 		case "Result":
 			p.Result = v
 		case "ControlGroup":
@@ -1195,12 +1033,7 @@ func parseSystemctlShow(content string) scopeProps {
 }
 
 func parsePositiveInt64(raw string) (int64, bool) {
-	s := strings.TrimSpace(raw)
-	if s == "" || s == "[not set]" || s == "infinity" || s == "max" {
-		return 0, false
-	}
-	// systemd encodes unset uint64 counters as math.MaxUint64 in some properties.
-	u, err := strconv.ParseUint(s, 10, 64)
+	u, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
 	if err != nil || u == 0 || u > 1<<62 {
 		return 0, false
 	}
@@ -1220,15 +1053,6 @@ func updateMaxInt64(dst *atomic.Int64, val int64) {
 			return
 		}
 	}
-}
-
-func boundedContext(parent context.Context, d time.Duration) (context.Context, context.CancelFunc) {
-	if dl, ok := parent.Deadline(); ok {
-		if time.Until(dl) <= d {
-			return context.WithCancel(parent)
-		}
-	}
-	return context.WithTimeout(parent, d)
 }
 
 type scopeCreateWatch struct {
