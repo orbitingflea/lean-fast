@@ -6,6 +6,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type parser struct {
@@ -397,8 +398,70 @@ func (p *parser) parseValue() (any, *tableNode, error) {
 		if fv, ok := parseTOMLFloat(tok); ok {
 			return fv, nil, nil
 		}
+		if dt, ok := p.parseTOMLDateTime(tok); ok {
+			return dt, nil, nil
+		}
 		return nil, nil, p.errf("invalid value %q", tok)
 	}
+}
+
+func (p *parser) parseTOMLDateTime(tok string) (string, bool) {
+	if isTOMLDate(tok) {
+		if !p.eof() && p.src[p.pos] == ' ' {
+			saved := p.pos
+			p.pos++
+			tStart := p.pos
+			for !p.eof() {
+				c := p.src[p.pos]
+				if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' || c == ']' || c == '}' || c == '#' {
+					break
+				}
+				p.pos++
+			}
+			tTok := string(p.src[tStart:p.pos])
+			if isTOMLTimeOrOffset(tTok) {
+				return tok + " " + tTok, true
+			}
+			p.pos = saved
+		}
+		return tok, true
+	}
+	if isTOMLDateTime(tok) || isTOMLLocalTime(tok) {
+		return tok, true
+	}
+	return "", false
+}
+
+func isTOMLDate(s string) bool {
+	if len(s) != 10 {
+		return false
+	}
+	_, err := time.Parse("2006-01-02", s)
+	return err == nil
+}
+
+func isTOMLLocalTime(s string) bool {
+	if len(s) < 8 {
+		return false
+	}
+	_, err := time.Parse("15:04:05.999999999", s)
+	return err == nil
+}
+
+func isTOMLTimeOrOffset(s string) bool {
+	if isTOMLLocalTime(s) {
+		return true
+	}
+	norm := strings.Replace(s, "z", "Z", 1)
+	_, err := time.Parse("2006-01-02T15:04:05.999999999Z07:00", "2000-01-01T"+norm)
+	return err == nil
+}
+
+func isTOMLDateTime(s string) bool {
+	if len(s) < 19 || (s[10] != 'T' && s[10] != 't') {
+		return false
+	}
+	return isTOMLDate(s[:10]) && isTOMLTimeOrOffset(s[11:])
 }
 
 func validDigitRun(s string, isDigit func(byte) bool) bool {

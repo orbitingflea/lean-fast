@@ -574,6 +574,8 @@ func ParseLeanStringAt(s string, start int) (string, int, bool) {
 				sb.WriteByte('\\')
 			case '\'':
 				sb.WriteByte('\'')
+			case '{':
+				sb.WriteByte('{')
 			case 'x':
 				if i+2 > len(s) {
 					return "", 0, false

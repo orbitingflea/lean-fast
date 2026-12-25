@@ -103,10 +103,20 @@ x = 1
 
 [parent]
 y = 2
+
+[dates]
+d = 2024-01-02
+ts = 1979-05-27T07:32:00Z
+ts_space = 1979-05-27 07:32:00-07:00
+lt = 07:32:00.5
 `
 	got, err := ParseMap([]byte(input))
 	if err != nil {
 		t.Fatalf("ParseMap valid edge cases: %v", err)
+	}
+	dates := got["dates"].(map[string]any)
+	if dates["d"] != "2024-01-02" || dates["ts"] != "1979-05-27T07:32:00Z" || dates["ts_space"] != "1979-05-27 07:32:00-07:00" || dates["lt"] != "07:32:00.5" {
+		t.Fatalf("dates = %#v", dates)
 	}
 	if got["z"] != uint64(0) || got["pz"] != uint64(0) || got["mz"] != uint64(0) {
 		t.Fatalf("zeros = %v %v %v", got["z"], got["pz"], got["mz"])

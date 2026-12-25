@@ -18,6 +18,7 @@ func TestParseLeanStringAtEscapes(t *testing.T) {
 		{"hex_high_utf8", `"\xe9"`, "\u00e9"},
 		{"hex_0x80_utf8", `"\x80"`, "\u0080"},
 		{"unicode_escape", `"\u03b1"`, "α"},
+		{"interpolated_open_brace", `"expected \{ got"`, "expected { got"},
 	}
 	for _, tc := range valid {
 		t.Run(tc.name, func(t *testing.T) {
@@ -48,5 +49,13 @@ func TestParseLeanStringAtEscapes(t *testing.T) {
 				t.Fatalf("ParseLeanStringAt(%q) = (%q, %d, true), want false", tc.src, got, end)
 			}
 		})
+	}
+}
+
+func TestAnalyzeSourceHandlesInterpolatedBraceEscape(t *testing.T) {
+	src := "def f := do\n  throwError \"expected \\{ got\"\n  let _ ← IO.FS.readFile \"x\"\n"
+	a := AnalyzeSource([]byte(src))
+	if !a.HasRelativeIO {
+		t.Fatalf("AnalyzeSource missed IO.FS.readFile after unprefixed interpolated string with \\{")
 	}
 }
