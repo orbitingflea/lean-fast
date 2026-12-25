@@ -32,16 +32,30 @@ func openNoFollow(path string, mode openMode) (*os.File, error) {
 		if err != nil {
 			return nil, &os.PathError{Op: "open", Path: path, Err: err}
 		}
-		f := os.NewFile(uintptr(fd), path)
-		fi, serr := f.Stat()
-		if serr != nil || !fi.Mode().IsRegular() {
-			_ = f.Close()
-			if serr != nil {
-				return nil, serr
+		var st syscall.Stat_t
+		for {
+			err = syscall.Fstat(fd, &st)
+			if err != syscall.EINTR {
+				break
 			}
+		}
+		if err != nil {
+			_ = syscall.Close(fd)
+			return nil, &os.PathError{Op: "stat", Path: path, Err: err}
+		}
+		if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+			_ = syscall.Close(fd)
 			return nil, fmt.Errorf("tickets: %s is not a regular file", filepath.Base(path))
 		}
-		return f, nil
+		// Clear O_NONBLOCK before os.NewFile so Go does not try to register
+		// regular files with epoll/kqueue (failing with EPERM on Linux).
+		if flags&syscall.O_NONBLOCK != 0 {
+			if err := syscall.SetNonblock(fd, false); err != nil {
+				_ = syscall.Close(fd)
+				return nil, &os.PathError{Op: "fcntl", Path: path, Err: err}
+			}
+		}
+		return os.NewFile(uintptr(fd), path), nil
 	}
 }
 

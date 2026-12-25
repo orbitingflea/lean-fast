@@ -1505,3 +1505,92 @@ func TestJobSessionPassesQueuedExclusive(t *testing.T) {
 		t.Fatalf("AcquireJobSession under a granted exclusive = %+v, want ErrQueueTimedOut", f)
 	}
 }
+
+func TestOpenNoFollowRejectsFIFOAndClearsNonblock(t *testing.T) {
+	clearLimitEnv(t)
+	dir := t.TempDir()
+	tdir := filepath.Join(dir, ticketsSubdir)
+	if err := os.MkdirAll(tdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// FIFO masquerading as a ticket file must fail immediately without blocking.
+	fifoTicket := filepath.Join(tdir, "check-fifo.lock")
+	if err := syscall.Mkfifo(fifoTicket, 0o600); err != nil {
+		t.Fatalf("mkfifo ticket: %v", err)
+	}
+	if _, err := openNoFollow(fifoTicket, modeRO); err == nil {
+		t.Fatal("openNoFollow(modeRO) must reject FIFO")
+	}
+	if _, err := Inspect(dir); err == nil {
+		t.Fatal("Inspect must reject FIFO ticket")
+	}
+	if err := os.Remove(fifoTicket); err != nil {
+		t.Fatal(err)
+	}
+
+	// FIFO masquerading as checkin.lock must fail immediately without blocking.
+	fifoGate := filepath.Join(tdir, gateFileName)
+	if err := syscall.Mkfifo(fifoGate, 0o600); err != nil {
+		t.Fatalf("mkfifo gate: %v", err)
+	}
+	if _, err := openNoFollow(fifoGate, modeRWCreate); err == nil {
+		t.Fatal("openNoFollow(modeRWCreate) must reject FIFO")
+	}
+	if _, _, f := AcquireCheck(context.Background(), dir, 10, time.Second); f == nil || f.Kind != abstract.ErrOther {
+		t.Fatalf("AcquireCheck on FIFO gate = %+v, want ErrOther", f)
+	}
+	if err := os.Remove(fifoGate); err != nil {
+		t.Fatal(err)
+	}
+
+	// Directory masquerading as a ticket file must be rejected.
+	dirTicket := filepath.Join(tdir, "check-dir.lock")
+	if err := os.Mkdir(dirTicket, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openNoFollow(dirTicket, modeRO); err == nil {
+		t.Fatal("openNoFollow(modeRO) must reject directory")
+	}
+	if err := os.Remove(dirTicket); err != nil {
+		t.Fatal(err)
+	}
+
+	// Regular files opened in every mode must keep FD_CLOEXEC and clear O_NONBLOCK.
+	regPath := filepath.Join(tdir, "regular.lock")
+	for _, tc := range []struct {
+		name string
+		mode openMode
+	}{
+		{"modeCreateExcl", modeCreateExcl},
+		{"modeRO", modeRO},
+		{"modeRW", modeRW},
+		{"modeRWCreate", modeRWCreate},
+	} {
+		f, err := openNoFollow(regPath, tc.mode)
+		if err != nil {
+			t.Fatalf("openNoFollow(%s): %v", tc.name, err)
+		}
+		rc, err := f.SyscallConn()
+		if err != nil {
+			_ = f.Close()
+			t.Fatalf("%s SyscallConn: %v", tc.name, err)
+		}
+		var fdFlags, flFlags uintptr
+		var fdErrno, flErrno syscall.Errno
+		if err := rc.Control(func(fd uintptr) {
+			fdFlags, _, fdErrno = syscall.Syscall(syscall.SYS_FCNTL, fd, syscall.F_GETFD, 0)
+			flFlags, _, flErrno = syscall.Syscall(syscall.SYS_FCNTL, fd, syscall.F_GETFL, 0)
+		}); err != nil {
+			_ = f.Close()
+			t.Fatalf("%s Control: %v", tc.name, err)
+		}
+		_ = f.Close()
+		if fdErrno != 0 || fdFlags&syscall.FD_CLOEXEC == 0 {
+			t.Fatalf("%s: expected FD_CLOEXEC set, flags=%#x errno=%v", tc.name, fdFlags, fdErrno)
+		}
+		if flErrno != 0 || flFlags&syscall.O_NONBLOCK != 0 {
+			t.Fatalf("%s: expected O_NONBLOCK cleared, flags=%#x errno=%v", tc.name, flFlags, flErrno)
+		}
+	}
+}
