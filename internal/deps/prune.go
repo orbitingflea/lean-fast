@@ -338,53 +338,47 @@ func collectCacheProtected(ctx context.Context, idx *projectIndex) map[string][]
 			}
 			continue
 		}
-		if p.hints.HasCacheExe {
-			for _, ex := range p.hints.CacheExes {
-				searchDirs := p.srcDirs
-				if sd := resolvePkgHintSubDir(p.rootDir, p.cfg.PkgSrcDir, ex.SrcDir); sd != "" {
-					searchDirs = append([]string{sd}, searchDirs...)
-				}
-				if ex.Root == "" {
-					addRule(p, "cache")
-					addRule(p, "cache/")
-					for _, sd := range searchDirs {
-						enq(filepath.Join(sd, "cache.lean"))
-						enqTree(sd, []string{"cache"})
-					}
-					protectMathlibFallback(p)
-					continue
-				}
-				rel, segs, ok := modRelPath(ex.Root)
-				if !ok {
-					continue
-				}
-				stem := strings.Join(segs, "/")
-				addRule(p, stem)
+		for _, ex := range p.hints.CacheExes {
+			searchDirs := p.srcDirs
+			if sd := resolvePkgHintSubDir(p.rootDir, p.cfg.PkgSrcDir, ex.SrcDir); sd != "" {
+				searchDirs = append([]string{sd}, searchDirs...)
+			}
+			if ex.Root == "" {
+				addRule(p, "cache")
+				addRule(p, "cache/")
 				for _, sd := range searchDirs {
-					enq(filepath.Join(sd, rel))
+					enq(filepath.Join(sd, "cache.lean"))
+					enqTree(sd, []string{"cache"})
 				}
-				ns := segs[0]
-				if len(segs) > 1 {
-					ns = strings.Join(segs[:len(segs)-1], "/")
-				}
-				if !otherLibOwns(p.cfg, p.hints.LibNames, ns) {
-					addRule(p, ns)
-					addRule(p, ns+"/")
-					nsSegs := segs
-					if len(segs) > 1 {
-						nsSegs = segs[:len(segs)-1]
-					}
-					for _, sd := range searchDirs {
-						enqTree(sd, nsSegs)
-					}
-				} else if len(segs) > 1 {
-					addRule(p, stem+"/")
-				}
-			}
-			if isMathlibName(p.name) || isMathlibName(p.cfg.PkgName) {
 				protectMathlibFallback(p)
+				continue
 			}
-			continue
+			rel, segs, ok := modRelPath(ex.Root)
+			if !ok {
+				continue
+			}
+			stem := strings.Join(segs, "/")
+			addRule(p, stem)
+			for _, sd := range searchDirs {
+				enq(filepath.Join(sd, rel))
+			}
+			ns := segs[0]
+			if len(segs) > 1 {
+				ns = strings.Join(segs[:len(segs)-1], "/")
+			}
+			if !otherLibOwns(p.cfg, p.hints.LibNames, ns) {
+				addRule(p, ns)
+				addRule(p, ns+"/")
+				nsSegs := segs
+				if len(segs) > 1 {
+					nsSegs = segs[:len(segs)-1]
+				}
+				for _, sd := range searchDirs {
+					enqTree(sd, nsSegs)
+				}
+			} else if len(segs) > 1 {
+				addRule(p, stem+"/")
+			}
 		}
 		if isMathlibName(p.name) || isMathlibName(p.cfg.PkgName) {
 			protectMathlibFallback(p)

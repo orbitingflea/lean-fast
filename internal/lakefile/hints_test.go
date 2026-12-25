@@ -17,7 +17,7 @@ func TestScanDynamicLakefileHintsEdgeCases(t *testing.T) {
 		"  require beta\r\n" +
 		"@[default_target] lean_exe cache { root := `\u00abCache\u00bb.Main, srcDir := \"tools\" }\r\n"
 	h := ScanDynamicHints([]byte(src))
-	if h.PkgName != "my-pkg" || h.PkgSrcDir != "src" || !h.HasCacheExe {
+	if h.PkgName != "my-pkg" || h.PkgSrcDir != "src" || len(h.CacheExes) == 0 {
 		t.Fatalf("unexpected hints: %+v", h)
 	}
 	wantReq := []string{"batteries", "alpha", "beta"}
@@ -147,8 +147,8 @@ func TestScanDynamicLakefileHintsMetaIfVariants(t *testing.T) {
 			if !reflect.DeepEqual(h.Requires, tc.wantReqs) {
 				t.Fatalf("requires = %v, want %v", h.Requires, tc.wantReqs)
 			}
-			if h.HasCacheExe != tc.wantExe {
-				t.Fatalf("hasCacheExe = %v, want %v", h.HasCacheExe, tc.wantExe)
+			if (len(h.CacheExes) > 0) != tc.wantExe {
+				t.Fatalf("hasCacheExe = %v, want %v", len(h.CacheExes) > 0, tc.wantExe)
 			}
 			if tc.wantRoot != "" && (len(h.CacheExes) != 1 || h.CacheExes[0].Root != tc.wantRoot) {
 				t.Fatalf("cacheExes = %+v, want root %q", h.CacheExes, tc.wantRoot)
@@ -171,7 +171,7 @@ func TestScanDynamicLakefileHintsCommentAndLiteralGuards(t *testing.T) {
 		"/- leadA -/ /- leadB -/ lean_exe cache where\n" +
 		"/- inline doc -/  root := `Cache.Main\n"
 	h := ScanDynamicHints([]byte(src))
-	if h.PkgName != "mypkg" || h.PkgSrcDir != "src" || !h.HasCacheExe {
+	if h.PkgName != "mypkg" || h.PkgSrcDir != "src" || len(h.CacheExes) == 0 {
 		t.Fatalf("unexpected hints: %+v", h)
 	}
 	if len(h.CacheExes) != 1 || h.CacheExes[0].Root != "Cache.Main" {
@@ -206,7 +206,7 @@ func TestScanDynamicLakefileHintsCommentAndLiteralGuards(t *testing.T) {
 		"    {pkg.baseName}\"\n"
 	h2 := ScanDynamicHints([]byte(realStyle))
 	wantReq := []string{"batteries", "Qq", "proofwidgets"}
-	if h2.PkgName != "mathlib" || !h2.HasCacheExe || !reflect.DeepEqual(h2.Requires, wantReq) {
+	if h2.PkgName != "mathlib" || len(h2.CacheExes) == 0 || !reflect.DeepEqual(h2.Requires, wantReq) {
 		t.Fatalf("real-style hints = %+v, want pkg=mathlib hasCacheExe=true reqs=%v", h2, wantReq)
 	}
 	if len(h2.CacheExes) != 1 || h2.CacheExes[0].Root != "Cache.Main" {

@@ -40,9 +40,9 @@ func parseDeclarativeLean(projRoot string, data []byte) (Config, error) {
 		if blk == "" {
 			continue
 		}
-		kw0, _ := splitFirstWord(blk)
+		kw0, afterKW0 := splitFirstWord(blk)
 		if kw0 == "attribute" {
-			defTargets, ok := parseAttributeDefaultTarget(blk)
+			defTargets, ok := parseAttributeDefaultTarget(afterKW0)
 			if !ok {
 				return Config{}, fmt.Errorf("%w: unsupported attribute directive %q", ErrEvalRequired, firstLinePreview(blk))
 			}
@@ -233,7 +233,6 @@ func parsePackageDecl(afterKW string, out *Config) error {
 			out.PkgWeakArgOpts = append(out.PkgWeakArgOpts, res.Opts...)
 			out.PkgDynlibs = append(out.PkgDynlibs, res.Dynlibs...)
 			out.PkgPlugins = append(out.PkgPlugins, res.Plugins...)
-			out.PkgWeakMaxMemoryMB = res.MaxMemoryMB
 		case "moreLeanArgs":
 			arr, ok := parseStringArrayLiteral(f.expr)
 			if !ok {
@@ -246,7 +245,6 @@ func parsePackageDecl(afterKW string, out *Config) error {
 			out.PkgMoreArgOpts = append(out.PkgMoreArgOpts, res.Opts...)
 			out.PkgDynlibs = append(out.PkgDynlibs, res.Dynlibs...)
 			out.PkgPlugins = append(out.PkgPlugins, res.Plugins...)
-			out.PkgMoreMaxMemoryMB = res.MaxMemoryMB
 		case "leanOptions":
 			opts, ok := parseOptionArrayLiteral(f.expr)
 			if !ok {
@@ -373,7 +371,6 @@ func parseDeclarativeTarget(afterKW string, isExe bool) (LibTargetSpec, error) {
 					return LibTargetSpec{}, err
 				}
 				spec.WeakArgOpts = res.Opts
-				spec.WeakMaxMemoryMB = res.MaxMemoryMB
 				spec.Dynlibs = append(spec.Dynlibs, res.Dynlibs...)
 				spec.Plugins = append(spec.Plugins, res.Plugins...)
 			case "moreLeanArgs":
@@ -386,7 +383,6 @@ func parseDeclarativeTarget(afterKW string, isExe bool) (LibTargetSpec, error) {
 					return LibTargetSpec{}, err
 				}
 				spec.MoreArgOpts = res.Opts
-				spec.MoreMaxMemoryMB = res.MaxMemoryMB
 				spec.Dynlibs = append(spec.Dynlibs, res.Dynlibs...)
 				spec.Plugins = append(spec.Plugins, res.Plugins...)
 			case "leanOptions":
@@ -447,9 +443,7 @@ func parseWhereFields(body, owner string) ([]whereField, error) {
 			nextTrim := strings.TrimSpace(nextRaw)
 			if nextTrim == "" {
 				if !balancedDelims(strings.Join(valLines, "\n")) {
-					i++
 					valLines = append(valLines, "")
-					continue
 				}
 				i++
 				continue
@@ -834,12 +828,7 @@ func findMatchingBracket(s string, openIdx int, openChar, closeChar byte) int {
 	return -1
 }
 
-func parseAttributeDefaultTarget(blk string) ([]string, bool) {
-	s := strings.TrimSpace(blk)
-	kw, rest := splitFirstWord(s)
-	if kw != "attribute" {
-		return nil, false
-	}
+func parseAttributeDefaultTarget(rest string) ([]string, bool) {
 	rest = strings.TrimSpace(rest)
 	if !strings.HasPrefix(rest, "[") {
 		return nil, false
@@ -852,9 +841,6 @@ func parseAttributeDefaultTarget(blk string) ([]string, bool) {
 		return nil, false
 	}
 	tail := strings.TrimSpace(rest[closeIdx+1:])
-	if tail == "" {
-		return nil, false
-	}
 	var names []string
 	for tail != "" {
 		tok, next, ok := consumeDeclNameToken(tail)
@@ -953,9 +939,6 @@ func parseLeanSymbol(expr string) (string, bool) {
 		if body == "" {
 			return "", false
 		}
-	}
-	if len(parts) == 0 {
-		return "", false
 	}
 	return strings.Join(parts, ".") + globSuffix, true
 }
@@ -1211,33 +1194,9 @@ func parseLeanNatLiteral(raw string) (int64, bool) {
 		return 0, false
 	}
 	digits := strings.ReplaceAll(digitsRaw, "_", "")
-	if digits == "" {
+	uv, err := strconv.ParseUint(digits, base, 63)
+	if err != nil {
 		return 0, false
 	}
-	for i := 0; i < len(digits); i++ {
-		c := digits[i]
-		switch base {
-		case 2:
-			if c != '0' && c != '1' {
-				return 0, false
-			}
-		case 8:
-			if c < '0' || c > '7' {
-				return 0, false
-			}
-		case 10:
-			if c < '0' || c > '9' {
-				return 0, false
-			}
-		case 16:
-			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-				return 0, false
-			}
-		}
-	}
-	iv, err := strconv.ParseInt(digits, base, 64)
-	if err != nil || iv < 0 {
-		return 0, false
-	}
-	return iv, true
+	return int64(uv), true
 }

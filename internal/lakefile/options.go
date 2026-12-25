@@ -3,7 +3,6 @@ package lakefile
 import (
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -23,12 +22,8 @@ type LeanOption struct {
 	Value any    `json:"value"`
 }
 
-// splitWeakOptionName splits a `weak.<name>` prefix cleanly.
-func splitWeakOptionName(name string) (canonical string, isWeak bool) {
-	if strings.HasPrefix(name, "weak.") && len(name) > len("weak.") {
-		return name[len("weak."):], true
-	}
-	return name, false
+func isWeakOptionName(name string) bool {
+	return strings.HasPrefix(name, "weak.") && len(name) > len("weak.")
 }
 
 // normalizeLeanOption validates name/value domains and normalizes integral numeric types to int64.
@@ -44,43 +39,10 @@ func normalizeLeanOption(opt LeanOption) (LeanOption, error) {
 		return LeanOption{Name: opt.Name, Value: v}, nil
 	case int:
 		return LeanOption{Name: opt.Name, Value: int64(v)}, nil
-	case int8:
-		return LeanOption{Name: opt.Name, Value: int64(v)}, nil
-	case int16:
-		return LeanOption{Name: opt.Name, Value: int64(v)}, nil
-	case int32:
-		return LeanOption{Name: opt.Name, Value: int64(v)}, nil
 	case int64:
 		return LeanOption{Name: opt.Name, Value: v}, nil
-	case uint:
-		if uint64(v) > math.MaxInt64 {
-			return LeanOption{}, fmt.Errorf("lean option %q integer %d overflows int64", opt.Name, v)
-		}
-		return LeanOption{Name: opt.Name, Value: int64(v)}, nil
-	case uint8:
-		return LeanOption{Name: opt.Name, Value: int64(v)}, nil
-	case uint16:
-		return LeanOption{Name: opt.Name, Value: int64(v)}, nil
 	case uint32:
 		return LeanOption{Name: opt.Name, Value: int64(v)}, nil
-	case uint64:
-		if v > math.MaxInt64 {
-			return LeanOption{}, fmt.Errorf("lean option %q integer %d overflows int64", opt.Name, v)
-		}
-		return LeanOption{Name: opt.Name, Value: int64(v)}, nil
-	case json.Number:
-		if iv, err := v.Int64(); err == nil {
-			return LeanOption{Name: opt.Name, Value: iv}, nil
-		}
-		fv, err := v.Float64()
-		if err != nil {
-			return LeanOption{}, fmt.Errorf("lean option %q invalid number %q: %w", opt.Name, v.String(), err)
-		}
-		iv, ok := exactFloat64ToInt64(fv)
-		if !ok {
-			return LeanOption{}, fmt.Errorf("lean option %q requires integral value, got %s", opt.Name, v.String())
-		}
-		return LeanOption{Name: opt.Name, Value: iv}, nil
 	case float64:
 		iv, ok := exactFloat64ToInt64(v)
 		if !ok {
@@ -127,8 +89,8 @@ func FoldLeanOptions(layers ...[]LeanOption) []LeanOption {
 		keys = append(keys, k)
 	}
 	sort.Slice(keys, func(i, j int) bool {
-		_, wi := splitWeakOptionName(keys[i])
-		_, wj := splitWeakOptionName(keys[j])
+		wi := isWeakOptionName(keys[i])
+		wj := isWeakOptionName(keys[j])
 		if wi != wj {
 			return wi
 		}
@@ -193,18 +155,15 @@ func SemanticOptionsHash(opts []LeanOption, extDigest fsutil.Hash256) (fsutil.Ha
 	return out, nil
 }
 
-var buildTypeRankMap = map[string]int{
-	"debug":          0,
-	"relwithdebinfo": 1,
-	"minsizerel":     2,
-	"release":        3,
-}
+var canonicalBuildTypes = [...]string{"debug", "relWithDebInfo", "minSizeRel", "release"}
 
-var canonicalBuildTypeMap = map[string]string{
-	"debug":          "debug",
-	"relwithdebinfo": "relWithDebInfo",
-	"minsizerel":     "minSizeRel",
-	"release":        "release",
+func buildTypeRank(s string) int {
+	for i, bt := range canonicalBuildTypes {
+		if strings.EqualFold(s, bt) {
+			return i
+		}
+	}
+	return -1
 }
 
 // normalizeBuildType parses and canonicalizes a Lake `BuildType` string.
@@ -215,16 +174,15 @@ func normalizeBuildType(raw string) (string, error) {
 	}
 	s = strings.TrimPrefix(s, "BuildType.")
 	s = strings.TrimPrefix(s, ".")
-	s = strings.Trim(s, `"'`)
-	low := strings.ToLower(strings.TrimSpace(s))
-	if low == "" {
+	s = strings.TrimSpace(strings.Trim(s, `"'`))
+	if s == "" {
 		return "", nil
 	}
-	canon, ok := canonicalBuildTypeMap[low]
-	if !ok {
+	idx := buildTypeRank(s)
+	if idx < 0 {
 		return "", fmt.Errorf("unsupported buildType %q", raw)
 	}
-	return canon, nil
+	return canonicalBuildTypes[idx], nil
 }
 
 // EffectiveBuildType returns `min(pkgBT, targetBT)` matching Lake's build-type lattice.
@@ -237,12 +195,12 @@ func EffectiveBuildType(pkgBT, targetBT string) string {
 	if t == "" {
 		t = "release"
 	}
-	pr, okP := buildTypeRankMap[strings.ToLower(p)]
-	tr, okT := buildTypeRankMap[strings.ToLower(t)]
-	if !okP {
+	pr := buildTypeRank(p)
+	tr := buildTypeRank(t)
+	if pr < 0 {
 		return t
 	}
-	if !okT || pr <= tr {
+	if tr < 0 || pr <= tr {
 		return p
 	}
 	return t
@@ -256,18 +214,12 @@ func BuildTypeLeanOptions(bt string) []LeanOption {
 	return nil
 }
 
-// extractedLeanArgs holds compiler options, dynamic libraries, plugins, and per-instance memory
-// limit parsed from a `weakLeanArgs` or `moreLeanArgs` slice.
 type extractedLeanArgs struct {
-	Opts        []LeanOption
-	Dynlibs     []string
-	Plugins     []string
-	MaxMemoryMB int64
+	Opts    []LeanOption
+	Dynlibs []string
+	Plugins []string
 }
 
-// extractLeanArgs extracts `-D`, `--load-dynlib`, `--plugin`, and runtime flags (capturing
-// `-M`/`--memory` into `MaxMemoryMB`) from `weakLeanArgs` / `moreLeanArgs`, failing closed on
-// unknown compiler flags.
 func extractLeanArgs(args []string, fieldName string) (extractedLeanArgs, error) {
 	if len(args) == 0 {
 		return extractedLeanArgs{}, nil
@@ -313,23 +265,17 @@ func extractLeanArgs(args []string, fieldName string) (extractedLeanArgs, error)
 				return extractedLeanArgs{}, fmt.Errorf("%s has trailing %s without value", fieldName, arg)
 			}
 			i++
-			mb, err := parseMemoryLimitMB(args[i], fieldName, arg)
-			if err != nil {
+			if err := validateMemoryLimitMB(args[i], fieldName, arg); err != nil {
 				return extractedLeanArgs{}, err
 			}
-			out.MaxMemoryMB = mb
 		case strings.HasPrefix(arg, "-M") && len(arg) > 2:
-			mb, err := parseMemoryLimitMB(arg[2:], fieldName, "-M")
-			if err != nil {
+			if err := validateMemoryLimitMB(arg[2:], fieldName, "-M"); err != nil {
 				return extractedLeanArgs{}, err
 			}
-			out.MaxMemoryMB = mb
 		case strings.HasPrefix(arg, "--memory="):
-			mb, err := parseMemoryLimitMB(strings.TrimPrefix(arg, "--memory="), fieldName, "--memory")
-			if err != nil {
+			if err := validateMemoryLimitMB(strings.TrimPrefix(arg, "--memory="), fieldName, "--memory"); err != nil {
 				return extractedLeanArgs{}, err
 			}
-			out.MaxMemoryMB = mb
 		case isTwoTokenRuntimeFlag(arg):
 			if i+1 >= len(args) {
 				return extractedLeanArgs{}, fmt.Errorf("%s has trailing %s without value", fieldName, arg)
@@ -378,18 +324,18 @@ func parseDefineFlag(rest string) (LeanOption, error) {
 	return normalizeLeanOption(LeanOption{Name: name, Value: val})
 }
 
-func parseMemoryLimitMB(raw, fieldName, flag string) (int64, error) {
+func validateMemoryLimitMB(raw, fieldName, flag string) error {
 	if raw == "" {
-		return 0, fmt.Errorf("%s has empty %s value", fieldName, flag)
+		return fmt.Errorf("%s has empty %s value", fieldName, flag)
 	}
 	if strings.HasPrefix(raw, "+") {
-		return 0, fmt.Errorf("%s %s expects non-negative integer MiB, got %q", fieldName, flag, raw)
+		return fmt.Errorf("%s %s expects non-negative integer MiB, got %q", fieldName, flag, raw)
 	}
 	mb, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || mb < 0 {
-		return 0, fmt.Errorf("%s %s expects non-negative integer MiB, got %q", fieldName, flag, raw)
+		return fmt.Errorf("%s %s expects non-negative integer MiB, got %q", fieldName, flag, raw)
 	}
-	return mb, nil
+	return nil
 }
 
 func isTwoTokenRuntimeFlag(arg string) bool {
@@ -417,16 +363,6 @@ func isShortAttachedRuntimeFlag(arg string) bool {
 		}
 	}
 	return true
-}
-
-func maxMemoryPrecedence(vals ...int64) int64 {
-	var best int64
-	for _, v := range vals {
-		if v > 0 {
-			best = v
-		}
-	}
-	return best
 }
 
 // TrimGuillemets removes outer `«...»` delimiters if present.
@@ -516,9 +452,9 @@ func ResolveSubPath(root, rel string) string {
 	return filepath.Join(root, filepath.FromSlash(rel))
 }
 
-// FinalizeConfig applies ONE canonical option-folding, srcDir resolution, and target-inheritance
-// pass regardless of whether Config originated from `lakefile.toml`, Lean evaluation, or the
-// declarative fallback.
+// FinalizeConfig applies one canonical option-folding, srcDir resolution, and target-inheritance
+// pass regardless of whether Config originated from `lakefile.toml`, declarative `lakefile.lean`,
+// or Lean evaluation fallback.
 func FinalizeConfig(cfg *Config, projRoot string) {
 	if strings.TrimSpace(cfg.PkgSrcDir) == "" {
 		cfg.PkgSrcDir = "."
@@ -531,24 +467,18 @@ func FinalizeConfig(cfg *Config, projRoot string) {
 		BuildTypeLeanOptions(EffectiveBuildType(cfg.PkgBuildType, "")),
 		cfg.PkgLeanOpts,
 	)
-	cfg.PkgMaxMemoryMB = maxMemoryPrecedence(cfg.PkgWeakMaxMemoryMB, cfg.PkgMoreMaxMemoryMB)
 	baseSrc := ResolveSubPath(projRoot, cfg.PkgSrcDir)
+	if len(cfg.Libs) == 0 && cfg.PkgName != "" {
+		cfg.Libs = append(cfg.Libs, LibTargetSpec{
+			Name:      cfg.PkgName,
+			Roots:     cleanModList([]string{cfg.PkgName}),
+			BuildType: cfg.PkgBuildType,
+		})
+	}
 	for i := range cfg.Libs {
 		l := &cfg.Libs[i]
-		sub := strings.TrimSpace(l.RelSrcDir)
-		var absSrc string
-		switch {
-		case sub != "" && filepath.IsAbs(sub):
-			absSrc = filepath.Clean(sub)
-		case sub != "":
-			absSrc = ResolveSubPath(baseSrc, sub)
-		case l.SrcDir != "":
-			absSrc = filepath.Clean(l.SrcDir)
-		default:
-			absSrc = baseSrc
-		}
-		l.SrcDir = absSrc
-		if rel, err := filepath.Rel(projRoot, absSrc); err == nil {
+		l.SrcDir = ResolveSubPath(baseSrc, strings.TrimSpace(l.RelSrcDir))
+		if rel, err := filepath.Rel(projRoot, l.SrcDir); err == nil {
 			l.RelSrcDir = filepath.ToSlash(rel)
 		} else {
 			l.RelSrcDir = "."
@@ -556,34 +486,5 @@ func FinalizeConfig(cfg *Config, projRoot string) {
 		l.PrecompileModules = cfg.PrecompileModules || l.PrecompileModules
 		l.RequiresModuleSystem = cfg.RequiresModuleSystem || l.RequiresModuleSystem
 		l.AllowNonModules = cfg.AllowNonModules || l.AllowNonModules
-		effBT := EffectiveBuildType(cfg.PkgBuildType, l.BuildType)
-		l.SemanticOpts = FoldLeanOptions(
-			cfg.PkgWeakArgOpts,
-			l.WeakArgOpts,
-			cfg.PkgMoreArgOpts,
-			l.MoreArgOpts,
-			BuildTypeLeanOptions(effBT),
-			cfg.PkgLeanOpts,
-			l.LeanOpts,
-		)
-		l.MaxMemoryMB = maxMemoryPrecedence(cfg.PkgWeakMaxMemoryMB, l.WeakMaxMemoryMB, cfg.PkgMoreMaxMemoryMB, l.MoreMaxMemoryMB)
-	}
-	if len(cfg.Libs) == 0 && cfg.PkgName != "" {
-		relSrc := "."
-		if rel, err := filepath.Rel(projRoot, baseSrc); err == nil {
-			relSrc = filepath.ToSlash(rel)
-		}
-		cfg.Libs = append(cfg.Libs, LibTargetSpec{
-			Name:                 cfg.PkgName,
-			SrcDir:               baseSrc,
-			RelSrcDir:            relSrc,
-			Roots:                cleanModList([]string{cfg.PkgName}),
-			SemanticOpts:         append([]LeanOption(nil), cfg.SemanticOpts...),
-			MaxMemoryMB:          maxMemoryPrecedence(cfg.PkgWeakMaxMemoryMB, cfg.PkgMoreMaxMemoryMB),
-			BuildType:            cfg.PkgBuildType,
-			PrecompileModules:    cfg.PrecompileModules,
-			RequiresModuleSystem: cfg.RequiresModuleSystem,
-			AllowNonModules:      cfg.AllowNonModules,
-		})
 	}
 }
