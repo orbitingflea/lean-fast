@@ -730,6 +730,34 @@ func TestUncappedCaptureStreamingAndBounds(t *testing.T) {
 		}
 	})
 
+	t.Run("captured mode forwards stdin", func(t *testing.T) {
+		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
+			Command:       "sh",
+			Args:          []string{"-c", "cat"},
+			CaptureOutput: true,
+		}, WithStdio(strings.NewReader("piped-in\n"), nil, nil))
+		if res.Failure != nil || res.ExitCode != 0 {
+			t.Fatalf("got code=%d failure=%+v", res.ExitCode, res.Failure)
+		}
+		if string(res.Stdout) != "piped-in\n" {
+			t.Fatalf("stdout=%q, want %q", string(res.Stdout), "piped-in\n")
+		}
+	})
+
+	t.Run("captured mode with nil stdin gets EOF", func(t *testing.T) {
+		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
+			Command:       "sh",
+			Args:          []string{"-c", "cat"},
+			CaptureOutput: true,
+		}, WithStdio(nil, nil, nil))
+		if res.Failure != nil || res.ExitCode != 0 {
+			t.Fatalf("got code=%d failure=%+v", res.ExitCode, res.Failure)
+		}
+		if len(res.Stdout) != 0 {
+			t.Fatalf("stdout=%q, want empty", string(res.Stdout))
+		}
+	})
+
 	t.Run("live streaming leaves Stdout and Stderr nil", func(t *testing.T) {
 		var liveOut, liveErr bytes.Buffer
 		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{

@@ -163,8 +163,8 @@ func WithMaxCaptureBytes(limit int) Option {
 	}
 }
 
-// WithStdio overrides the live stdin/stdout/stderr used when CaptureOutput is
-// false (defaulting to os.Stdin, os.Stdout, os.Stderr).
+// WithStdio overrides stdin, and overrides live stdout/stderr when
+// CaptureOutput is false (defaulting to os.Stdin, os.Stdout, os.Stderr).
 func WithStdio(stdin io.Reader, stdout, stderr io.Writer) Option {
 	return func(o *options) {
 		o.hasStdio = true
@@ -473,6 +473,7 @@ const (
 )
 
 func attachStdio(cmd *exec.Cmd, p runParams) (stdoutBuf, stderrBuf *limitedBuffer) {
+	cmd.Stdin = p.stdin
 	if p.captureOutput {
 		stdoutBuf = newLimitedBuffer(p.maxCaptureBytes)
 		stderrBuf = newLimitedBuffer(p.maxCaptureBytes)
@@ -480,7 +481,6 @@ func attachStdio(cmd *exec.Cmd, p runParams) (stdoutBuf, stderrBuf *limitedBuffe
 		cmd.Stderr = stderrBuf
 		return stdoutBuf, stderrBuf
 	}
-	cmd.Stdin = p.stdin
 	cmd.Stdout = p.stdout
 	cmd.Stderr = p.stderr
 	return nil, nil
