@@ -102,6 +102,40 @@ func projectDisplayRoot(layout *workspace.ProjectLayout, canonProj string) strin
 	return canonProj
 }
 
+// displayRoot caches the canonicalized project root so formatting file paths
+// across modules and diagnostics avoids repeated EvalSymlinks syscalls.
+type displayRoot struct {
+	root      string
+	canonRoot string
+}
+
+func resolveDisplayRoot(layout *workspace.ProjectLayout, canonProj string) displayRoot {
+	root := projectDisplayRoot(layout, canonProj)
+	canonRoot := root
+	if root != "" {
+		if resolved, err := filepath.EvalSymlinks(root); err == nil {
+			canonRoot = filepath.Clean(resolved)
+		}
+	}
+	return displayRoot{root: root, canonRoot: canonRoot}
+}
+
+func (dr displayRoot) filePath(absFile string) string {
+	if absFile == "" {
+		return ""
+	}
+	if absFile[0] == '<' {
+		return absFile
+	}
+	clean := filepath.Clean(absFile)
+	if dr.root != "" && filepath.IsAbs(clean) {
+		if rel, ok := relativeUnderProject(dr.root, dr.canonRoot, clean); ok {
+			return filepath.ToSlash(rel)
+		}
+	}
+	return clean
+}
+
 func displayFilePath(layout *workspace.ProjectLayout, canonProj, absFile string) string {
 	if absFile == "" {
 		return ""
@@ -109,18 +143,7 @@ func displayFilePath(layout *workspace.ProjectLayout, canonProj, absFile string)
 	if absFile[0] == '<' {
 		return absFile
 	}
-	root := projectDisplayRoot(layout, canonProj)
-	clean := filepath.Clean(absFile)
-	if root != "" && filepath.IsAbs(clean) {
-		canonRoot := root
-		if resolved, err := filepath.EvalSymlinks(root); err == nil {
-			canonRoot = filepath.Clean(resolved)
-		}
-		if rel, ok := relativeUnderProject(root, canonRoot, clean); ok {
-			return filepath.ToSlash(rel)
-		}
-	}
-	return clean
+	return resolveDisplayRoot(layout, canonProj).filePath(absFile)
 }
 
 func mapWorkerSeverity(raw string) abstract.Severity {
@@ -149,25 +172,31 @@ func normalizeWorkerDiags(layout *workspace.ProjectLayout, canonProj, modAbsFile
 	if len(raw) == 0 {
 		return nil, 0
 	}
-	root := projectDisplayRoot(layout, canonProj)
-	canonRoot := root
-	if root != "" {
-		if resolved, err := filepath.EvalSymlinks(root); err == nil {
-			canonRoot = filepath.Clean(resolved)
-		}
+	return normalizeWorkerDiagsWithRoot(resolveDisplayRoot(layout, canonProj), modAbsFile, raw)
+}
+
+func normalizeWorkerDiagsWithRoot(dr displayRoot, modAbsFile string, raw []workerDiagJSON) ([]abstract.Diagnostic, int) {
+	if len(raw) == 0 {
+		return nil, 0
 	}
 	out := make([]abstract.Diagnostic, len(raw))
 	warnCount := 0
+	var modDispFile string
+	modDispResolved := false
 	for i, d := range raw {
 		file := d.File
 		if file == "" {
-			file = displayFilePath(layout, canonProj, modAbsFile)
-		} else if file[0] != '<' && root != "" {
+			if !modDispResolved {
+				modDispFile = dr.filePath(modAbsFile)
+				modDispResolved = true
+			}
+			file = modDispFile
+		} else if file[0] != '<' && dr.root != "" {
 			clean := file
 			if !filepath.IsAbs(clean) {
-				clean = filepath.Join(root, clean)
+				clean = filepath.Join(dr.root, clean)
 			}
-			if rel, ok := relativeUnderProject(root, canonRoot, filepath.Clean(clean)); ok {
+			if rel, ok := relativeUnderProject(dr.root, dr.canonRoot, filepath.Clean(clean)); ok {
 				file = filepath.ToSlash(rel)
 			}
 		}
@@ -225,16 +254,22 @@ func rehydrateDiagnostics(layout *workspace.ProjectLayout, canonProj, modAbsFile
 	if len(cached) == 0 {
 		return nil
 	}
-	root := projectDisplayRoot(layout, canonProj)
+	return rehydrateDiagnosticsWithRoot(layout, resolveDisplayRoot(layout, canonProj), modAbsFile, cached)
+}
+
+func rehydrateDiagnosticsWithRoot(layout *workspace.ProjectLayout, dr displayRoot, modAbsFile string, cached []workspace.CachedModuleDiag) []abstract.Diagnostic {
+	if len(cached) == 0 {
+		return nil
+	}
 	var srcDirs []string
 	if layout != nil {
 		srcDirs = layout.SrcDirs
 	}
 	out := make([]abstract.Diagnostic, len(cached))
 	for i, cd := range cached {
-		abs := workspace.RehydrateCachedDiagAbsFile(cd.RelFile, modAbsFile, root, srcDirs...)
+		abs := workspace.RehydrateCachedDiagAbsFile(cd.RelFile, modAbsFile, dr.root, srcDirs...)
 		out[i] = abstract.Diagnostic{
-			File:     abstract.FilePath(displayFilePath(layout, canonProj, abs)),
+			File:     abstract.FilePath(dr.filePath(abs)),
 			Line:     cd.Line,
 			Col:      cd.Col,
 			Severity: mapWorkerSeverity(cd.Severity),
@@ -383,26 +418,184 @@ func exportedUpstreamDepNames(hdr workspace.ParsedHeader, depHeaders map[string]
 	return out
 }
 
+type donorModValidity struct {
+	valid          bool
+	unstubbedValid bool
+}
+
+// donorTracker precomputes donor plan metadata once per CheckPlan and tracks
+// transitive donor-link validity inductively over direct LocalDeps as modules
+// resolve in topological level order.
+type donorTracker struct {
+	preByMod      map[string]*workspace.ResolvedModuleArtifact
+	donorBuildDir string
+	status        map[string]donorModValidity
+}
+
+func newDonorTracker(plan *workspace.CheckPlan, totalMods int) *donorTracker {
+	t := &donorTracker{
+		status: make(map[string]donorModValidity, totalMods),
+	}
+	if plan == nil {
+		return t
+	}
+	if plan.Layout != nil && plan.Layout.DonorLocalBuildDir != "" {
+		t.donorBuildDir = filepath.Clean(string(plan.Layout.DonorLocalBuildDir))
+	}
+	for _, lvl := range plan.Levels {
+		for i := range lvl {
+			dep := &lvl[i]
+			if dep.InitialPlan == workspace.PlanLinkDonor && dep.PreResolved != nil {
+				if t.preByMod == nil {
+					t.preByMod = make(map[string]*workspace.ResolvedModuleArtifact, totalMods)
+				}
+				t.preByMod[dep.Module] = dep.PreResolved
+			}
+		}
+	}
+	return t
+}
+
+func donorDepSelfValid(
+	mod string,
+	r workspace.ResolvedModuleArtifact,
+	preByMod map[string]*workspace.ResolvedModuleArtifact,
+	donorBuildDir string,
+) (valid, unstubbed bool) {
+	if r.OleanExportHash == "" || r.HasStubbedTheorems {
+		return false, false
+	}
+	var cleanBase string
+	if pre, hasPre := preByMod[mod]; hasPre {
+		if r.OleanExportHash != pre.OleanExportHash {
+			return false, false
+		}
+		if pre.BaseOleanPath != "" {
+			cleanBase = filepath.Clean(r.BaseOleanPath)
+			if cleanBase != filepath.Clean(pre.BaseOleanPath) {
+				return false, false
+			}
+		}
+	}
+	if donorBuildDir != "" {
+		if cleanBase == "" {
+			cleanBase = filepath.Clean(r.BaseOleanPath)
+		}
+		wantBase := filepath.Clean(workspace.ModuleArtifactBase(donorBuildDir, mod))
+		if cleanBase != wantBase {
+			return false, false
+		}
+	}
+	return true, r.Unstubbed
+}
+
+func (t *donorTracker) record(pm *workspace.PlannedModule, art workspace.ResolvedModuleArtifact) {
+	selfValid, selfUnstubbed := donorDepSelfValid(pm.Module, art, t.preByMod, t.donorBuildDir)
+	if !selfValid {
+		t.status[pm.Module] = donorModValidity{}
+		return
+	}
+	allValid := true
+	allUnstubbed := selfUnstubbed
+	deps := pm.LocalDeps
+	if len(deps) == 0 && len(pm.TransitiveDeps) > 0 {
+		deps = pm.TransitiveDeps
+	}
+	for _, d := range deps {
+		st := t.status[d]
+		if !st.valid {
+			allValid = false
+			allUnstubbed = false
+			break
+		}
+		if !st.unstubbedValid {
+			allUnstubbed = false
+		}
+	}
+	t.status[pm.Module] = donorModValidity{
+		valid:          allValid,
+		unstubbedValid: allValid && allUnstubbed,
+	}
+}
+
+func donorModuleEligible(
+	plan *workspace.CheckPlan,
+	pm *workspace.PlannedModule,
+	failOnWarning, denySorry, needUnstubbed bool,
+) (*workspace.ResolvedModuleArtifact, bool) {
+	if pm.InitialPlan != workspace.PlanLinkDonor || pm.PreResolved == nil {
+		return nil, false
+	}
+	if (plan != nil && plan.NoCache) || pm.IsVolatile || pm.NeedsFailClosedNoCache || pm.NeedsExclusiveWorker {
+		return nil, false
+	}
+	art := pm.PreResolved
+	if (!art.DonorTraceLoaded && (pm.IsTarget || ((failOnWarning || denySorry) && !art.DonorRemoteCacheLoaded))) ||
+		((denySorry || needUnstubbed) && art.DonorMayHaveSilentSorry) ||
+		(needUnstubbed && (!art.Unstubbed || art.HasStubbedTheorems)) {
+		return nil, false
+	}
+	if pm.NeedsBackendCompile && !art.BackendCompiled {
+		return nil, false
+	}
+	return art, true
+}
+
+func donorMustElaborateWithTracker(
+	plan *workspace.CheckPlan,
+	pm *workspace.PlannedModule,
+	resolved map[string]workspace.ResolvedModuleArtifact,
+	tracker *donorTracker,
+	failOnWarning, denySorry, needUnstubbed bool,
+) (bool, *workspace.ResolvedModuleArtifact) {
+	art, ok := donorModuleEligible(plan, pm, failOnWarning, denySorry, needUnstubbed)
+	if !ok {
+		return true, nil
+	}
+	if tracker != nil {
+		if len(pm.LocalDeps) > 0 {
+			for _, d := range pm.LocalDeps {
+				st, seen := tracker.status[d]
+				if !seen || !st.valid || (needUnstubbed && !st.unstubbedValid) {
+					return true, nil
+				}
+			}
+			return false, art
+		}
+		if len(pm.TransitiveDeps) == 0 {
+			return false, art
+		}
+		for _, d := range pm.TransitiveDeps {
+			r, hasRes := resolved[d]
+			if !hasRes {
+				return true, nil
+			}
+			valid, unstubbed := donorDepSelfValid(d, r, tracker.preByMod, tracker.donorBuildDir)
+			if !valid || (needUnstubbed && !unstubbed) {
+				return true, nil
+			}
+		}
+		return false, art
+	}
+	return donorMustElaborate(plan, pm, resolved, failOnWarning, denySorry, needUnstubbed)
+}
+
 func donorMustElaborate(
 	plan *workspace.CheckPlan,
 	pm *workspace.PlannedModule,
 	resolved map[string]workspace.ResolvedModuleArtifact,
 	failOnWarning, denySorry, needUnstubbed bool,
 ) (bool, *workspace.ResolvedModuleArtifact) {
-	if pm.InitialPlan != workspace.PlanLinkDonor || pm.PreResolved == nil {
+	art, ok := donorModuleEligible(plan, pm, failOnWarning, denySorry, needUnstubbed)
+	if !ok {
 		return true, nil
 	}
-	if plan.NoCache || pm.IsVolatile || pm.NeedsFailClosedNoCache || pm.NeedsExclusiveWorker {
-		return true, nil
+	deps := pm.TransitiveDeps
+	if len(deps) == 0 && len(pm.LocalDeps) > 0 {
+		deps = pm.LocalDeps
 	}
-	art := *pm.PreResolved
-	if (!art.DonorTraceLoaded && (pm.IsTarget || ((failOnWarning || denySorry) && !art.DonorRemoteCacheLoaded))) ||
-		((denySorry || needUnstubbed) && art.DonorMayHaveSilentSorry) ||
-		(needUnstubbed && (!art.Unstubbed || art.HasStubbedTheorems)) {
-		return true, nil
-	}
-	if pm.NeedsBackendCompile && !art.BackendCompiled {
-		return true, nil
+	if len(deps) == 0 {
+		return false, art
 	}
 	var preByMod map[string]*workspace.ResolvedModuleArtifact
 	if plan != nil && len(pm.TransitiveDeps) > 0 {
@@ -417,34 +610,20 @@ func donorMustElaborate(
 		}
 	}
 	var donorBuildDir string
-	if plan != nil && plan.Layout != nil {
-		donorBuildDir = string(plan.Layout.DonorLocalBuildDir)
-	}
-	deps := pm.TransitiveDeps
-	if len(deps) == 0 && len(pm.LocalDeps) > 0 {
-		deps = pm.LocalDeps
+	if plan != nil && plan.Layout != nil && plan.Layout.DonorLocalBuildDir != "" {
+		donorBuildDir = filepath.Clean(string(plan.Layout.DonorLocalBuildDir))
 	}
 	for _, d := range deps {
-		r, ok := resolved[d]
-		if !ok || r.OleanExportHash == "" || r.HasStubbedTheorems || (needUnstubbed && !r.Unstubbed) {
+		r, hasRes := resolved[d]
+		if !hasRes {
 			return true, nil
 		}
-		if pre, hasPre := preByMod[d]; hasPre {
-			if r.OleanExportHash != pre.OleanExportHash {
-				return true, nil
-			}
-			if pre.BaseOleanPath != "" && filepath.Clean(r.BaseOleanPath) != filepath.Clean(pre.BaseOleanPath) {
-				return true, nil
-			}
-		}
-		if donorBuildDir != "" {
-			wantBase := filepath.Clean(workspace.ModuleArtifactBase(donorBuildDir, d))
-			if filepath.Clean(r.BaseOleanPath) != wantBase {
-				return true, nil
-			}
+		valid, unstubbed := donorDepSelfValid(d, r, preByMod, donorBuildDir)
+		if !valid || (needUnstubbed && !unstubbed) {
+			return true, nil
 		}
 	}
-	return false, &art
+	return false, art
 }
 
 func resolveWorkerBinaryPaths(projectRoot string, paths []string) []string {

@@ -397,8 +397,10 @@ type checkRun struct {
 	// evalWrap is the scope wrapper of the current lakefile admission.
 	evalWrap func(bin string, args, env []string) (string, []string, []string)
 
-	stampCache *persistentStampCache
-	metrics    stampMetrics
+	stampCache  *persistentStampCache
+	metrics     stampMetrics
+	dispRoot    displayRoot
+	hasDispRoot bool
 }
 
 // checkProgress accumulates module results and the first failure across waves.
@@ -629,11 +631,17 @@ func (r *checkRun) adoptFirstPlan(ctx context.Context, plan *workspace.CheckPlan
 // ripple baselines. It returns the wave's resolved artifacts and any failure
 // that aborts the run.
 func (r *checkRun) executeWave(ctx context.Context, wave int, plan *workspace.CheckPlan, rip *rippleState, prog *checkProgress) (map[string]workspace.ResolvedModuleArtifact, *abstract.Failure) {
+	if !r.hasDispRoot || r.dispRoot.root != projectDisplayRoot(plan.Layout, r.vin.canonProj) {
+		r.dispRoot = resolveDisplayRoot(plan.Layout, r.vin.canonProj)
+		r.hasDispRoot = true
+	}
 	runner := waveExecContext{
 		store:            r.store,
 		gate:             r.gate,
 		cacheDir:         r.vin.cacheDir,
 		canonProj:        r.vin.canonProj,
+		dispRoot:         r.dispRoot,
+		hasDispRoot:      true,
 		baseEnv:          r.baseEnv,
 		clientEnv:        r.clientEnv,
 		req:              r.req,
@@ -844,6 +852,8 @@ type waveExecContext struct {
 	gate             *subprocessGate
 	cacheDir         string
 	canonProj        string
+	dispRoot         displayRoot
+	hasDispRoot      bool
 	baseEnv          []string
 	clientEnv        map[string]string
 	req              abstract.CheckRequest
@@ -865,42 +875,79 @@ func (w *waveExecContext) executePlan(
 	wroteCache bool,
 	firstFail *abstract.Failure,
 ) {
-	depHeaders := make(map[string]workspace.ParsedHeader)
-	requireUnstubbed := make(map[string]bool)
+	dispRoot := w.dispRoot
+	if !w.hasDispRoot || dispRoot.root != projectDisplayRoot(plan.Layout, w.canonProj) {
+		dispRoot = resolveDisplayRoot(plan.Layout, w.canonProj)
+		w.dispRoot = dispRoot
+		w.hasDispRoot = true
+	}
+
+	totalMods := 0
 	for _, lvl := range plan.Levels {
-		for _, pm := range lvl {
+		totalMods += len(lvl)
+	}
+
+	depHeaders := make(map[string]workspace.ParsedHeader, totalMods)
+	for _, lvl := range plan.Levels {
+		for i := range lvl {
+			pm := &lvl[i]
 			depHeaders[pm.Module] = pm.Header
-			if pm.InspectsAxioms || (!pm.HasAnalysis && leanlex.AnalyzeSource(pm.Source).InspectsAxioms) {
-				for _, td := range pm.TransitiveDeps {
-					requireUnstubbed[td] = true
+		}
+	}
+
+	// Propagate requireUnstubbed inductively in reverse topological order so
+	// every transitive dependency of an axiom-inspecting module is marked in
+	// O(V + E) rather than scanning TransitiveDeps per module.
+	var requireUnstubbed map[string]bool
+	for li := len(plan.Levels) - 1; li >= 0; li-- {
+		lvl := plan.Levels[li]
+		for i := range lvl {
+			pm := &lvl[i]
+			if requireUnstubbed[pm.Module] || pm.InspectsAxioms || (!pm.HasAnalysis && leanlex.AnalyzeSource(pm.Source).InspectsAxioms) {
+				deps := pm.LocalDeps
+				if len(deps) == 0 && len(pm.TransitiveDeps) > 0 {
+					deps = pm.TransitiveDeps
+				}
+				for _, d := range deps {
+					if requireUnstubbed == nil {
+						requireUnstubbed = make(map[string]bool, totalMods)
+					}
+					requireUnstubbed[d] = true
 				}
 			}
 		}
 	}
 
-	resolved = make(map[string]workspace.ResolvedModuleArtifact)
-	okMods = make(map[string]bool)
+	tracker := newDonorTracker(plan, totalMods)
+	mods = make([]abstract.ModuleResult, 0, totalMods)
+	resolved = make(map[string]workspace.ResolvedModuleArtifact, totalMods)
+	okMods = make(map[string]bool, totalMods)
 	allOK = true
 
 	for _, lvl := range plan.Levels {
 		if firstFail != nil {
 			break
 		}
-		for _, pm := range lvl {
+		for i := range lvl {
+			pm := &lvl[i]
 			if f := failureFromContext(ctx); f != nil {
 				firstFail = f
 				allOK = false
 				break
 			}
-			dispFile := displayFilePath(plan.Layout, w.canonProj, pm.AbsFile)
+			dispFile := dispRoot.filePath(pm.AbsFile)
 
-			depSnap := make(map[string]workspace.ResolvedModuleArtifact, len(pm.TransitiveDeps))
 			depsOK := true
-			for _, td := range pm.TransitiveDeps {
-				if r, ok := resolved[td]; ok {
-					depSnap[td] = r
-				} else {
-					depsOK = false
+			if len(pm.TransitiveDeps) > 0 {
+				deps := pm.LocalDeps
+				if len(deps) == 0 {
+					deps = pm.TransitiveDeps
+				}
+				for _, d := range deps {
+					if _, ok := resolved[d]; !ok {
+						depsOK = false
+						break
+					}
 				}
 			}
 			if !depsOK {
@@ -921,12 +968,13 @@ func (w *waveExecContext) executePlan(
 			}
 
 			needUnstubbed := w.req.ExportOleanDir != "" || requireUnstubbed[pm.Module]
-			out := w.executeModule(ctx, plan, pm, depHeaders, depSnap, needUnstubbed)
+			out := w.executeModule(ctx, plan, pm, depHeaders, resolved, tracker, dispRoot, dispFile, needUnstubbed)
 			if out.wroteCache {
 				wroteCache = true
 			}
 			if out.hasArt {
 				resolved[pm.Module] = out.art
+				tracker.record(pm, out.art)
 			}
 			if out.result.Passed && out.result.Failure == nil {
 				okMods[pm.Module] = true
@@ -961,9 +1009,10 @@ type moduleJob struct {
 	w             *waveExecContext
 	plan          *workspace.CheckPlan
 	layout        *workspace.ProjectLayout
-	pm            workspace.PlannedModule
+	pm            *workspace.PlannedModule
 	depHeaders    map[string]workspace.ParsedHeader
-	depSnap       map[string]workspace.ResolvedModuleArtifact
+	resolved      map[string]workspace.ResolvedModuleArtifact
+	dispRoot      displayRoot
 	needUnstubbed bool
 	start         time.Time
 	dispFile      string
@@ -987,39 +1036,43 @@ type moduleJob struct {
 func (w *waveExecContext) executeModule(
 	ctx context.Context,
 	plan *workspace.CheckPlan,
-	pm workspace.PlannedModule,
+	pm *workspace.PlannedModule,
 	depHeaders map[string]workspace.ParsedHeader,
-	depSnap map[string]workspace.ResolvedModuleArtifact,
+	resolved map[string]workspace.ResolvedModuleArtifact,
+	tracker *donorTracker,
+	dispRoot displayRoot,
+	dispFile string,
 	needUnstubbed bool,
 ) moduleOutcome {
 	layout := plan.Layout
-	m := &moduleJob{
+	m := moduleJob{
 		w:             w,
 		plan:          plan,
 		layout:        layout,
 		pm:            pm,
 		depHeaders:    depHeaders,
-		depSnap:       depSnap,
+		resolved:      resolved,
+		dispRoot:      dispRoot,
 		needUnstubbed: needUnstubbed,
 		start:         time.Now(),
-		dispFile:      displayFilePath(layout, w.canonProj, pm.AbsFile),
+		dispFile:      dispFile,
 		canPersistCAS: !plan.NoCache && !pm.IsVolatile && !pm.NeedsFailClosedNoCache && !pm.NeedsExclusiveWorker,
 	}
 
-	if mustElab, donorArt := donorMustElaborate(plan, &m.pm, depSnap, w.req.FailOnWarning, w.req.DenySorry, needUnstubbed); !mustElab && donorArt != nil {
+	if mustElab, donorArt := donorMustElaborateWithTracker(plan, pm, resolved, tracker, w.req.FailOnWarning, w.req.DenySorry, needUnstubbed); !mustElab && donorArt != nil {
 		return m.cacheHit(*donorArt, false)
 	}
 
 	m.setupSpec = layout.SetupSpecForFile(pm.AbsFile)
-	m.casKey = workspace.ComputeModuleCASKeyForModule(layout.Toolchain.Digest, m.setupSpec.PackageName, pm, depSnap)
 	if m.canPersistCAS {
+		m.casKey = workspace.ComputeModuleCASKeyForModule(layout.Toolchain.Digest, m.setupSpec.PackageName, *pm, resolved)
 		if art, registered, ok := m.matchCAS(ctx); ok {
 			return m.cacheHit(art, registered)
 		}
 	}
 	// Only a worker run reads RAM history, so cache hits skip the symlink
 	// and Git metadata walks behind the key.
-	m.ramKey = moduleRamHistoryKey(layout, w.canonProj, pm)
+	m.ramKey = moduleRamHistoryKey(layout, w.canonProj, *pm)
 
 	defer func() {
 		if m.stageRoot != "" {
@@ -1039,7 +1092,7 @@ func (w *waveExecContext) executeModule(
 
 // cacheHit reports a module served from a donor or CAS artifact.
 func (m *moduleJob) cacheHit(art workspace.ResolvedModuleArtifact, wroteCache bool) moduleOutcome {
-	diags := rehydrateDiagnostics(m.layout, m.w.canonProj, m.pm.AbsFile, art.Diagnostics)
+	diags := rehydrateDiagnosticsWithRoot(m.layout, m.dispRoot, m.pm.AbsFile, art.Diagnostics)
 	passed := !hasFailureGate(false, diags, art.WarningCount, art.SorryCount, art.SorryDecls, m.w.req.FailOnWarning, m.w.req.DenySorry)
 	return moduleOutcome{
 		result: abstract.ModuleResult{
@@ -1079,7 +1132,7 @@ func (m *moduleJob) failed(f *abstract.Failure, peakMiB abstract.MiB, elapsed ti
 // matchCAS finds a CAS entry valid for this module, touching it in the store
 // or registering it when the store has no row for it.
 func (m *moduleJob) matchCAS(ctx context.Context) (art workspace.ResolvedModuleArtifact, registered, ok bool) {
-	art, ok = workspace.MatchCASArtifact(m.w.cacheDir, m.layout.Toolchain.Digest, m.setupSpec.PackageName, m.pm, m.depSnap)
+	art, ok = workspace.MatchCASArtifactWithKey(m.w.cacheDir, m.casKey, *m.pm, m.resolved)
 	if !ok || (m.needUnstubbed && (!art.Unstubbed || art.HasStubbedTheorems)) {
 		return workspace.ResolvedModuleArtifact{}, false, false
 	}
@@ -1094,16 +1147,16 @@ func (m *moduleJob) matchCAS(ctx context.Context) (art workspace.ResolvedModuleA
 // workerSpec prepares the artifact emit location and the worker inputs.
 func (m *moduleJob) workerSpec() (workerRunSpec, *abstract.Failure) {
 	pm, layout := m.pm, m.layout
-	localArts, err := workspace.BuildLocalArtsForModule(pm.Header, m.depHeaders, m.depSnap)
+	localArts, err := workspace.BuildLocalArtsForModule(pm.Header, m.depHeaders, m.resolved)
 	if err != nil {
 		return workerRunSpec{}, makeFailure(abstract.ErrOther, false, "build local artifacts for %s: %v", pm.Module, err)
 	}
 
-	m.upstreamExp = exportHashMap(pm.TransitiveDeps, m.depSnap, &m.pm)
-	localAutoDigest := workspace.ComputeLocalAutoDigest(pm.TransitiveDeps, m.depSnap)
+	m.upstreamExp = exportHashMap(pm.TransitiveDeps, m.resolved, pm)
+	localAutoDigest := workspace.ComputeLocalAutoDigest(pm.TransitiveDeps, m.resolved)
 	exportedUpDeps := exportedUpstreamDepNames(pm.Header, m.depHeaders)
-	exportedAutoDigest := workspace.ComputeLocalAutoDigest(exportedUpDeps, m.depSnap)
-	exportedUpHashes := exportHashMap(exportedUpDeps, m.depSnap, &m.pm)
+	exportedAutoDigest := workspace.ComputeLocalAutoDigest(exportedUpDeps, m.resolved)
+	exportedUpHashes := exportHashMap(exportedUpDeps, m.resolved, pm)
 
 	if f := m.prepareEmitDir(); f != nil {
 		return workerRunSpec{}, f
@@ -1332,7 +1385,7 @@ func (m *moduleJob) finishWorker(ctx context.Context, att workerAttempt) moduleO
 	case outcome.Err != nil:
 		return m.failed(makeFailure(abstract.ErrOther, false, "worker execution for %s failed: %v", pmName, outcome.Err), peakMiB, elapsed, false)
 	case outcome.InitRejected:
-		normDiags, _ := normalizeWorkerDiags(m.layout, m.w.canonProj, m.pm.AbsFile, outcome.InitDiags)
+		normDiags, _ := normalizeWorkerDiagsWithRoot(m.dispRoot, m.pm.AbsFile, outcome.InitDiags)
 		return moduleOutcome{
 			result: abstract.ModuleResult{
 				Module:      abstract.ModuleName(pmName),
@@ -1350,17 +1403,17 @@ func (m *moduleJob) finishWorker(ctx context.Context, att workerAttempt) moduleO
 // finishChecked turns the worker's check response into the module result and
 // publishes staged artifacts to the module CAS.
 func (m *moduleJob) finishChecked(ctx context.Context, resp workerCheckResp, peakMiB abstract.MiB, elapsed time.Duration) moduleOutcome {
-	normDiags, warnCount := normalizeWorkerDiags(m.layout, m.w.canonProj, m.pm.AbsFile, resp.Diags)
+	normDiags, warnCount := normalizeWorkerDiagsWithRoot(m.dispRoot, m.pm.AbsFile, resp.Diags)
 
 	var savedArt workspace.ResolvedModuleArtifact
 	hasSavedArt := false
 	if resp.OK && !resp.Cancelled && len(resp.OleanParts) > 0 {
 		checked := checkedModule{
-			pm:         m.pm,
+			pm:         *m.pm,
 			resp:       resp,
 			diags:      normDiags,
 			warnCount:  warnCount,
-			hasStubbed: resp.TheoremHits > 0 || hasStubbedDep(m.pm.TransitiveDeps, m.depSnap),
+			hasStubbed: resp.TheoremHits > 0 || hasStubbedDep(m.pm.TransitiveDeps, m.resolved),
 			layout:     m.layout,
 			canonProj:  m.w.canonProj,
 		}
@@ -1423,7 +1476,7 @@ func (m *moduleJob) publishStagedCAS(
 	stagedArt workspace.ResolvedModuleArtifact,
 ) (art workspace.ResolvedModuleArtifact, published, registered, consumedStage bool) {
 	targetLib := string(m.targetOverlayLib)
-	meta := checked.fastModuleMeta(m.upstreamExp, m.depSnap)
+	meta := checked.fastModuleMeta(m.upstreamExp, m.resolved)
 	meta.OleanParts = relocateOverlayPaths(m.stageLib, targetLib, meta.OleanParts)
 	meta.IRParts = relocateOverlayPaths(m.stageLib, targetLib, meta.IRParts)
 	if err := workspace.SaveFastModuleMeta(workspace.OverlayLibDir(m.stageLib), meta); err != nil {

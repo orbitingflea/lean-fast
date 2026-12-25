@@ -558,6 +558,20 @@ func MatchCASArtifact(
 		return ResolvedModuleArtifact{}, false
 	}
 	casKey := ComputeModuleCASKeyForModule(tcDigest, pkgName, pm, resolved)
+	return MatchCASArtifactWithKey(cacheRoot, casKey, pm, resolved)
+}
+
+// MatchCASArtifactWithKey probes `<cacheRoot>/modules` using a precomputed
+// `LFMODCAS6` CAS key from ComputeModuleCASKeyForModule.
+func MatchCASArtifactWithKey(
+	cacheRoot string,
+	casKey string,
+	pm PlannedModule,
+	resolved map[string]ResolvedModuleArtifact,
+) (ResolvedModuleArtifact, bool) {
+	if cacheRoot == "" || len(casKey) < 2 || pm.IsVolatile {
+		return ResolvedModuleArtifact{}, false
+	}
 	ovLib := ModuleCASOverlayLib(cacheRoot, casKey)
 	meta, err := loadFastModuleMeta(ovLib, pm.Module)
 	if err != nil {
