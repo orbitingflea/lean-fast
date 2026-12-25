@@ -582,7 +582,7 @@ func ParseLeanStringAt(s string, start int) (string, int, bool) {
 				if err != nil {
 					return "", 0, false
 				}
-				sb.WriteByte(byte(v))
+				sb.WriteRune(rune(v))
 				i += 2
 			case 'u':
 				if i+4 > len(s) {
@@ -594,8 +594,21 @@ func ParseLeanStringAt(s string, start int) (string, int, bool) {
 				}
 				sb.WriteRune(rune(v))
 				i += 4
+			case '\r', '\n':
+				if esc == '\r' {
+					if i >= len(s) || s[i] != '\n' {
+						return "", 0, false
+					}
+					i++
+				}
+				for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+					i++
+				}
+				if i < len(s) && (s[i] == '\n' || (s[i] == '\r' && i+1 < len(s) && s[i+1] == '\n')) {
+					return "", 0, false
+				}
 			default:
-				sb.WriteByte(esc)
+				return "", 0, false
 			}
 			continue
 		}

@@ -296,7 +296,11 @@ func parseTOMLConfig(projRoot string, data []byte) (Config, error) {
 			}
 		}
 	}
-	out.DefaultTargets = cleanTargetNames(toStringSlice(doc["defaultTargets"]))
+	defTargets, err := parseTOMLStringArrayField(doc, "defaultTargets")
+	if err != nil {
+		return Config{}, err
+	}
+	out.DefaultTargets = cleanTargetNames(defTargets)
 	pkgWeakArgs, err := parseTOMLStringArrayField(doc, "weakLeanArgs")
 	if err != nil {
 		return Config{}, err
@@ -345,12 +349,20 @@ func parseTOMLConfig(projRoot string, data []byte) (Config, error) {
 			}
 			precompileLib, _ := lm["precompileModules"].(bool)
 			var roots []string
-			if rawRoots, hasRoots := lm["roots"]; hasRoots {
-				roots = cleanModList(toStringSlice(rawRoots))
+			if _, hasRoots := lm["roots"]; hasRoots {
+				rawRoots, err := parseTOMLStringArrayField(lm, "roots")
+				if err != nil {
+					return Config{}, err
+				}
+				roots = cleanModList(rawRoots)
 			} else if name != "" {
 				roots = cleanModList([]string{name})
 			}
-			globs := cleanModList(toStringSlice(lm["globs"]))
+			rawGlobs, err := parseTOMLStringOrArrayField(lm, "globs")
+			if err != nil {
+				return Config{}, err
+			}
+			globs := cleanModList(rawGlobs)
 			weakArgs, err := parseTOMLStringArrayField(lm, "weakLeanArgs")
 			if err != nil {
 				return Config{}, err
@@ -482,71 +494,122 @@ func parseTOMLStringArrayField(m map[string]any, key string) ([]string, error) {
 	return out, nil
 }
 
+func parseTOMLStringOrArrayField(m map[string]any, key string) ([]string, error) {
+	raw, exists := m[key]
+	if !exists {
+		return nil, nil
+	}
+	if s, ok := raw.(string); ok {
+		return []string{s}, nil
+	}
+	return parseTOMLStringArrayField(m, key)
+}
+
+func decodeTOMLLeanOptionScalar(name string, v any) (LeanOption, error) {
+	var scalar any
+	switch tv := v.(type) {
+	case bool, string:
+		scalar = tv
+	case uint64:
+		if tv > math.MaxInt64 {
+			return LeanOption{}, fmt.Errorf("lean option %q integer %d overflows int64", name, tv)
+		}
+		scalar = int64(tv)
+	case int64:
+		if tv < 0 {
+			return LeanOption{}, fmt.Errorf("lean option %q expected string, boolean, or nonnegative integer, got %d", name, tv)
+		}
+		scalar = tv
+	case int:
+		if tv < 0 {
+			return LeanOption{}, fmt.Errorf("lean option %q expected string, boolean, or nonnegative integer, got %d", name, tv)
+		}
+		scalar = int64(tv)
+	default:
+		return LeanOption{}, fmt.Errorf("lean option %q expected string, boolean, or nonnegative integer, got %T", name, v)
+	}
+	return normalizeLeanOption(LeanOption{Name: name, Value: scalar})
+}
+
 func parseTOMLLeanOptionsField(m map[string]any, key string) ([]LeanOption, error) {
 	raw, exists := m[key]
 	if !exists {
 		return nil, nil
 	}
-	om, ok := raw.(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("TOML field %q must be a table, got %T", key, raw)
-	}
 	var rawOpts []LeanOption
-	var walk func(p string, cur map[string]any) error
-	walk = func(p string, cur map[string]any) error {
-		keys := make([]string, 0, len(cur))
-		for k := range cur {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			if k == "" {
-				return errors.New("lean option key segment is empty")
+	switch tv := raw.(type) {
+	case map[string]any:
+		var walk func(p string, cur map[string]any) error
+		walk = func(p string, cur map[string]any) error {
+			keys := make([]string, 0, len(cur))
+			for k := range cur {
+				keys = append(keys, k)
 			}
-			v := cur[k]
-			seg := formatTOMLOptionKeySegment(k)
-			full := seg
-			if p != "" {
-				full = p + "." + seg
-			}
-			if sub, ok := v.(map[string]any); ok {
-				if err := walk(full, sub); err != nil {
+			sort.Strings(keys)
+			for _, k := range keys {
+				if k == "" {
+					return errors.New("lean option key segment is empty")
+				}
+				v := cur[k]
+				seg := formatTOMLOptionKeySegment(k)
+				full := seg
+				if p != "" {
+					full = p + "." + seg
+				}
+				if sub, ok := v.(map[string]any); ok {
+					if err := walk(full, sub); err != nil {
+						return err
+					}
+					continue
+				}
+				norm, err := decodeTOMLLeanOptionScalar(full, v)
+				if err != nil {
 					return err
 				}
-				continue
+				rawOpts = append(rawOpts, norm)
 			}
-			var scalar any
-			switch tv := v.(type) {
-			case bool, string:
-				scalar = tv
-			case uint64:
-				if tv > math.MaxInt64 {
-					return fmt.Errorf("lean option %q integer %d overflows int64", full, tv)
-				}
-				scalar = int64(tv)
-			case int64:
-				if tv < 0 {
-					return fmt.Errorf("lean option %q expected string, boolean, or nonnegative integer, got %d", full, tv)
-				}
-				scalar = tv
-			case int:
-				if tv < 0 {
-					return fmt.Errorf("lean option %q expected string, boolean, or nonnegative integer, got %d", full, tv)
-				}
-				scalar = int64(tv)
-			default:
-				return fmt.Errorf("lean option %q expected string, boolean, or nonnegative integer, got %T", full, v)
-			}
-			norm, err := normalizeLeanOption(LeanOption{Name: full, Value: scalar})
-			if err != nil {
-				return err
-			}
-			rawOpts = append(rawOpts, norm)
+			return nil
 		}
-		return nil
-	}
-	if err := walk("", om); err != nil {
-		return nil, err
+		if err := walk("", tv); err != nil {
+			return nil, err
+		}
+	case []any:
+		for _, item := range tv {
+			switch elem := item.(type) {
+			case []any:
+				if len(elem) != 2 {
+					return nil, fmt.Errorf("TOML field %q array entry must have length 2, got %d", key, len(elem))
+				}
+				name, ok := elem[0].(string)
+				if !ok {
+					return nil, fmt.Errorf("TOML field %q option name must be a string, got %T", key, elem[0])
+				}
+				norm, err := decodeTOMLLeanOptionScalar(name, elem[1])
+				if err != nil {
+					return nil, err
+				}
+				rawOpts = append(rawOpts, norm)
+			case map[string]any:
+				rawName, hasName := elem["name"]
+				rawVal, hasVal := elem["value"]
+				if !hasName || !hasVal {
+					return nil, fmt.Errorf("TOML field %q option table must contain name and value", key)
+				}
+				name, ok := rawName.(string)
+				if !ok {
+					return nil, fmt.Errorf("TOML field %q option name must be a string, got %T", key, rawName)
+				}
+				norm, err := decodeTOMLLeanOptionScalar(name, rawVal)
+				if err != nil {
+					return nil, err
+				}
+				rawOpts = append(rawOpts, norm)
+			default:
+				return nil, fmt.Errorf("TOML field %q element must be a pair array or table, got %T", key, item)
+			}
+		}
+	default:
+		return nil, fmt.Errorf("TOML field %q must be a table or array, got %T", key, raw)
 	}
 	return FoldLeanOptions(rawOpts), nil
 }
@@ -561,18 +624,4 @@ func formatTOMLOptionKeySegment(seg string) string {
 		}
 	}
 	return seg
-}
-
-func toStringSlice(v any) []string {
-	arr, ok := v.([]any)
-	if !ok {
-		return nil
-	}
-	out := make([]string, 0, len(arr))
-	for _, x := range arr {
-		if s, ok := x.(string); ok {
-			out = append(out, s)
-		}
-	}
-	return out
 }

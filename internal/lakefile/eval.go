@@ -510,7 +510,7 @@ func buildConfigFromEval(projRoot string, evalRes evalResultJSON) (Config, error
 		if err != nil {
 			return Config{}, err
 		}
-		rootMod := CleanTargetName(exe.Root)
+		rootMod := strings.TrimSpace(exe.Root)
 		if rootMod == "" {
 			rootMod = exe.Name
 		}

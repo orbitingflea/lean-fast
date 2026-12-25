@@ -3,6 +3,7 @@ package toml
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -12,12 +13,32 @@ type parser struct {
 	pos int
 }
 
+type tableNode struct {
+	m               map[string]any
+	sub             map[string]*tableNode
+	arr             map[string][]*tableNode
+	explicit        bool
+	inline          bool
+	definedByDotted bool
+}
+
+func newTableNode(explicit, inline, definedByDotted bool) *tableNode {
+	return &tableNode{
+		m:               make(map[string]any),
+		sub:             make(map[string]*tableNode),
+		arr:             make(map[string][]*tableNode),
+		explicit:        explicit,
+		inline:          inline,
+		definedByDotted: definedByDotted,
+	}
+}
+
 // ParseMap parses a TOML document into nested Go maps, slices, strings, booleans, int64/uint64,
 // and float64 values. Used as the single TOML parser for `lakefile.toml` and `elan/settings.toml`.
 func ParseMap(data []byte) (map[string]any, error) {
 	b := bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 	p := &parser{src: b}
-	root := make(map[string]any)
+	root := newTableNode(true, false, false)
 	cur := root
 
 	for {
@@ -57,7 +78,9 @@ func ParseMap(data []byte) (map[string]any, error) {
 					return nil, err
 				}
 			}
-			p.consumeLineRemainder()
+			if err := p.consumeLineRemainder(); err != nil {
+				return nil, err
+			}
 			continue
 		}
 
@@ -71,72 +94,109 @@ func ParseMap(data []byte) (map[string]any, error) {
 		}
 		p.pos++
 		p.skipInlineSpace()
-		val, err := p.parseValue()
+		val, valNode, err := p.parseValue()
 		if err != nil {
 			return nil, err
 		}
-		if err := assignDottedKey(cur, keys, val); err != nil {
+		if err := assignDottedKey(cur, keys, val, valNode); err != nil {
 			return nil, err
 		}
-		p.consumeLineRemainder()
+		if err := p.consumeLineRemainder(); err != nil {
+			return nil, err
+		}
 	}
-	return root, nil
+	return root.m, nil
 }
 
-func ensureTableTarget(root map[string]any, keys []string) (map[string]any, error) {
+func descendTableParents(root *tableNode, keys []string, forDotted bool) (*tableNode, error) {
 	cur := root
 	for _, k := range keys {
-		existing, ok := cur[k]
-		if !ok {
-			next := make(map[string]any)
-			cur[k] = next
-			cur = next
-			continue
-		}
-		switch tv := existing.(type) {
-		case map[string]any:
-			cur = tv
-		case []any:
-			if len(tv) == 0 {
+		if arr, ok := cur.arr[k]; ok {
+			if forDotted {
+				return nil, fmt.Errorf("cannot extend array table %q with dotted key", k)
+			}
+			if len(arr) == 0 {
 				return nil, fmt.Errorf("empty array table %q", k)
 			}
-			last, ok := tv[len(tv)-1].(map[string]any)
-			if !ok {
-				return nil, fmt.Errorf("non-table element in %q", k)
+			cur = arr[len(arr)-1]
+			continue
+		}
+		if sub, ok := cur.sub[k]; ok {
+			if sub.inline {
+				return nil, fmt.Errorf("cannot extend inline table %q", k)
 			}
-			cur = last
-		default:
+			if forDotted && sub.explicit {
+				return nil, fmt.Errorf("cannot reopen explicit table %q with dotted key", k)
+			}
+			cur = sub
+			continue
+		}
+		if _, exists := cur.m[k]; exists {
 			return nil, fmt.Errorf("key %q conflicts with scalar", k)
 		}
+		next := newTableNode(false, false, forDotted)
+		cur.m[k] = next.m
+		cur.sub[k] = next
+		cur = next
 	}
 	return cur, nil
 }
 
-func ensureArrayTableTarget(root map[string]any, keys []string) (map[string]any, error) {
-	parent, err := ensureTableTarget(root, keys[:len(keys)-1])
+func ensureTableTarget(root *tableNode, keys []string) (*tableNode, error) {
+	parent, err := descendTableParents(root, keys[:len(keys)-1], false)
 	if err != nil {
 		return nil, err
 	}
 	last := keys[len(keys)-1]
-	elem := make(map[string]any)
-	if existing, ok := parent[last]; ok {
-		arr, ok := existing.([]any)
-		if !ok {
-			return nil, fmt.Errorf("key %q already defined as non-array", last)
+	if sub, ok := parent.sub[last]; ok {
+		if sub.explicit || sub.inline || sub.definedByDotted {
+			return nil, fmt.Errorf("duplicate table %q", last)
 		}
-		parent[last] = append(arr, elem)
-	} else {
-		parent[last] = []any{elem}
+		sub.explicit = true
+		return sub, nil
 	}
+	if _, exists := parent.m[last]; exists {
+		return nil, fmt.Errorf("key %q conflicts with existing value", last)
+	}
+	next := newTableNode(true, false, false)
+	parent.m[last] = next.m
+	parent.sub[last] = next
+	return next, nil
+}
+
+func ensureArrayTableTarget(root *tableNode, keys []string) (*tableNode, error) {
+	parent, err := descendTableParents(root, keys[:len(keys)-1], false)
+	if err != nil {
+		return nil, err
+	}
+	last := keys[len(keys)-1]
+	elem := newTableNode(true, false, false)
+	if arr, ok := parent.arr[last]; ok {
+		parent.arr[last] = append(arr, elem)
+		parent.m[last] = append(parent.m[last].([]any), elem.m)
+		return elem, nil
+	}
+	if _, exists := parent.m[last]; exists {
+		return nil, fmt.Errorf("key %q already defined as non-array", last)
+	}
+	parent.arr[last] = []*tableNode{elem}
+	parent.m[last] = []any{elem.m}
 	return elem, nil
 }
 
-func assignDottedKey(dst map[string]any, keys []string, val any) error {
-	sub, err := ensureTableTarget(dst, keys[:len(keys)-1])
+func assignDottedKey(dst *tableNode, keys []string, val any, valNode *tableNode) error {
+	sub, err := descendTableParents(dst, keys[:len(keys)-1], true)
 	if err != nil {
 		return err
 	}
-	sub[keys[len(keys)-1]] = val
+	last := keys[len(keys)-1]
+	if _, exists := sub.m[last]; exists {
+		return fmt.Errorf("duplicate key %q", last)
+	}
+	sub.m[last] = val
+	if valNode != nil {
+		sub.sub[last] = valNode
+	}
 	return nil
 }
 
@@ -170,16 +230,21 @@ func (p *parser) skipSpaceAndComments(allowNewline bool) {
 	}
 }
 
-func (p *parser) consumeLineRemainder() {
+func (p *parser) consumeLineRemainder() error {
 	p.skipInlineSpace()
 	if !p.eof() && p.src[p.pos] == '#' {
 		for !p.eof() && p.src[p.pos] != '\n' {
 			p.pos++
 		}
 	}
-	if !p.eof() && p.src[p.pos] == '\n' {
-		p.pos++
+	if p.eof() {
+		return nil
 	}
+	if p.src[p.pos] == '\n' {
+		p.pos++
+		return nil
+	}
+	return p.errf("unexpected trailing character %q", p.src[p.pos])
 }
 
 func (p *parser) parseKeyPath() ([]string, error) {
@@ -226,30 +291,32 @@ func (p *parser) parseSingleKey() (string, error) {
 	}
 }
 
-func (p *parser) parseValue() (any, error) {
+func (p *parser) parseValue() (any, *tableNode, error) {
 	if p.eof() {
-		return nil, p.errf("unexpected EOF expecting value")
+		return nil, nil, p.errf("unexpected EOF expecting value")
 	}
 	switch p.src[p.pos] {
 	case '"':
-		return p.parseBasicString()
+		s, err := p.parseBasicString()
+		return s, nil, err
 	case '\'':
-		return p.parseLiteralString()
+		s, err := p.parseLiteralString()
+		return s, nil, err
 	case '[':
 		p.pos++
 		var arr []any
 		for {
 			p.skipSpaceAndComments(true)
 			if p.eof() {
-				return nil, p.errf("unterminated array")
+				return nil, nil, p.errf("unterminated array")
 			}
 			if p.src[p.pos] == ']' {
 				p.pos++
-				return arr, nil
+				return arr, nil, nil
 			}
-			v, err := p.parseValue()
+			v, _, err := p.parseValue()
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			arr = append(arr, v)
 			p.skipSpaceAndComments(true)
@@ -260,38 +327,38 @@ func (p *parser) parseValue() (any, error) {
 			p.skipSpaceAndComments(true)
 			if !p.eof() && p.src[p.pos] == ']' {
 				p.pos++
-				return arr, nil
+				return arr, nil, nil
 			}
-			return nil, p.errf("expected ',' or ']' in array")
+			return nil, nil, p.errf("expected ',' or ']' in array")
 		}
 	case '{':
 		p.pos++
-		tbl := make(map[string]any)
+		tbl := newTableNode(false, true, false)
 		for {
 			p.skipSpaceAndComments(true)
 			if p.eof() {
-				return nil, p.errf("unterminated inline table")
+				return nil, nil, p.errf("unterminated inline table")
 			}
 			if p.src[p.pos] == '}' {
 				p.pos++
-				return tbl, nil
+				return tbl.m, tbl, nil
 			}
 			ks, err := p.parseKeyPath()
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			p.skipSpaceAndComments(true)
 			if p.eof() || p.src[p.pos] != '=' {
-				return nil, p.errf("expected '=' in inline table")
+				return nil, nil, p.errf("expected '=' in inline table")
 			}
 			p.pos++
 			p.skipSpaceAndComments(true)
-			v, err := p.parseValue()
+			v, vNode, err := p.parseValue()
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
-			if err := assignDottedKey(tbl, ks, v); err != nil {
-				return nil, err
+			if err := assignDottedKey(tbl, ks, v, vNode); err != nil {
+				return nil, nil, err
 			}
 			p.skipSpaceAndComments(true)
 			if !p.eof() && p.src[p.pos] == ',' {
@@ -301,9 +368,9 @@ func (p *parser) parseValue() (any, error) {
 			p.skipSpaceAndComments(true)
 			if !p.eof() && p.src[p.pos] == '}' {
 				p.pos++
-				return tbl, nil
+				return tbl.m, tbl, nil
 			}
-			return nil, p.errf("expected ',' or '}' in inline table")
+			return nil, nil, p.errf("expected ',' or '}' in inline table")
 		}
 	default:
 		start := p.pos
@@ -315,24 +382,148 @@ func (p *parser) parseValue() (any, error) {
 			p.pos++
 		}
 		tok := string(p.src[start:p.pos])
+		if tok == "" {
+			return nil, nil, p.errf("expected value")
+		}
 		if tok == "true" {
-			return true, nil
+			return true, nil, nil
 		}
 		if tok == "false" {
-			return false, nil
+			return false, nil, nil
 		}
-		cleaned := strings.ReplaceAll(tok, "_", "")
-		if iv, err := strconv.ParseInt(cleaned, 0, 64); err == nil {
-			if iv >= 0 {
-				return uint64(iv), nil
-			}
-			return iv, nil
+		if iv, ok := parseTOMLInt(tok); ok {
+			return iv, nil, nil
 		}
-		if fv, err := strconv.ParseFloat(cleaned, 64); err == nil {
-			return fv, nil
+		if fv, ok := parseTOMLFloat(tok); ok {
+			return fv, nil, nil
 		}
-		return tok, nil
+		return nil, nil, p.errf("invalid value %q", tok)
 	}
+}
+
+func validDigitRun(s string, isDigit func(byte) bool) bool {
+	if len(s) == 0 || !isDigit(s[0]) || !isDigit(s[len(s)-1]) {
+		return false
+	}
+	prevUnderscore := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '_' {
+			if prevUnderscore {
+				return false
+			}
+			prevUnderscore = true
+			continue
+		}
+		if !isDigit(c) {
+			return false
+		}
+		prevUnderscore = false
+	}
+	return true
+}
+
+func isDecDigit(c byte) bool { return c >= '0' && c <= '9' }
+func isOctDigit(c byte) bool { return c >= '0' && c <= '7' }
+func isBinDigit(c byte) bool { return c == '0' || c == '1' }
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func validDecimalIntPart(s string) bool {
+	if s == "0" {
+		return true
+	}
+	if len(s) == 0 || s[0] < '1' || s[0] > '9' {
+		return false
+	}
+	return validDigitRun(s, isDecDigit)
+}
+
+func parseTOMLInt(tok string) (any, bool) {
+	if len(tok) > 2 && tok[0] == '0' {
+		var base int
+		var isDig func(byte) bool
+		switch tok[1] {
+		case 'x':
+			base, isDig = 16, isHexDigit
+		case 'o':
+			base, isDig = 8, isOctDigit
+		case 'b':
+			base, isDig = 2, isBinDigit
+		}
+		if base != 0 {
+			digits := tok[2:]
+			if !validDigitRun(digits, isDig) {
+				return nil, false
+			}
+			iv, err := strconv.ParseInt(strings.ReplaceAll(digits, "_", ""), base, 64)
+			if err != nil {
+				return nil, false
+			}
+			return uint64(iv), true
+		}
+	}
+	sign := ""
+	rest := tok
+	if len(rest) > 0 && (rest[0] == '+' || rest[0] == '-') {
+		sign = rest[:1]
+		rest = rest[1:]
+	}
+	if !validDecimalIntPart(rest) {
+		return nil, false
+	}
+	iv, err := strconv.ParseInt(sign+strings.ReplaceAll(rest, "_", ""), 10, 64)
+	if err != nil {
+		return nil, false
+	}
+	if iv >= 0 {
+		return uint64(iv), true
+	}
+	return iv, true
+}
+
+func parseTOMLFloat(tok string) (float64, bool) {
+	switch tok {
+	case "inf", "+inf":
+		return math.Inf(1), true
+	case "-inf":
+		return math.Inf(-1), true
+	case "nan", "+nan", "-nan":
+		return math.NaN(), true
+	}
+	rest := tok
+	if len(rest) > 0 && (rest[0] == '+' || rest[0] == '-') {
+		rest = rest[1:]
+	}
+	expIdx := strings.IndexAny(rest, "eE")
+	mantissa := rest
+	if expIdx >= 0 {
+		expPart := rest[expIdx+1:]
+		if len(expPart) > 0 && (expPart[0] == '+' || expPart[0] == '-') {
+			expPart = expPart[1:]
+		}
+		if !validDigitRun(expPart, isDecDigit) {
+			return 0, false
+		}
+		mantissa = rest[:expIdx]
+	}
+	dotIdx := strings.IndexByte(mantissa, '.')
+	if dotIdx < 0 && expIdx < 0 {
+		return 0, false
+	}
+	if dotIdx >= 0 {
+		if !validDecimalIntPart(mantissa[:dotIdx]) || !validDigitRun(mantissa[dotIdx+1:], isDecDigit) {
+			return 0, false
+		}
+	} else if !validDecimalIntPart(mantissa) {
+		return 0, false
+	}
+	fv, err := strconv.ParseFloat(strings.ReplaceAll(tok, "_", ""), 64)
+	if err != nil {
+		return 0, false
+	}
+	return fv, true
 }
 
 func (p *parser) parseBasicString() (string, error) {
