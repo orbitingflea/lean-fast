@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"sync/atomic"
@@ -18,6 +19,10 @@ func checkExecutablePerm(_ string, _ os.FileInfo) error {
 }
 
 func isNotDirErr(_ error) bool {
+	return false
+}
+
+func isControllingTTY(_ io.Reader) bool {
 	return false
 }
 

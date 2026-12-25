@@ -18,6 +18,15 @@ var (
 	ttySigActive int
 )
 
+func isControllingTTY(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok || f == nil {
+		return false
+	}
+	_, ok = tcgetpgrp(f.Fd())
+	return ok
+}
+
 func isFileOrNil(w io.Writer) bool {
 	if w == nil {
 		return true

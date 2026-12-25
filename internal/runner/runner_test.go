@@ -150,6 +150,19 @@ func TestHelperProcess(t *testing.T) {
 			os.Exit(42)
 		}
 		os.Exit(res.ExitCode)
+	case "tty-capture-read":
+		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
+			Command:       "sh",
+			Args:          []string{"-c", "cat"},
+			Timeout:       2 * time.Second,
+			CaptureOutput: true,
+		})
+		if res.Failure != nil {
+			fmt.Fprintf(os.Stderr, "TTY_FAIL=%s:%s\n", res.Failure.Kind, res.Failure.Message)
+			os.Exit(42)
+		}
+		fmt.Fprintf(os.Stdout, "CAPTURED=%q\n", string(res.Stdout))
+		os.Exit(res.ExitCode)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown helper mode %q\n", mode)
 		os.Exit(99)
