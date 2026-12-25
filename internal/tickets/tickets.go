@@ -549,9 +549,9 @@ func createTicket(dir, kind string, claim abstract.MiB) (*os.File, string, strin
 	if _, err = flockOp(f, true, false); err == nil {
 		_, err = f.Write(append(data, '\n'))
 	}
-	if err == nil {
-		err = f.Sync()
-	}
+	// Ticket files are ephemeral kernel-flock leases: process exit or reboot
+	// drops the flock and scanTickets reaps unlocked files, so fsync adds no
+	// crash safety while stalling every ticket creation behind disk I/O.
 	if err == nil {
 		err = os.Rename(tmp, dst)
 	}
