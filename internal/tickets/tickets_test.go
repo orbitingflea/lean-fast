@@ -353,15 +353,10 @@ func TestParallelCheckRAMMathAndFIFO(t *testing.T) {
 	}
 
 	// 3rd x 400 MiB blocks until c1 releases.
-	var order []string
-	var mu sync.Mutex
-	record := func(s string) {
-		mu.Lock()
-		order = append(order, s)
-		mu.Unlock()
-	}
-	c3Done := make(chan struct{})
+	var entered atomic.Int32
 	var c3Wait time.Duration
+	var c3TicketID, c4TicketID string
+	c3Done := make(chan struct{})
 	go func() {
 		l, w, fail := AcquireCheck(ctx, dir, 400, 5*time.Second)
 		if fail != nil {
@@ -370,7 +365,8 @@ func TestParallelCheckRAMMathAndFIFO(t *testing.T) {
 			return
 		}
 		c3Wait = w
-		record("c3-400")
+		c3TicketID = ticketID(filepath.Base(l.path), "check")
+		entered.Add(1)
 		_ = l.Release()
 		close(c3Done)
 	}()
@@ -386,7 +382,8 @@ func TestParallelCheckRAMMathAndFIFO(t *testing.T) {
 			close(c4Done)
 			return
 		}
-		record("c4-100")
+		c4TicketID = ticketID(filepath.Base(l.path), "check")
+		entered.Add(1)
 		_ = l.Release()
 		close(c4Done)
 	}()
@@ -404,11 +401,9 @@ func TestParallelCheckRAMMathAndFIFO(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	mu.Lock()
-	if len(order) != 0 {
-		t.Fatalf("c3/c4 entered prematurely while c1+c2 held 800/1000: %v", order)
+	if n := entered.Load(); n != 0 {
+		t.Fatalf("c3/c4 entered prematurely while c1+c2 held 800/1000: entered=%d", n)
 	}
-	mu.Unlock()
 
 	if err := c1.Release(); err != nil {
 		t.Fatal(err)
@@ -421,8 +416,11 @@ func TestParallelCheckRAMMathAndFIFO(t *testing.T) {
 	if c3Wait <= 0 {
 		t.Fatalf("expected c3 queue wait > 0, got %v", c3Wait)
 	}
-	if len(order) != 2 || order[0] != "c3-400" || order[1] != "c4-100" {
-		t.Fatalf("FIFO violated: got %v, want [c3-400 c4-100]", order)
+	// Both c3 (400) and c4 (100) fit alongside c2 (400) once c1 releases, so
+	// check the serialized ticket grant IDs rather than post-return goroutine
+	// scheduling order.
+	if c3TicketID == "" || c4TicketID == "" || !(c3TicketID < c4TicketID) {
+		t.Fatalf("FIFO violated: c3 ticket %q must be granted before c4 ticket %q", c3TicketID, c4TicketID)
 	}
 	if rem := listTicketNames(t, dir); len(rem) != 0 {
 		t.Fatalf("leftover tickets: %v", rem)
@@ -1503,5 +1501,286 @@ func TestJobSessionPassesQueuedExclusive(t *testing.T) {
 	defer excl.Release()
 	if _, _, f := AcquireJobSession(ctx, dir, 50*time.Millisecond); f == nil || f.Kind != abstract.ErrQueueTimedOut {
 		t.Fatalf("AcquireJobSession under a granted exclusive = %+v, want ErrQueueTimedOut", f)
+	}
+}
+
+func TestSessionLiveHostJSONReload(t *testing.T) {
+	clearLimitEnv(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	hostPath := filepath.Join(dir, HostLimitsFile)
+
+	s, _, f := AcquireSession(ctx, dir, time.Second)
+	if f != nil {
+		t.Fatalf("AcquireSession: %+v", f)
+	}
+	defer s.Release()
+
+	// 1. Initially absent host.json (unlimited): 500 MiB succeeds.
+	l, _, f := s.AcquireCheck(ctx, 500, time.Second)
+	if f != nil {
+		t.Fatalf("initial absent host.json: %+v", f)
+	}
+	_ = l.Release()
+
+	// 2. Create host.json mid-session with max_total_ram_mib=400: 500 MiB must fail fast.
+	writeLimits(t, dir, `{"max_total_ram_mib": 400}`)
+	if _, _, f := s.AcquireCheck(ctx, 500, time.Second); f == nil || f.Kind != abstract.ErrTotalRamExceeded {
+		t.Fatalf("after creating host.json(400): got %+v, want ErrTotalRamExceeded", f)
+	}
+
+	// 3. Same-length in-place overwrite mid-session: 400 -> 600 must immediately allow 500 MiB.
+	writeLimits(t, dir, `{"max_total_ram_mib": 600}`)
+	l, _, f = s.AcquireCheck(ctx, 500, time.Second)
+	if f != nil {
+		t.Fatalf("after raising host.json(600): %+v", f)
+	}
+	_ = l.Release()
+
+	// 4. Same-length in-place overwrite down to 300: 500 MiB must immediately fail fast.
+	writeLimits(t, dir, `{"max_total_ram_mib": 300}`)
+	if _, _, f := s.AcquireCheck(ctx, 500, time.Second); f == nil || f.Kind != abstract.ErrTotalRamExceeded {
+		t.Fatalf("after lowering host.json(300): got %+v, want ErrTotalRamExceeded", f)
+	}
+
+	// 5. Deleting host.json mid-session falls back to env / unlimited.
+	if err := os.Remove(hostPath); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvTotalRamMiB, "350")
+	if _, _, f := s.AcquireCheck(ctx, 500, time.Second); f == nil || f.Kind != abstract.ErrTotalRamExceeded {
+		t.Fatalf("after deleting host.json with env=350: got %+v, want ErrTotalRamExceeded", f)
+	}
+	t.Setenv(EnvTotalRamMiB, "")
+	l, _, f = s.AcquireCheck(ctx, 500, time.Second)
+	if f != nil {
+		t.Fatalf("after clearing env: %+v", f)
+	}
+	_ = l.Release()
+
+	// 6. Symlinked host.json target edited in place mid-session must also reload.
+	target := filepath.Join(t.TempDir(), "real-host.json")
+	if err := os.WriteFile(target, []byte(`{"max_total_ram_mib": 600}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, hostPath); err != nil {
+		t.Fatal(err)
+	}
+	l, _, f = s.AcquireCheck(ctx, 500, time.Second)
+	if f != nil {
+		t.Fatalf("symlink host.json(600): %+v", f)
+	}
+	_ = l.Release()
+	if err := os.WriteFile(target, []byte(`{"max_total_ram_mib": 200}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, f := s.AcquireCheck(ctx, 500, time.Second); f == nil || f.Kind != abstract.ErrTotalRamExceeded {
+		t.Fatalf("after editing symlink target(200): got %+v, want ErrTotalRamExceeded", f)
+	}
+}
+
+func TestPredecessorChainCancelPreservesFIFO(t *testing.T) {
+	clearLimitEnv(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	writeLimits(t, dir, `{"max_total_ram_mib": 4096, "max_concurrent_checks": 1}`)
+
+	holder, _, f := AcquireCheck(ctx, dir, 256, time.Second)
+	if f != nil {
+		t.Fatalf("holder: %+v", f)
+	}
+
+	const total = 6
+	cancels := make([]context.CancelFunc, total)
+	var mu sync.Mutex
+	var order []int
+	var wg sync.WaitGroup
+
+	waitCount := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			n := 0
+			for _, name := range listTicketNames(t, dir) {
+				if strings.HasPrefix(name, "wait-") {
+					n++
+				}
+			}
+			if n >= want {
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d waiters; got %v", want, listTicketNames(t, dir))
+	}
+
+	// Enqueue W0..W5 sequentially so FIFO order is deterministic.
+	for i := range total {
+		wctx, cancel := context.WithCancel(ctx)
+		cancels[i] = cancel
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			l, _, wf := AcquireCheck(wctx, dir, 256, 10*time.Second)
+			if idx == 1 || idx == 3 {
+				if wf == nil || wf.Kind != abstract.ErrCanceled {
+					t.Errorf("canceled waiter %d got %+v", idx, wf)
+				}
+				return
+			}
+			if wf != nil {
+				t.Errorf("waiter %d failed: %+v", idx, wf)
+				return
+			}
+			mu.Lock()
+			order = append(order, idx)
+			mu.Unlock()
+			_ = l.Release()
+		}(i)
+		waitCount(i + 1)
+	}
+
+	// Cancel middle links W1 and W3 before releasing holder.
+	cancels[1]()
+	cancels[3]()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		n := 0
+		for _, name := range listTicketNames(t, dir) {
+			if strings.HasPrefix(name, "wait-") {
+				n++
+			}
+		}
+		if n == total-2 {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	if err := holder.Release(); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+	for _, c := range cancels {
+		c()
+	}
+
+	want := []int{0, 2, 4, 5}
+	if len(order) != len(want) {
+		t.Fatalf("FIFO order = %v, want %v", order, want)
+	}
+	for i := range want {
+		if order[i] != want[i] {
+			t.Fatalf("FIFO order = %v, want %v", order, want)
+		}
+	}
+	if rem := listTicketNames(t, dir); len(rem) != 0 {
+		t.Fatalf("leftover tickets: %v", rem)
+	}
+}
+
+func TestSlotWaitBehindStandaloneWakesOnExecWait(t *testing.T) {
+	clearLimitEnv(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	writeLimits(t, dir, `{"max_total_ram_mib": 1024, "max_concurrent_checks": 1}`)
+
+	s, _, f := AcquireSession(ctx, dir, time.Second)
+	if f != nil {
+		t.Fatalf("AcquireSession: %+v", f)
+	}
+	slot1, _, f := s.AcquireCheck(ctx, 1024, time.Second)
+	if f != nil {
+		t.Fatalf("slot1: %+v", f)
+	}
+
+	// Enqueue standalone wait- FIRST, then in-session slot-wait- SECOND behind it.
+	standaloneDone := make(chan *abstract.Failure, 1)
+	go func() {
+		l, _, sf := AcquireCheck(ctx, dir, 512, 10*time.Second)
+		if l != nil {
+			_ = l.Release()
+		}
+		standaloneDone <- sf
+	}()
+	waitForPrefix(t, dir, "wait-", 5*time.Second)
+
+	slot2Done := make(chan *abstract.Failure, 1)
+	go func() {
+		l, _, sf := s.AcquireCheck(ctx, 1024, 10*time.Second)
+		if l != nil {
+			_ = l.Release()
+		}
+		slot2Done <- sf
+	}()
+	waitForPrefix(t, dir, "slot-wait-", 5*time.Second)
+
+	// Now enqueue exec-wait: standalone wait pauses, so slot-wait must wake and
+	// bypass standalone wait once slot1 is released so s drains without deadlock.
+	exclDone := make(chan *abstract.Failure, 1)
+	go func() {
+		el, _, ef := AcquireExclusive(ctx, dir, 10*time.Second)
+		if el != nil {
+			_ = el.Release()
+		}
+		exclDone <- ef
+	}()
+	waitForPrefix(t, dir, "exec-wait-", 5*time.Second)
+
+	if err := slot1.Release(); err != nil {
+		t.Fatal(err)
+	}
+	if sf := <-slot2Done; sf != nil {
+		t.Fatalf("slot2 failed: %+v", sf)
+	}
+	if err := s.Release(); err != nil {
+		t.Fatal(err)
+	}
+	if ef := <-exclDone; ef != nil {
+		t.Fatalf("exec failed: %+v", ef)
+	}
+	if sf := <-standaloneDone; sf != nil {
+		t.Fatalf("standalone failed: %+v", sf)
+	}
+	if rem := listTicketNames(t, dir); len(rem) != 0 {
+		t.Fatalf("leftover tickets: %v", rem)
+	}
+}
+
+func TestSessionReleaseAbortsQueuedAcquire(t *testing.T) {
+	clearLimitEnv(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	writeLimits(t, dir, `{"max_total_ram_mib": 1024, "max_concurrent_checks": 1}`)
+
+	s, _, f := AcquireSession(ctx, dir, time.Second)
+	if f != nil {
+		t.Fatalf("AcquireSession: %+v", f)
+	}
+	slot1, _, f := s.AcquireCheck(ctx, 1024, time.Second)
+	if f != nil {
+		t.Fatalf("slot1: %+v", f)
+	}
+	defer slot1.Release()
+
+	resCh := make(chan *abstract.Failure, 1)
+	go func() {
+		l, _, af := s.AcquireCheck(ctx, 1024, 10*time.Second)
+		if l != nil {
+			_ = l.Release()
+		}
+		resCh <- af
+	}()
+	waitForPrefix(t, dir, "slot-wait-", 5*time.Second)
+
+	if err := s.Release(); err != nil {
+		t.Fatal(err)
+	}
+	if af := <-resCh; af == nil || af.Kind != abstract.ErrInvalidInput {
+		t.Fatalf("queued AcquireCheck after Session.Release = %+v, want ErrInvalidInput", af)
+	}
+	names := listTicketNames(t, dir)
+	if len(names) != 1 || !strings.HasPrefix(names[0], "check-") {
+		t.Fatalf("expected only slot1 check ticket remaining, got %v", names)
 	}
 }

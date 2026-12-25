@@ -54,7 +54,12 @@ func LoadHostConfig(cacheDir string) (HostConfig, error) {
 	if err != nil {
 		return HostConfig{}, err
 	}
+	return buildHostConfig(raw)
+}
+
+func buildHostConfig(raw rawHostLimits) (HostConfig, error) {
 	var vals [3]int64
+	var err error
 	src := [3]strictInt{raw.MaxCacheDiskMiB, raw.MaxTotalRamMiB, raw.MaxConcurrentChecks}
 	envs := [3]string{EnvCacheDiskMiB, EnvTotalRamMiB, EnvMaxConcurrent}
 	for i := range 3 {
@@ -224,51 +229,47 @@ type rawHostLimits struct {
 }
 
 func readHostJSON(path string) (rawHostLimits, error) {
+	raw, _, err := readHostJSONCacheable(path)
+	return raw, err
+}
+
+func readHostJSONCacheable(path string) (rawHostLimits, bool, error) {
 	lfi, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return rawHostLimits{}, nil
+		return rawHostLimits{}, true, nil
 	}
 	if err != nil {
-		return rawHostLimits{}, fmt.Errorf("tickets: stat %s: %w", HostLimitsFile, err)
+		return rawHostLimits{}, false, fmt.Errorf("tickets: stat %s: %w", HostLimitsFile, err)
 	}
-	if lfi.Mode()&os.ModeSymlink != 0 {
+	isSymlink := lfi.Mode()&os.ModeSymlink != 0
+	if isSymlink {
 		sfi, serr := os.Stat(path)
 		if serr != nil || !sfi.Mode().IsRegular() {
-			return rawHostLimits{}, invalidf("%s is a bad symlink", HostLimitsFile)
+			return rawHostLimits{}, false, invalidf("%s is a bad symlink", HostLimitsFile)
 		}
 	} else if !lfi.Mode().IsRegular() {
-		return rawHostLimits{}, invalidf("%s must be a regular file", HostLimitsFile)
+		return rawHostLimits{}, false, invalidf("%s must be a regular file", HostLimitsFile)
 	}
-	f, err := os.Open(path)
+	data, err := readHostFileNoPoll(path, maxHostJSONBytes)
 	if err != nil {
-		return rawHostLimits{}, fmt.Errorf("tickets: open %s: %w", HostLimitsFile, err)
-	}
-	defer f.Close()
-	if fi, serr := f.Stat(); serr != nil {
-		return rawHostLimits{}, fmt.Errorf("tickets: stat %s: %w", HostLimitsFile, serr)
-	} else if !fi.Mode().IsRegular() {
-		return rawHostLimits{}, invalidf("%s must be a regular file", HostLimitsFile)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxHostJSONBytes+1))
-	if err != nil {
-		return rawHostLimits{}, fmt.Errorf("tickets: read %s: %w", HostLimitsFile, err)
+		return rawHostLimits{}, false, err
 	}
 	trimmed := bytes.TrimSpace(data)
 	if len(data) > maxHostJSONBytes || len(trimmed) == 0 || trimmed[0] != '{' {
-		return rawHostLimits{}, invalidf("%s must be a JSON object <= %d bytes", HostLimitsFile, maxHostJSONBytes)
+		return rawHostLimits{}, false, invalidf("%s must be a JSON object <= %d bytes", HostLimitsFile, maxHostJSONBytes)
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()
 	var raw rawHostLimits
 	if err := dec.Decode(&raw); err != nil {
 		if errors.Is(err, ErrInvalidInput) {
-			return rawHostLimits{}, err
+			return rawHostLimits{}, false, err
 		}
-		return rawHostLimits{}, invalidf("invalid %s: %v", HostLimitsFile, err)
+		return rawHostLimits{}, false, invalidf("invalid %s: %v", HostLimitsFile, err)
 	}
 	var extra any
 	if err := dec.Decode(&extra); err != io.EOF {
-		return rawHostLimits{}, invalidf("unexpected trailing content in %s", HostLimitsFile)
+		return rawHostLimits{}, false, invalidf("unexpected trailing content in %s", HostLimitsFile)
 	}
-	return raw, nil
+	return raw, !isSymlink, nil
 }
