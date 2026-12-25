@@ -114,23 +114,15 @@ func TestAtomicJSONAndLock(t *testing.T) {
 }
 
 func TestStrictContentCacheBoundedEviction(t *testing.T) {
-	strictContentMu.Lock()
-	prev := strictContentCache
-	strictContentCache = make(map[strictContentKey]Hash256, 1024)
-	strictContentMu.Unlock()
-	t.Cleanup(func() {
-		strictContentMu.Lock()
-		strictContentCache = prev
-		strictContentMu.Unlock()
-	})
+	resetStrictContentCacheForTest(t)
 
 	const testCap = 1024
 	for i := 0; i < testCap; i++ {
-		k := strictContentKey{dev: 1, ino: uint64(i + 1), size: 64}
+		k := StrictFileStamp{dev: 1, ino: uint64(i + 1), size: 64}
 		putStrictContentCacheWithCap(k, Hash256{byte(i)}, testCap)
 	}
 	// Duplicate insert at exact cap must not trigger spurious eviction.
-	dupKey := strictContentKey{dev: 1, ino: 1, size: 64}
+	dupKey := StrictFileStamp{dev: 1, ino: 1, size: 64}
 	putStrictContentCacheWithCap(dupKey, Hash256{0}, testCap)
 	strictContentMu.Lock()
 	atCapLen := len(strictContentCache)
@@ -140,7 +132,7 @@ func TestStrictContentCacheBoundedEviction(t *testing.T) {
 	}
 
 	// Single overflow rotates retained entries into a fresh map dropping 25% (256 entries).
-	firstOverflow := strictContentKey{dev: 1, ino: uint64(testCap + 1), size: 64}
+	firstOverflow := StrictFileStamp{dev: 1, ino: uint64(testCap + 1), size: 64}
 	putStrictContentCacheWithCap(firstOverflow, Hash256{1}, testCap)
 	wantAfterOne := testCap - testCap/4 + 1
 	strictContentMu.Lock()
@@ -157,7 +149,7 @@ func TestStrictContentCacheBoundedEviction(t *testing.T) {
 	// Sustained overflow keeps size bounded <= testCap without dropping below 75%.
 	const extra = 600
 	for i := 1; i <= extra; i++ {
-		k := strictContentKey{dev: 1, ino: uint64(testCap + 1 + i), size: 64}
+		k := StrictFileStamp{dev: 1, ino: uint64(testCap + 1 + i), size: 64}
 		putStrictContentCacheWithCap(k, Hash256{byte(i)}, testCap)
 		strictContentMu.Lock()
 		n := len(strictContentCache)
@@ -170,7 +162,7 @@ func TestStrictContentCacheBoundedEviction(t *testing.T) {
 		}
 	}
 
-	lastKey := strictContentKey{dev: 1, ino: uint64(testCap + 1 + extra), size: 64}
+	lastKey := StrictFileStamp{dev: 1, ino: uint64(testCap + 1 + extra), size: 64}
 	strictContentMu.Lock()
 	_, ok := strictContentCache[lastKey]
 	strictContentMu.Unlock()
@@ -276,7 +268,7 @@ func resetStrictContentCacheForTest(t *testing.T) {
 	t.Helper()
 	strictContentMu.Lock()
 	prev := strictContentCache
-	strictContentCache = make(map[strictContentKey]Hash256, 1024)
+	strictContentCache = make(map[StrictFileStamp]Hash256, 1024)
 	strictContentMu.Unlock()
 	t.Cleanup(func() {
 		strictContentMu.Lock()
@@ -332,7 +324,7 @@ func TestFileDigestCacheEquivalenceBypassAndTOCTOU(t *testing.T) {
 
 	// Reset in-memory strictContentCache to simulate a fresh subprocess.
 	strictContentMu.Lock()
-	strictContentCache = make(map[strictContentKey]Hash256, 1024)
+	strictContentCache = make(map[StrictFileStamp]Hash256, 1024)
 	strictContentMu.Unlock()
 
 	cache.hits, cache.misses, cache.stores = 0, 0, 0
@@ -357,7 +349,7 @@ func TestFileDigestCacheEquivalenceBypassAndTOCTOU(t *testing.T) {
 	poison := Hash256{0xde, 0xad, 0xbe, 0xef}
 	cache.StoreDigest(targetPath, targetStamp, poison)
 	strictContentMu.Lock()
-	strictContentCache[strictContentKey(targetStamp)] = poison
+	strictContentCache[targetStamp] = poison
 	strictContentMu.Unlock()
 
 	// NoCache: true MUST bypass both caches and return the live golden digest.
@@ -409,7 +401,7 @@ func TestFileDigestCacheEquivalenceBypassAndTOCTOU(t *testing.T) {
 	}
 
 	strictContentMu.Lock()
-	strictContentCache = make(map[strictContentKey]Hash256, 1024)
+	strictContentCache = make(map[StrictFileStamp]Hash256, 1024)
 	strictContentMu.Unlock()
 	raceCache := newMemDigestCache()
 	gotSum, err := StrictHashFileWithOptions(stalePath, staleInfo, HashOptions{Cache: raceCache})
@@ -427,7 +419,7 @@ func TestFileDigestCacheEquivalenceBypassAndTOCTOU(t *testing.T) {
 		t.Fatalf("TOCTOU overwrite must NOT be cached under stale stamp, got stores=%d", raceCache.stores)
 	}
 
-	// Atomic rename (different inode, identical bytes/size/mtime) invalidates the stamp.
+	// Atomic rename (different inode, same size/mtime, different bytes) invalidates the stamp.
 	inoDir := t.TempDir()
 	inoFile := filepath.Join(inoDir, "mod.olean")
 	if err := os.WriteFile(inoFile, []byte("v1--"), 0o644); err != nil {

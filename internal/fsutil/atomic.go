@@ -3,7 +3,6 @@ package fsutil
 import (
 	"bytes"
 	"encoding/json"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -33,9 +32,15 @@ func ResolveCacheDir(cacheRoot string) (string, error) {
 	return filepath.Abs(cacheRoot)
 }
 
-func writeFileAtomic(dst string, data []byte, perm fs.FileMode) error {
+// WriteJSONAtomic marshals v with indentation and atomically writes it to dst.
+func WriteJSONAtomic(dst string, v any) (err error) {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
 	dir := filepath.Dir(dst)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err = os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(dst)+".tmp.*")
@@ -43,37 +48,19 @@ func writeFileAtomic(dst string, data []byte, perm fs.FileMode) error {
 		return err
 	}
 	tmpName := tmp.Name()
-	cleanup := func() {
+	defer func() {
+		if err != nil {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err = tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		cleanup()
 		return err
 	}
-	if err := tmp.Chmod(perm); err != nil {
-		cleanup()
+	if err = tmp.Close(); err != nil {
 		return err
 	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, dst); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
-}
-
-// WriteJSONAtomic marshals v with indentation and atomically writes it to dst.
-func WriteJSONAtomic(dst string, v any) error {
-	data, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	return writeFileAtomic(dst, data, 0o600)
+	return os.Rename(tmpName, dst)
 }
 
 // IsExecutableFile reports whether p exists, is a non-empty regular file, and has executable mode.
