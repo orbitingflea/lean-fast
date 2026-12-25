@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math/bits"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -374,24 +375,197 @@ func levelModuleGraph(nodes map[string]*PlannedModule) ([][]string, error) {
 		sort.Strings(levelNames[lv])
 	}
 
+	n := len(nodes)
+	if n == 0 {
+		return levelNames, nil
+	}
+
+	// Assign alphabetical dense IDs so ascending bitset scans emit sorted TransitiveDeps
+	// without per-node maps or sorts.
+	allNames := make([]string, 0, n)
+	for _, names := range levelNames {
+		allNames = append(allNames, names...)
+	}
+	sort.Strings(allNames)
+
+	idByName := make(map[string]int, n)
+	nodeByID := make([]*PlannedModule, n)
+	for id, mod := range allNames {
+		idByName[mod] = id
+		nodeByID[id] = nodes[mod]
+	}
+
+	topoOrder := make([]int, 0, n)
 	for _, names := range levelNames {
 		for _, mod := range names {
-			pm := nodes[mod]
-			tset := make(map[string]bool)
-			for _, d := range pm.LocalDeps {
-				tset[d] = true
-				for _, td := range nodes[d].TransitiveDeps {
-					tset[td] = true
-				}
-			}
-			pm.TransitiveDeps = make([]string, 0, len(tset))
-			for td := range tset {
-				pm.TransitiveDeps = append(pm.TransitiveDeps, td)
-			}
-			sort.Strings(pm.TransitiveDeps)
+			topoOrder = append(topoOrder, idByName[mod])
 		}
 	}
 
+	words := (n + 63) / 64
+	transBits := make([]uint64, n*words)
+	transCounts := make([]int, n)
+	totalTrans := 0
+
+	// Verify whether Header.Imports restricted to nodes equals LocalDeps so
+	// PrivateExportDeps can reuse the topological bitset DP.
+	hdrMatchesLocal := true
+	anyIsModule := false
+	hasAnyImportAll := false
+	seenStamp := make([]int, n)
+	var importAllEdges [][]int
+
+	for step, uid := range topoOrder {
+		pm := nodeByID[uid]
+		if pm.Header.IsModule {
+			anyIsModule = true
+		}
+
+		dst := transBits[uid*words : (uid+1)*words]
+		localStamp := 2*step + 1
+		matchedStamp := 2*step + 2
+		uniqueLocal := 0
+		for _, d := range pm.LocalDeps {
+			did, ok := idByName[d]
+			if !ok {
+				hdrMatchesLocal = false
+				continue
+			}
+			if seenStamp[did] != localStamp {
+				seenStamp[did] = localStamp
+				uniqueLocal++
+			}
+			dst[did>>6] |= uint64(1) << (uint(did) & 63)
+			orBitset(dst, transBits[did*words:(did+1)*words])
+		}
+
+		cnt := countBitset(dst)
+		transCounts[uid] = cnt
+		totalTrans += cnt
+
+		if hdrMatchesLocal {
+			matched := 0
+			for _, imp := range pm.Header.Imports {
+				vid, ok := idByName[imp.Module]
+				if !ok {
+					continue
+				}
+				if st := seenStamp[vid]; st == localStamp {
+					seenStamp[vid] = matchedStamp
+					matched++
+				} else if st != matchedStamp {
+					hdrMatchesLocal = false
+					break
+				}
+				if imp.ImportAll {
+					if !hasAnyImportAll {
+						hasAnyImportAll = true
+						importAllEdges = make([][]int, n)
+					}
+					importAllEdges[uid] = append(importAllEdges[uid], vid)
+				}
+			}
+			if matched != uniqueLocal {
+				hdrMatchesLocal = false
+			}
+		}
+	}
+
+	transSlab := make([]string, totalTrans)
+	off := 0
+	for uid, pm := range nodeByID {
+		cnt := transCounts[uid]
+		if cnt == 0 {
+			pm.TransitiveDeps = []string{}
+			continue
+		}
+		out := transSlab[off : off+cnt : off+cnt]
+		off += cnt
+		fillBitsetNames(out, transBits[uid*words:(uid+1)*words], allNames)
+		pm.TransitiveDeps = out
+	}
+
+	if !hdrMatchesLocal {
+		populatePrivateExportDepsFallback(nodes)
+		return levelNames, nil
+	}
+
+	// Non-`module` nodes access private exports of every reachable local dep (transBits);
+	// `module` nodes access private exports only along non-empty ImportAll paths (privBits).
+	var privBits []uint64
+	if anyIsModule && hasAnyImportAll {
+		privBits = make([]uint64, n*words)
+		for _, uid := range topoOrder {
+			if len(importAllEdges[uid]) == 0 {
+				continue
+			}
+			dst := privBits[uid*words : (uid+1)*words]
+			for _, vid := range importAllEdges[uid] {
+				dst[vid>>6] |= uint64(1) << (uint(vid) & 63)
+				orBitset(dst, privBits[vid*words:(vid+1)*words])
+			}
+		}
+	}
+
+	for uid, pm := range nodeByID {
+		if !pm.Header.IsModule {
+			if cnt := transCounts[uid]; cnt > 0 {
+				if pm.PrivateExportDeps == nil {
+					pm.PrivateExportDeps = make(map[string]bool, cnt)
+				}
+				for _, td := range pm.TransitiveDeps {
+					pm.PrivateExportDeps[td] = true
+				}
+			}
+			continue
+		}
+		if privBits == nil {
+			continue
+		}
+		bitsRow := privBits[uid*words : (uid+1)*words]
+		if cnt := countBitset(bitsRow); cnt > 0 {
+			if pm.PrivateExportDeps == nil {
+				pm.PrivateExportDeps = make(map[string]bool, cnt)
+			}
+			for wi, w := range bitsRow {
+				for base := wi << 6; w != 0; w &= w - 1 {
+					pm.PrivateExportDeps[allNames[base+bits.TrailingZeros64(w)]] = true
+				}
+			}
+		}
+	}
+	return levelNames, nil
+}
+
+func orBitset(dst, src []uint64) {
+	if len(dst) == 0 {
+		return
+	}
+	_ = src[len(dst)-1]
+	for i := range dst {
+		dst[i] |= src[i]
+	}
+}
+
+func countBitset(bs []uint64) int {
+	total := 0
+	for _, w := range bs {
+		total += bits.OnesCount64(w)
+	}
+	return total
+}
+
+func fillBitsetNames(out []string, bs []uint64, allNames []string) {
+	k := 0
+	for wi, w := range bs {
+		for base := wi << 6; w != 0; w &= w - 1 {
+			out[k] = allNames[base+bits.TrailingZeros64(w)]
+			k++
+		}
+	}
+}
+
+func populatePrivateExportDepsFallback(nodes map[string]*PlannedModule) {
 	depHeaders := make(map[string]ParsedHeader, len(nodes))
 	for mod, pm := range nodes {
 		depHeaders[mod] = pm.Header
@@ -407,7 +581,6 @@ func levelModuleGraph(nodes map[string]*PlannedModule) ([][]string, error) {
 			}
 		}
 	}
-	return levelNames, nil
 }
 
 // computeModuleKeys sets each node's ExternalEnvDigest and OptsHash.
