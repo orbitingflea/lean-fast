@@ -115,7 +115,8 @@ private def mkCheckRespJson
     (elapsed : Nat) (diags : Array Json)
     (privExportHash : String := "")
     (peakAnonBytes : Nat := 0)
-    (storedProofs : Array (String × String) := #[]) : Json :=
+    (storedProofs : Array (String × String) := #[])
+    (stubbedAuxDecls : Array AuxDeclSig := #[]) : Json :=
   Json.mkObj [
     ("op", Json.str "check_resp"),
     ("req_id", toJson reqId),
@@ -141,7 +142,8 @@ private def mkCheckRespJson
     ("stored_proofs", Json.arr (storedProofs.map fun (k, p) => Json.mkObj [
       ("key", Json.str k),
       ("payload", Json.str p)
-    ]))
+    ])),
+    ("stubbed_aux_decls", Json.arr (stubbedAuxDecls.map auxDeclToJson))
   ]
 
 private def parseProcStatusKBLine? (line prefixStr : String) : Option Nat :=
@@ -243,6 +245,9 @@ private def runCheckBody
   let mut cmdIdx : Nat := 0
   let mut outcomes : Array (Option PendingCmdOutcome) := #[]
   let mut pendingProofStores : Array (String × ProofCacheRecord) := #[]
+  let mut stubbedAuxDecls : Array AuxDeclSig := #[]
+  let mut reservedAuxNames : NameSet :=
+    warm.stubbedImportAux.foldl (fun s n _ => s.insert n) {}
   let sampleSelfPeak (curPeak : Nat) : IO Nat := do
     match (← readSelfRssAnonBytes) with
     | some b => return max curPeak b
@@ -334,12 +339,15 @@ private def runCheckBody
         if !cands.isEmpty then
           if let some (stAfter, hitRec, hitMsgs) ← tryReplayCachedTheorem
               ictx cstate beginPos anchorByte cmdStx modName warm.stubSuppress
-              localModIdxs loopMemoRef cands cancelTk then
+              localModIdxs loopMemoRef reservedAuxNames cands cancelTk then
             theoremHits := theoremHits + 1
             hitDone := true
             cstate := stAfter
             for (dn, axs) in hitRec.declAxioms do
               localAxiomOverlay := localAxiomOverlay.insert dn axs
+            for aux in hitRec.auxDecls?.getD #[] do
+              stubbedAuxDecls := stubbedAuxDecls.push aux
+              reservedAuxNames := reservedAuxNames.insert aux.name
             outcomes := outcomes.push (some {
               cmdIdx := curIdx
               cmdStx := cmdStx
@@ -495,13 +503,25 @@ private def runCheckBody
           let addedTop := collectNewMainDecls m.preEnv m.postEnv
           if !cmdErr then
             let addedFull := diffCheckedLocalConsts m.preEnv m.postEnv
+            let postPriv := m.postEnv.setExporting false
+            let mut auxConflict := false
+            for ci in addedFull do
+              if !Lean.isReservedName postPriv ci.name && reservedAuxNames.contains ci.name then
+                auxConflict := true
+                hasErrors := true
+                allMsgs := allMsgs.push {
+                  fileName := ictx.fileName
+                  severity := .error
+                  pos := ictx.fileMap.toPosition (out.cmdStx.getPos?.getD ⟨0⟩)
+                  data := m!"'{ci.name}' has already been declared"
+                }
             let sorryOwners := collectCmdSorryOwners addedTop addedFull cmdHadSorryMsg
             for n in sorryOwners do
               let (c', a', s') := recordSorryDecl n sorryCount sorryDecls sorrySeen
               sorryCount := c'; sorryDecls := a'; sorrySeen := s'
             if sorryOwners.isEmpty && cmdHadSorryMsg && addedTop.isEmpty then
               sorryCount := sorryCount + 1
-            if !req.noCache && !parseHadErr && !bypassProofCache then
+            if !req.noCache && !parseHadErr && !bypassProofCache && !auxConflict then
               if let some rec ← buildTheoremCacheRecord?
                   ictx m.anchorByte m.clampedEnd m.preEnv m.postEnv addedTop addedFull sorryOwners
                   localModIdxs phase2Memo localAxiomOverlay axMemoRef cmdMsgs then
@@ -517,6 +537,16 @@ private def runCheckBody
             let addedTop := collectNewMainDecls preEnv postEnv
             if !cmdErr then
               let addedFull := diffCheckedLocalConsts preEnv postEnv
+              let postPriv := postEnv.setExporting false
+              for ci in addedFull do
+                if !Lean.isReservedName postPriv ci.name && reservedAuxNames.contains ci.name then
+                  hasErrors := true
+                  allMsgs := allMsgs.push {
+                    fileName := ictx.fileName
+                    severity := .error
+                    pos := ictx.fileMap.toPosition (out.cmdStx.getPos?.getD ⟨0⟩)
+                    data := m!"'{ci.name}' has already been declared"
+                  }
               let sorryOwners := collectCmdSorryOwners addedTop addedFull cmdHadSorryMsg
               for n in sorryOwners do
                 let (c', a', s') := recordSorryDecl n sorryCount sorryDecls sorrySeen
@@ -630,7 +660,7 @@ private def runCheckBody
     sorryDecls oleanParts irParts
     exportHash modAutoHash axiomDigest
     detectedExclusive noticeArr elapsed diagJsons privExportHash
-    peakSelfAnon storedProofs
+    peakSelfAnon storedProofs stubbedAuxDecls
 
 private def runCheck
     (warm : WarmState) (proofCache : ProofCache)
@@ -675,15 +705,24 @@ private def runInit (j : Json) : IO (Option WarmState × Json) := do
       | .ok .null | .error _ => .ok #[]
       | _ => .error "local_arts must be array"
     let mut artsMap : NameMap ImportArtifacts := {}
+    let mut stubbedLocalArts : Array (Name × Bool × Array AuxDeclSig) := #[]
     for aj in artsJson do
       let mStr ← IO.ofExcept ((aj.getObjVal? "module") >>= (·.getStr?))
+      let modNm := parseModuleName mStr
       let oParts ← IO.ofExcept <| match aj.getObjVal? "olean_parts" with
         | .ok (.arr a) => a.mapM (fun x => System.FilePath.mk <$> x.getStr?)
         | _ => .ok #[]
       let iParts ← IO.ofExcept <| match aj.getObjVal? "ir_parts" with
         | .ok (.arr a) => a.mapM (fun x => System.FilePath.mk <$> x.getStr?)
         | _ => .ok #[]
-      artsMap := artsMap.insert (parseModuleName mStr) (.ofArrays #[oParts, iParts])
+      artsMap := artsMap.insert modNm (.ofArrays #[oParts, iParts])
+      let impAll := getOptBool aj "import_all" false
+      let auxArr ← IO.ofExcept <| match aj.getObjVal? "stubbed_aux_decls" with
+        | .ok (.arr a) => a.mapM auxDeclFromJson?
+        | .ok .null | .error _ => .ok #[]
+        | _ => .error "stubbed_aux_decls must be array"
+      if !auxArr.isEmpty then
+        stubbedLocalArts := stubbedLocalArts.push (modNm, impAll, auxArr)
 
     let rawSemOpts ← IO.ofExcept <| match j.getObjVal? "semantic_opts" with
       | .ok (.arr a) => a.mapM parseRawSemOptJson
@@ -730,6 +769,48 @@ private def runInit (j : Json) : IO (Option WarmState × Json) := do
         ("diags", Json.arr diagJsons),
         ("fatal_err", Json.str ("; ".intercalate errStrs))
       ])
+    let baseEnvPriv := baseEnv.setExporting false
+    let mut stubbedImportAux : NameMap (Name × AuxDeclSig) := {}
+    let mut conflictErr? : Option String := none
+    for (modNm, impAll, auxArr) in stubbedLocalArts do
+      if conflictErr?.isSome then break
+      if (baseEnvPriv.getModuleIdx? modNm).isNone then continue
+      for aux in auxArr do
+        if Lean.isReservedName baseEnvPriv aux.name then
+          continue
+        if isModule && !impAll && !aux.isExported then
+          continue
+        if let some existing := baseEnvPriv.findAsync? aux.name (skipRealize := true) then
+          let ownerMod := match baseEnvPriv.getModuleIdxFor? aux.name with
+            | some idx => baseEnvPriv.header.moduleNames[idx.toNat]?.getD .anonymous
+            | none => .anonymous
+          if ownerMod != modNm then
+            let ev := existing.toConstantVal
+            let sameThm := aux.isTheorem &&
+              (existing.kind == .thm || (isModule && existing.kind == .axiom)) &&
+              ev.levelParams == aux.levelParams &&
+              exprStructHex ev.type == aux.typeHex
+            if !sameThm then
+              conflictErr? := some s!"import {modNm} failed, environment already contains '{aux.name}' from {ownerMod}"
+              break
+        if let some (firstMod, firstAux) := stubbedImportAux.find? aux.name then
+          if firstMod != modNm then
+            let sameThm := aux.isTheorem && firstAux.isTheorem &&
+              firstAux.levelParams == aux.levelParams &&
+              firstAux.typeHex == aux.typeHex
+            if !sameThm then
+              conflictErr? := some s!"import {modNm} failed, environment already contains '{aux.name}' from {firstMod}"
+              break
+        else
+          stubbedImportAux := stubbedImportAux.insert aux.name (modNm, aux)
+    if let some errMsg := conflictErr? then
+      return (none, Json.mkObj [
+        ("op", Json.str "init_ack"),
+        ("ok", Json.bool false),
+        ("import_ms", toJson elapsed),
+        ("diags", Json.arr diagJsons),
+        ("fatal_err", Json.str errMsg)
+      ])
     let initCmdLinters : NameSet :=
       (← Command.lintersRef.get).foldl (fun s l => s.insert (canonicalLinterName l.name)) {}
     let initStatefulCount := (← Command.statefulLintersRef.get).size
@@ -754,6 +835,7 @@ private def runInit (j : Json) : IO (Option WarmState × Json) := do
       initCmdLinters := initCmdLinters
       initStatefulCount := initStatefulCount
       initModLinters := initModLinters
+      stubbedImportAux := stubbedImportAux
     }
     return (some warm, Json.mkObj [
       ("op", Json.str "init_ack"),

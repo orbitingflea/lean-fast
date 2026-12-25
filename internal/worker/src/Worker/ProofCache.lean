@@ -99,15 +99,42 @@ def cachedDiagFromJson? (j : Json) : Except String CachedTheoremDiag := do
     text := txt
   }
 
+structure AuxDeclSig where
+  name        : Name
+  levelParams : List Name
+  typeHex     : String
+  isTheorem   : Bool
+  isExported  : Bool
+  deriving BEq, Repr, Inhabited
+
+def auxDeclToJson (d : AuxDeclSig) : Json :=
+  Json.mkObj [
+    ("n", nameToJsonLossless d.name),
+    ("l", Json.arr <| d.levelParams.toArray.map nameToJsonLossless),
+    ("t", Json.str d.typeHex),
+    ("th", Json.bool d.isTheorem),
+    ("ex", Json.bool d.isExported)
+  ]
+
+def auxDeclFromJson? (j : Json) : Except String AuxDeclSig := do
+  let n ← nameFromJsonLossless? (← j.getObjVal? "n")
+  let lsArr ← (← j.getObjVal? "l").getArr?
+  let ls ← lsArr.toList.mapM nameFromJsonLossless?
+  let t ← (← j.getObjVal? "t").getStr?
+  let th ← (← j.getObjVal? "th").getBool?
+  let ex ← (← j.getObjVal? "ex").getBool?
+  return { name := n, levelParams := ls, typeHex := t, isTheorem := th, isExported := ex }
+
 structure ProofCacheRecord where
   addedDecls : Array AddedDeclSig
+  auxDecls?  : Option (Array AuxDeclSig) := none
   depSigs    : Array (Name × String)
   declAxioms : Array (Name × Array Name)
   sorryDecls : Array Name
   diags      : Array CachedTheoremDiag
 
 private def recordToJson (r : ProofCacheRecord) : Json :=
-  Json.mkObj [
+  let base : List (String × Json) := [
     ("added", Json.arr <| r.addedDecls.map fun d => Json.mkObj [
       ("n", nameToJsonLossless d.name),
       ("l", Json.arr <| d.levelParams.toArray.map nameToJsonLossless),
@@ -119,6 +146,9 @@ private def recordToJson (r : ProofCacheRecord) : Json :=
     ("sorry_decls", Json.arr <| r.sorryDecls.map nameToJsonLossless),
     ("diags", Json.arr <| r.diags.map cachedDiagToJson)
   ]
+  match r.auxDecls? with
+  | some aux => Json.mkObj (base ++ [("own_aux", Json.arr <| aux.map auxDeclToJson)])
+  | none => Json.mkObj base
 
 private def recordFromJson? (j : Json) : Except String ProofCacheRecord := do
   let addedJson ← (← j.getObjVal? "added").getArr?
@@ -128,6 +158,9 @@ private def recordFromJson? (j : Json) : Except String ProofCacheRecord := do
     let ls ← lsArr.toList.mapM nameFromJsonLossless?
     let t ← (← dj.getObjVal? "t").getStr?
     return { name := n, levelParams := ls, typeHex := t : AddedDeclSig }
+  let auxDecls? ← match j.getObjVal? "own_aux" with
+    | .ok aj => some <$> ((← aj.getArr?).mapM auxDeclFromJson?)
+    | .error _ => pure none
   let depsJson ← (← j.getObjVal? "deps").getArr?
   let deps ← depsJson.mapM fun pj => do
     let pa ← pj.getArr?
@@ -145,7 +178,14 @@ private def recordFromJson? (j : Json) : Except String ProofCacheRecord := do
   let sorryDecls ← sorryJson.mapM nameFromJsonLossless?
   let diagsJson ← (← j.getObjVal? "diags").getArr?
   let diags ← diagsJson.mapM cachedDiagFromJson?
-  return { addedDecls := added, depSigs := deps, declAxioms := declAxioms, sorryDecls := sorryDecls, diags := diags }
+  return {
+    addedDecls := added
+    auxDecls? := auxDecls?
+    depSigs := deps
+    declAxioms := declAxioms
+    sorryDecls := sorryDecls
+    diags := diags
+  }
 
 structure ProofCache where
   fetchFn : Option (String → IO (Option String))
@@ -181,7 +221,8 @@ def ProofCache.lookup (pc : ProofCache) (keyHex : String) : IO (Array ProofCache
 def ProofCache.stageRecord (pc : ProofCache) (keyHex : String) (rec : ProofCacheRecord) : IO String := do
   let existing ← pc.lookup keyHex
   let names := rec.addedDecls.map (·.name)
-  let filtered := existing.filter (fun r => r.addedDecls.map (·.name) != names)
+  let filtered := existing.filter fun r =>
+    r.addedDecls.map (·.name) != names && r.auxDecls?.isSome
   let updated := (#[rec] ++ filtered).extract 0 4
   pc.mem.atomically do
     let m ← get

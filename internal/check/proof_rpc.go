@@ -123,6 +123,7 @@ type workerCheckResp struct {
 	Diags                []workerDiagJSON    `json:"diags"`
 	PeakAnonBytes        int64               `json:"peak_anon_bytes,omitempty"`
 	StoredProofs         []workerStoredProof `json:"stored_proofs,omitempty"`
+	StubbedAuxDecls      []json.RawMessage   `json:"stubbed_aux_decls,omitempty"`
 }
 
 type proofPayloadEnvelope struct {

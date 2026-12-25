@@ -336,6 +336,7 @@ def tryReplayCachedTheorem
     (beginPos : String.Pos.Raw) (anchorByte : Nat) (stx : Syntax) (mainMod : Name)
     (stubSuppress : Array (Name × DataValue))
     (localModIdxs : Std.HashSet ModuleIdx) (memoRef : IO.Ref MerkleState)
+    (reservedAuxNames : NameSet)
     (recs : Array ProofCacheRecord) (cancelTk : RequestCancelState) :
     IO (Option (Command.State × ProofCacheRecord × Array Message)) := do
   let envPriv := preState.env.setExporting false
@@ -343,8 +344,10 @@ def tryReplayCachedTheorem
   let preGen := preState.env.constGen
   for rec in recs do
     if rec.addedDecls.isEmpty then continue
+    let some auxDecls := rec.auxDecls? | continue
     if rec.addedDecls.any (fun d => isForeignPrivateDecl mainMod d.name) then continue
     if rec.addedDecls.any (fun d => (envPriv.findAsync? d.name (skipRealize := true)).isSome) then continue
+    if auxDecls.any (fun a => !Lean.isReservedName envPriv a.name && (isForeignPrivateDecl mainMod a.name || reservedAuxNames.contains a.name || (envPriv.findAsync? a.name (skipRealize := true)).isSome)) then continue
     let mut depsMatch := true
     for (depName, expectedHex) in rec.depSigs do
       match ← computeMerkleConstSig envPriv envPub localModIdxs memoRef depName with
@@ -575,6 +578,24 @@ def buildTheoremCacheRecord?
         return none
 
   let postPriv := postEnv.setExporting false
+  let postPub := postEnv.setExporting true
+  let mut auxDecls : Array AuxDeclSig := #[]
+  let mut auxSeen : NameSet := {}
+  for ci in addedFull do
+    if !topNames.contains ci.name && !auxSeen.contains ci.name &&
+       !Lean.isReservedName postPriv ci.name &&
+       (findTopOwner? topNames ci.name).isSome then
+      auxSeen := auxSeen.insert ci.name
+      let isThm := match ci with | .thmInfo _ => true | _ => false
+      let isExp := !postEnv.header.isModule || (postPub.findAsync? ci.name (skipRealize := true)).isSome
+      auxDecls := auxDecls.push {
+        name := ci.name
+        levelParams := ci.levelParams
+        typeHex := exprStructHex ci.type
+        isTheorem := isThm
+        isExported := isExp
+      }
+  auxDecls := auxDecls.qsort (fun a b => Name.lt a.name b.name)
   let mut declAxioms : Array (Name × Array Name) := #[]
   for a in addedTop do
     let axs ← collectDeclAxiomsMemo postPriv localAxiomOverlay axMemoRef a.name
@@ -586,6 +607,7 @@ def buildTheoremCacheRecord?
   depArr := depArr.qsort (fun a b => Name.lt a.1 b.1)
   return some {
     addedDecls := addedSigs
+    auxDecls? := some auxDecls
     depSigs := depArr
     declAxioms := declAxioms
     sorryDecls := sorryOwners
@@ -884,6 +906,7 @@ structure WarmState where
   initCmdLinters    : NameSet
   initStatefulCount : Nat
   initModLinters    : NameSet
+  stubbedImportAux  : NameMap (Name × AuxDeclSig) := {}
 
 
 structure DeferredMiss where

@@ -858,6 +858,7 @@ root = "Helper"
 				Module:     "Mid",
 				OleanParts: []string{"/Mid.olean", "/Mid.olean.server", "/Mid.olean.private"},
 				IRParts:    []string{"/Mid.ir.sig", "/Mid.ir"},
+				ImportAll:  true,
 			},
 			{Module: "PrivLeaf", OleanParts: []string{"/PrivLeaf.olean"}},
 			{Module: "PubLeaf", OleanParts: []string{"/PubLeaf.olean"}},
@@ -1490,5 +1491,78 @@ func TestDirtyLakefileTriggersPlanCheck(t *testing.T) {
 	}
 	if len(plan.Levels) != 1 || len(plan.Levels[0]) != 1 || plan.Levels[0][0].Module != "Lf" || !plan.Levels[0][0].IsTarget {
 		t.Fatalf("expected dirty lakefile.lean to promote Lf target, got %+v", plan.Levels)
+	}
+}
+
+func TestStubbedAuxMetaValidationAndConflictDetection(t *testing.T) {
+	auxA1 := json.RawMessage(`{"n":["dup","_proof_1_1"],"l":[],"t":"aaaa","th":true,"ex":true}`)
+	auxB2 := json.RawMessage(`{"n":["dup","_proof_1_1"],"l":[],"t":"bbbb","th":true,"ex":true}`)
+	auxB1Same := json.RawMessage(`{"n":["dup","_proof_1_1"],"l":[],"t":"aaaa","th":true,"ex":true}`)
+	auxPrivA := json.RawMessage(`{"n":["dup","_proof_1_1"],"l":[],"t":"aaaa","th":true,"ex":false}`)
+	auxPrivB := json.RawMessage(`{"n":["dup","_proof_1_1"],"l":[],"t":"bbbb","th":true,"ex":false}`)
+
+	pmNonMod := &PlannedModule{
+		Module:         "Demo.C",
+		TransitiveDeps: []string{"Demo.A", "Demo.B"},
+		Header:         ParsedHeader{IsModule: false},
+	}
+	if !hasStubbedAuxConflict(pmNonMod, map[string]ResolvedModuleArtifact{
+		"Demo.A": {Module: "Demo.A", StubbedAuxDecls: []json.RawMessage{auxA1}},
+		"Demo.B": {Module: "Demo.B", StubbedAuxDecls: []json.RawMessage{auxB2}},
+	}) {
+		t.Fatal("expected conflicting stubbed aux proof types to be flagged")
+	}
+	if hasStubbedAuxConflict(pmNonMod, map[string]ResolvedModuleArtifact{
+		"Demo.A": {Module: "Demo.A", StubbedAuxDecls: []json.RawMessage{auxA1}},
+		"Demo.B": {Module: "Demo.B", StubbedAuxDecls: []json.RawMessage{auxB1Same}},
+	}) {
+		t.Fatal("identical stubbed theorem aux signatures should be subsumed without conflict")
+	}
+
+	pmModPub := &PlannedModule{
+		Module:         "Demo.C",
+		TransitiveDeps: []string{"Demo.A", "Demo.B"},
+		Header:         ParsedHeader{IsModule: true},
+	}
+	if hasStubbedAuxConflict(pmModPub, map[string]ResolvedModuleArtifact{
+		"Demo.A": {Module: "Demo.A", StubbedAuxDecls: []json.RawMessage{auxPrivA}},
+		"Demo.B": {Module: "Demo.B", StubbedAuxDecls: []json.RawMessage{auxPrivB}},
+	}) {
+		t.Fatal("private stubbed aux decls should not conflict under plain module import")
+	}
+	pmModAll := &PlannedModule{
+		Module:            "Demo.C",
+		TransitiveDeps:    []string{"Demo.A", "Demo.B"},
+		Header:            ParsedHeader{IsModule: true},
+		PrivateExportDeps: map[string]bool{"Demo.A": true, "Demo.B": true},
+	}
+	if !hasStubbedAuxConflict(pmModAll, map[string]ResolvedModuleArtifact{
+		"Demo.A": {Module: "Demo.A", StubbedAuxDecls: []json.RawMessage{auxPrivA}},
+		"Demo.B": {Module: "Demo.B", StubbedAuxDecls: []json.RawMessage{auxPrivB}},
+	}) {
+		t.Fatal("private stubbed aux decls must conflict under import all")
+	}
+
+	pmLegacy := &PlannedModule{
+		Module:     "Demo.A",
+		SourceHash: fsutil.Hash256{1},
+		OptsHash:   fsutil.Hash256{2},
+	}
+	legacyMeta := &FastModuleMeta{
+		SchemaVersion:      FastMetaSchemaVersion,
+		Module:             "Demo.A",
+		SourceHash:         pmLegacy.SourceHash.Hex(),
+		SemanticOptsHash:   pmLegacy.OptsHash.Hex(),
+		OleanExportHash:    "exp",
+		AxiomDigest:        "ax",
+		HasStubbedTheorems: true,
+		StubbedAuxTracked:  false,
+	}
+	if metaMatchesModule(legacyMeta, pmLegacy, nil) {
+		t.Fatal("expected legacy stubbed .fastmeta without StubbedAuxTracked to be rejected")
+	}
+	legacyMeta.StubbedAuxTracked = true
+	if !metaMatchesModule(legacyMeta, pmLegacy, nil) {
+		t.Fatal("expected stubbed .fastmeta with StubbedAuxTracked=true to be accepted")
 	}
 }
