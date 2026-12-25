@@ -899,3 +899,133 @@ lean_lib Plain.Two
 		t.Fatalf("lib 2 Roots = %#v, want [Plain.Two]", cfg.Libs[2].Roots)
 	}
 }
+
+func TestDelimBalanceEquivalenceAndBadConditions(t *testing.T) {
+	refBalanced := func(s string) bool {
+		depth, inStr := 0, false
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if inStr {
+				if c == '\\' {
+					if i+1 >= len(s) {
+						return false
+					}
+					i++
+					continue
+				}
+				if c == '"' {
+					inStr = false
+				}
+				continue
+			}
+			if c == 0xE2 && i+2 < len(s) && s[i+1] == 0x9F {
+				if s[i+2] == 0xA8 {
+					depth++
+					i += 2
+					continue
+				}
+				if s[i+2] == 0xA9 {
+					if depth == 0 {
+						return false
+					}
+					depth--
+					i += 2
+					continue
+				}
+			}
+			switch c {
+			case '"':
+				inStr = true
+			case '(', '[', '{':
+				depth++
+			case ')', ']', '}':
+				if depth == 0 {
+					return false
+				}
+				depth--
+			}
+		}
+		return depth == 0 && !inStr
+	}
+
+	lineCases := [][]string{
+		{`"hello \"[({"`, `still in string \\`, `end \"\\"`},
+		{`"line gap \`, `"closed on next line`},
+		{`"double backslash \\`, `"closes string`},
+		{`#[`, `  ⟨` + "`a" + `, "([{"⟩,`, ``, `  { name := ` + "`b" + `, value := "x\\"}`, `]`},
+		{`lean_lib «foo[bar]»`},
+		{`lean_lib «foo[bar»`},
+		{`)[`},
+		{`⟩⟨`},
+		{`"trailing esc \`},
+		{`⟨` + "`a" + `, true`},
+	}
+	for ci, lines := range lineCases {
+		var d delimBalance
+		for k, line := range lines {
+			d.feedLine(line)
+			joined := strings.Join(lines[:k+1], "\n")
+			want := refBalanced(joined)
+			if got := d.balanced(); got != want {
+				t.Fatalf("case %d prefix %d (%q): delimBalance=%v, want %v", ci, k, joined, got, want)
+			}
+			if got := balancedDelims(joined); got != want {
+				t.Fatalf("case %d prefix %d (%q): balancedDelims=%v, want %v", ci, k, joined, got, want)
+			}
+		}
+	}
+
+	proj := t.TempDir()
+	goodSrc := "" +
+		"import Lake\nopen Lake DSL\n" +
+		"-- line comment with unmatched [ ( { ⟨ \"\n" +
+		"/- outer [ ( /- nested { ⟨ \" -/ still comment ] -/\n" +
+		"package «pkg[1]» where\n" +
+		"  description := \"a \\\"[({\\\" \\\\\n" +
+		"  gap \\\n" +
+		"  end ]})\"\n" +
+		"  leanOptions := #[\n" +
+		"⟨`autoImplicit, false⟩, -- trailing [(\n" +
+		"\n" +
+		"    { name := `pp.tag, value := \"val \\\"[x]\\\" \\\\\" }\n" +
+		"  ]\n" +
+		"@[\n" +
+		"  default_target\n" +
+		"]\n" +
+		"lean_lib «Lib[0]» where\n" +
+		"  roots := #[`«Lib[0]»]\n" +
+		"  leanOptions := #[⟨`autoImplicit, true⟩]\n"
+	cfg, err := parseDeclarativeLean(proj, []byte(goodSrc))
+	if err != nil {
+		t.Fatalf("parseDeclarativeLean(good bad-conditions): %v", err)
+	}
+	if cfg.PkgName != "pkg[1]" || len(cfg.Libs) != 1 || cfg.Libs[0].Name != "Lib[0]" {
+		t.Fatalf("unexpected parsed config: pkg=%q libs=%+v", cfg.PkgName, cfg.Libs)
+	}
+	if !reflect.DeepEqual(cfg.DefaultTargets, []string{"Lib[0]"}) {
+		t.Fatalf("DefaultTargets = %v, want [Lib[0]]", cfg.DefaultTargets)
+	}
+	wantPkgOpts := []LeanOption{
+		{Name: "autoImplicit", Value: false},
+		{Name: "pp.tag", Value: `val "[x]" \`},
+	}
+	if !reflect.DeepEqual(cfg.SemanticOpts, wantPkgOpts) {
+		t.Fatalf("pkg SemanticOpts = %#v, want %#v", cfg.SemanticOpts, wantPkgOpts)
+	}
+	wantLibOpts := []LeanOption{{Name: "autoImplicit", Value: true}}
+	if !reflect.DeepEqual(cfg.Libs[0].LeanOpts, wantLibOpts) {
+		t.Fatalf("lib LeanOpts = %#v, want %#v", cfg.Libs[0].LeanOpts, wantLibOpts)
+	}
+
+	badSrcs := []string{
+		"import Lake\nopen Lake DSL\npackage p where\n  leanOptions := #[\n    ⟨`a, true⟩\n",
+		"import Lake\nopen Lake DSL\npackage p where\n  description := \"unclosed\n",
+		"import Lake\nopen Lake DSL\npackage p\nlean_lib «bad[lib»\n",
+		"import Lake\nopen Lake DSL\npackage p where\n  leanOptions := #[⟨`a, true⟩]]\n",
+	}
+	for i, src := range badSrcs {
+		if _, err := parseDeclarativeLean(proj, []byte(src)); !errors.Is(err, ErrEvalRequired) {
+			t.Fatalf("badSrcs[%d]: got err=%v, want ErrEvalRequired", i, err)
+		}
+	}
+}
