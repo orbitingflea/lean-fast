@@ -161,6 +161,7 @@ func TestResolveDigestCacheEquivalenceAndBypass(t *testing.T) {
 	}
 	fixed := time.Unix(1700000100, 123456000)
 	_ = os.Chtimes(corePath, fixed, fixed)
+	time.Sleep(35 * time.Millisecond)
 
 	proj := t.TempDir()
 	if err := os.WriteFile(filepath.Join(proj, "lean-toolchain"), []byte(mockID+"\n"), 0o644); err != nil {

@@ -13,6 +13,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Hash256 is a fixed 32-byte SHA-256 digest used across CAS, toolchain, and external asset keys.
@@ -135,7 +136,14 @@ type strictContentKey struct {
 // Cap the in-memory digest cache above one toolchain (~15.5k files) plus
 // dependency packages (~119k files with Mathlib) so checks stay warm without
 // thrashing, while keeping worst-case map memory under ~50 MiB (vs ~380 MiB at 2.5M).
-const maxStrictContentCacheEntries = 262_144
+const (
+	maxStrictContentCacheEntries = 262_144
+	coarseCtimeMargin            = 25 * time.Millisecond
+)
+
+func isCtimeSafeToCache(k strictContentKey, now time.Time) bool {
+	return now.Sub(time.Unix(k.ctimeSec, k.ctimeNsec)) >= coarseCtimeMargin
+}
 
 var (
 	strictContentMu    sync.Mutex
@@ -221,7 +229,7 @@ func hashAndCacheFile(path string, info fs.FileInfo, buf []byte, opts HashOption
 	}
 	if fdOK && fdKey == k {
 		if postInfo, sErr := os.Stat(path); sErr == nil {
-			if postKey, postOK := strictKeyFromStat(postInfo); postOK && postKey == k {
+			if postKey, postOK := strictKeyFromStat(postInfo); postOK && postKey == k && isCtimeSafeToCache(postKey, time.Now()) {
 				putStrictContentCache(k, sum)
 				if opts.Cache != nil {
 					opts.Cache.StoreDigest(filepath.Clean(path), StrictFileStamp(k), sum)

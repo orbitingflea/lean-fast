@@ -309,6 +309,7 @@ func TestFileDigestCacheEquivalenceBypassAndTOCTOU(t *testing.T) {
 	if len(entries) != 80 {
 		t.Fatalf("got %d entries, want 80", len(entries))
 	}
+	time.Sleep(coarseCtimeMargin + 10*time.Millisecond)
 
 	// Ground truth uncached digest framing (NoCache: true, nil cache).
 	var golden bytes.Buffer
@@ -461,6 +462,70 @@ func TestFileDigestCacheEquivalenceBypassAndTOCTOU(t *testing.T) {
 	}
 	if sum1 == sum2 {
 		t.Fatal("atomic inode replacement must invalidate cached digest")
+	}
+}
+
+func TestHashAndCacheSkipsFreshCtime(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("StrictFileStamp requires linux or darwin")
+	}
+	resetStrictContentCacheForTest(t)
+
+	p := filepath.Join(t.TempDir(), "fresh.bin")
+	fixed := time.Unix(1700000000, 123456789)
+	if err := os.WriteFile(p, []byte("aaaa"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(p, fixed, fixed)
+	info1, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := newMemDigestCache()
+	sum1, err := StrictHashFileWithOptions(p, info1, HashOptions{Cache: cache})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cache.stores != 0 {
+		t.Fatalf("freshly written file stored in persistent cache (stores=%d)", cache.stores)
+	}
+	k, ok := strictKeyFromStat(info1)
+	if !ok {
+		t.Fatal("expected strictKeyFromStat to succeed")
+	}
+	strictContentMu.Lock()
+	_, inMem := strictContentCache[k]
+	strictContentMu.Unlock()
+	if inMem {
+		t.Fatal("freshly written file stored in in-memory cache within coarse ctime margin")
+	}
+
+	if err := os.WriteFile(p, []byte("bbbb"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(p, fixed, fixed)
+	info2, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum2, err := StrictHashFileWithOptions(p, info2, HashOptions{Cache: cache})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum2 == sum1 {
+		t.Fatal("same-tick same-size overwrite returned stale cached digest")
+	}
+
+	time.Sleep(coarseCtimeMargin + 10*time.Millisecond)
+	sum3, err := StrictHashFileWithOptions(p, info2, HashOptions{Cache: cache})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum3 != sum2 {
+		t.Fatalf("digest mismatch after margin: %x != %x", sum3, sum2)
+	}
+	if cache.stores != 1 {
+		t.Fatalf("aged file stores = %d, want 1", cache.stores)
 	}
 }
 
