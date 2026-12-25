@@ -1,4 +1,4 @@
-//go:build !linux
+//go:build unix && !linux
 
 package runner
 
@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+
+	"github.com/orbitingflea/lean-fast/abstract"
 )
 
 const defaultCgroupRoot = ""
@@ -19,10 +21,9 @@ func probeMemoryCapWithRoot(_ context.Context, _ []string, _ string) (string, er
 	return "", errors.New(unsupportedMemoryCapMessage())
 }
 
-func killScopePlatform(_ context.Context, _ []string, _, _, _ string) error {
-	return nil
-}
-
-func resetFailedScopePlatform(_ context.Context, _ []string, _ string) error {
-	return nil
+func runPlatform(ctx context.Context, p runParams) abstract.ExecResult {
+	if p.maxRamMiB > 0 {
+		return failedResult(exitCodeInfra, abstract.ErrMemoryCapMissing, unsupportedMemoryCapMessage(), false)
+	}
+	return runUncappedUnix(ctx, p)
 }

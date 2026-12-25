@@ -13,6 +13,7 @@ import (
 	"syscall"
 
 	"github.com/orbitingflea/lean-fast/abstract"
+	"github.com/orbitingflea/lean-fast/internal/fsutil"
 )
 
 const accessExecBit uint32 = 1 // POSIX X_OK
@@ -22,10 +23,6 @@ func checkExecutablePerm(path string, info os.FileInfo) error {
 		return os.ErrPermission
 	}
 	return syscall.Access(path, accessExecBit)
-}
-
-func isNotDirErr(err error) bool {
-	return errors.Is(err, syscall.ENOTDIR)
 }
 
 func classifyStartErr(err error) (code int, kind abstract.ErrorKind, retryable bool) {
@@ -128,9 +125,6 @@ func runUncappedUnix(ctx context.Context, p runParams) abstract.ExecResult {
 	var reason atomic.Int32
 	var killInvoked atomic.Bool
 	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return os.ErrProcessDone
-		}
 		err := killProcessGroup(cmd.Process.Pid)
 		if errors.Is(err, os.ErrProcessDone) {
 			return os.ErrProcessDone
@@ -165,7 +159,7 @@ func runUncappedUnix(ctx context.Context, p runParams) abstract.ExecResult {
 	_ = killProcessGroup(cmd.Process.Pid)
 
 	res := abstract.ExecResult{
-		PeakRamMiB: bytesToMiB(maxRSSBytes(cmd.ProcessState)),
+		PeakRamMiB: abstract.MiB(fsutil.BytesToMiBCeil(maxRSSBytes(cmd.ProcessState))),
 	}
 	if p.captureOutput {
 		res.Stdout = stdoutBuf.bytesCopy()
@@ -223,7 +217,7 @@ func runUncappedUnixTTY(ctx context.Context, p runParams, ttyFile *os.File, ownP
 	pid := cmd.Process.Pid
 	defer func() { _ = cmd.Process.Release() }()
 
-	restoreTTY, _ := handoffForegroundTTY(ttyFile, ownPGID, pid)
+	restoreTTY := handoffForegroundTTY(ttyFile, ownPGID, pid)
 	defer restoreTTY()
 
 	var (
@@ -262,7 +256,7 @@ func runUncappedUnixTTY(ctx context.Context, p runParams, ttyFile *os.File, ownP
 	_ = killProcessGroup(pid)
 
 	res := abstract.ExecResult{
-		PeakRamMiB: bytesToMiB(rusageMaxRSSBytes(&ru)),
+		PeakRamMiB: abstract.MiB(fsutil.BytesToMiBCeil(rusageMaxRSSBytes(&ru))),
 	}
 	if waitErr != nil {
 		res.ExitCode = exitCodeInfra

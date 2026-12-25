@@ -10,18 +10,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/orbitingflea/lean-fast/abstract"
+	"github.com/orbitingflea/lean-fast/internal/fsutil"
 )
 
 const (
@@ -93,16 +95,13 @@ type options struct {
 	probeFn          MemoryCapProbe
 	defaultMaxRamMiB abstract.MiB
 	baseEnv          []string
-	hasBaseEnv       bool
 	maxCaptureBytes  int
 	stdin            io.Reader
 	stdout           io.Writer
 	stderr           io.Writer
-	hasStdio         bool
 	scopeObserver    func(unitName string)
 	cgroupRoot       string
 	slice            string
-	scopeUnit        string
 	scopeUnitFn      func() string
 }
 
@@ -146,20 +145,17 @@ func WithMemoryCapProbe(fn MemoryCapProbe) Option {
 // keys inside the target subprocess via `systemd-run -E`.
 func WithBaseEnv(env []string) Option {
 	return func(o *options) {
-		o.hasBaseEnv = true
 		o.baseEnv = append([]string(nil), env...)
 	}
 }
 
 // WithMaxCaptureBytes sets the per-stream byte ceiling when CaptureOutput is
-// true. Non-positive values remove the cap; omitting the option uses
-// defaultMaxCaptureBytes.
+// true. Omitting the option uses defaultMaxCaptureBytes.
 func WithMaxCaptureBytes(limit int) Option {
 	return func(o *options) {
-		if limit < 0 {
-			limit = 0
+		if limit > 0 {
+			o.maxCaptureBytes = limit
 		}
-		o.maxCaptureBytes = limit
 	}
 }
 
@@ -169,7 +165,6 @@ func WithMaxCaptureBytes(limit int) Option {
 // so backgrounded children cannot stop on SIGTTIN.
 func WithStdio(stdin io.Reader, stdout, stderr io.Writer) Option {
 	return func(o *options) {
-		o.hasStdio = true
 		o.stdin = stdin
 		o.stdout = stdout
 		o.stderr = stderr
@@ -193,16 +188,8 @@ func WithSlice(slice string) Option {
 	}
 }
 
-// WithScopeUnit overrides the transient systemd scope unit name used for a
-// memory-capped Linux run.
-func WithScopeUnit(unit string) Option {
-	return func(o *options) {
-		o.scopeUnit = unit
-	}
-}
-
 // WithScopeUnitFunc resolves the memory-capped Linux scope unit after the lock
-// hook succeeds, overriding WithScopeUnit when set.
+// hook succeeds.
 func WithScopeUnitFunc(fn func() string) Option {
 	return func(o *options) {
 		o.scopeUnitFn = fn
@@ -216,41 +203,11 @@ func withCgroupRoot(root string) Option {
 	}
 }
 
-// newExecFn returns an abstract.ExecFn backed by Run with pre-applied options.
-func newExecFn(opts ...Option) abstract.ExecFn {
-	copied := append([]Option(nil), opts...)
-	return func(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest) abstract.ExecResult {
-		return Run(ctx, cfg, req, copied...)
-	}
-}
-
 // ProbeMemoryCap checks whether this host can enforce hard RAM caps for
 // memory-limited ExecRequest invocations.
 func ProbeMemoryCap(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	_, err := probeMemoryCapWithRoot(ctx, ensureSystemdEnv(os.Environ()), defaultCgroupRoot)
 	return err
-}
-
-// killScope best-effort kills all processes inside a transient systemd scope
-// unit under slice and resets any failed state. Safe to invoke on non-Linux
-// hosts or after the scope has already exited.
-func killScope(ctx context.Context, slice, unitName string) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return killScopePlatform(ctx, ensureSystemdEnv(os.Environ()), defaultCgroupRoot, slice, unitName)
-}
-
-// resetFailedScope resets the failed state of a specific transient systemd
-// scope unit so stopped units do not accumulate in the user manager.
-func resetFailedScope(ctx context.Context, unitName string) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return resetFailedScopePlatform(ctx, ensureSystemdEnv(os.Environ()), unitName)
 }
 
 // Run executes req under cfg per the abstract.ExecFn contract.
@@ -262,47 +219,28 @@ func resetFailedScope(ctx context.Context, unitName string) error {
 // and non-executable commands return ExitCode 127 and 126 with
 // Failure.Kind == abstract.ErrInvalidInput.
 func Run(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest, opts ...Option) abstract.ExecResult {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	o := options{
+		baseEnv:         os.Environ(),
 		maxCaptureBytes: defaultMaxCaptureBytes,
+		stdin:           os.Stdin,
+		stdout:          os.Stdout,
+		stderr:          os.Stderr,
 		cgroupRoot:      defaultCgroupRoot,
 		slice:           defaultSlice,
 	}
 	for _, opt := range opts {
-		if opt != nil {
-			opt(&o)
-		}
-	}
-	if !o.hasStdio {
-		o.stdin = os.Stdin
-		o.stdout = os.Stdout
-		o.stderr = os.Stderr
-	}
-
-	var baseEnv []string
-	if o.hasBaseEnv {
-		baseEnv = o.baseEnv
-	} else {
-		baseEnv = os.Environ()
+		opt(&o)
 	}
 
 	// Reject nested exclusive exec immediately so it cannot deadlock against the
 	// already-held exclusive lock of the parent command.
-	if isSentinelActive(baseEnv) {
+	if isSentinelActive(o.baseEnv) {
 		return failedResult(exitCodeInfra, abstract.ErrRecursiveExec,
 			fmt.Sprintf("recursive exec rejected: %s is already set", SentinelEnvVar), false)
 	}
 
 	if err := validateInputs(cfg, req, o.defaultMaxRamMiB); err != nil {
 		return failedResult(exitCodeInfra, abstract.ErrInvalidInput, err.Error(), false)
-	}
-	if !isValidSliceName(o.slice) {
-		return failedResult(exitCodeInfra, abstract.ErrInvalidInput, fmt.Sprintf("invalid systemd slice name %q", o.slice), false)
-	}
-	if o.scopeUnit != "" && !isValidScopeUnit(o.scopeUnit) {
-		return failedResult(exitCodeInfra, abstract.ErrInvalidInput, fmt.Sprintf("invalid systemd scope unit name %q", o.scopeUnit), false)
 	}
 
 	workDir, err := resolveWorkDir(cfg, req)
@@ -322,7 +260,7 @@ func Run(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest, opt
 		effectiveMaxRam = o.defaultMaxRamMiB
 	}
 
-	childEnv := buildChildEnv(baseEnv, req.ExtraEnv)
+	childEnv := buildChildEnv(o.baseEnv, req.ExtraEnv)
 	mergedPath, _ := lookupEnv(childEnv, "PATH")
 
 	resolvedCmd, code, err := resolveExecutable(req.Command, workDir, mergedPath)
@@ -341,13 +279,10 @@ func Run(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest, opt
 	var controlPathEnv string
 	var userRootRel string
 	if effectiveMaxRam > 0 {
-		scopeUnit = o.scopeUnit
-		if scopeUnit == "" {
-			scopeUnit = makeScopeUnitName()
-		}
-		basePath, _ := lookupEnv(baseEnv, "PATH")
+		scopeUnit = makeScopeUnitName()
+		basePath, _ := lookupEnv(o.baseEnv, "PATH")
 		controlPathEnv = basePath
-		systemdCtlEnv = ensureSystemdEnv(baseEnv)
+		systemdCtlEnv = ensureSystemdEnv(o.baseEnv)
 		rootRel, err := checkMemoryCap(ctx, o, systemdCtlEnv)
 		if err != nil {
 			if res, canceled := contextResult(ctx); canceled {
@@ -403,9 +338,7 @@ func Run(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest, opt
 		if o.slice == memgateSlice {
 			childEnv = setEnv(childEnv, memrunJobEnv, scopeUnit)
 		}
-		// Keep systemd-run's own bus variables matching the probe environment;
-		// differing child overrides (from baseEnv or ExtraEnv) go via -E flags.
-		scopeEnv, scopeSetEnv = buildScopedBusEnv(baseEnv, childEnv, systemdCtlEnv, req.ExtraEnv)
+		scopeEnv, scopeSetEnv = buildScopedBusEnv(childEnv, systemdCtlEnv)
 	}
 
 	params := runParams{
@@ -435,10 +368,6 @@ func Run(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest, opt
 	res := runPlatform(ctx, params)
 	res.Elapsed = time.Since(execStart)
 	res.QueueWait = queueWait
-	if !req.CaptureOutput {
-		res.Stdout = nil
-		res.Stderr = nil
-	}
 	return res
 }
 
@@ -479,8 +408,8 @@ func attachStdio(cmd *exec.Cmd, p runParams) (stdoutBuf, stderrBuf *limitedBuffe
 		if !isControllingTTY(p.stdin) {
 			cmd.Stdin = p.stdin
 		}
-		stdoutBuf = newLimitedBuffer(p.maxCaptureBytes)
-		stderrBuf = newLimitedBuffer(p.maxCaptureBytes)
+		stdoutBuf = &limitedBuffer{maxBytes: p.maxCaptureBytes}
+		stderrBuf = &limitedBuffer{maxBytes: p.maxCaptureBytes}
 		cmd.Stdout = stdoutBuf
 		cmd.Stderr = stderrBuf
 		return stdoutBuf, stderrBuf
@@ -625,15 +554,15 @@ func validateInputs(cfg abstract.Config, req abstract.ExecRequest, defaultMaxRam
 	if strings.TrimSpace(req.Command) == "" {
 		return errors.New("command must not be empty")
 	}
-	if containsNUL(req.Command) {
+	if fsutil.ContainsNUL(req.Command) {
 		return errors.New("command contains NUL byte")
 	}
 	for i, arg := range req.Args {
-		if containsNUL(arg) {
+		if fsutil.ContainsNUL(arg) {
 			return fmt.Errorf("arg[%d] contains NUL byte", i)
 		}
 	}
-	if containsNUL(string(req.WorkDir)) || containsNUL(string(cfg.ProjectDir)) {
+	if fsutil.ContainsNUL(string(req.WorkDir)) || fsutil.ContainsNUL(string(cfg.ProjectDir)) {
 		return errors.New("working directory contains NUL byte")
 	}
 	if req.Timeout < 0 {
@@ -645,9 +574,6 @@ func validateInputs(cfg abstract.Config, req abstract.ExecRequest, defaultMaxRam
 	if req.MaxRamMiB > abstract.MiB(maxAllowedMiB) {
 		return fmt.Errorf("max RAM limit %d MiB overflows byte representation", req.MaxRamMiB)
 	}
-	if defaultMaxRamMiB < 0 {
-		return fmt.Errorf("default max RAM limit must not be negative (got %d MiB)", defaultMaxRamMiB)
-	}
 	if defaultMaxRamMiB > abstract.MiB(maxAllowedMiB) {
 		return fmt.Errorf("default max RAM limit %d MiB overflows byte representation", defaultMaxRamMiB)
 	}
@@ -655,18 +581,14 @@ func validateInputs(cfg abstract.Config, req abstract.ExecRequest, defaultMaxRam
 		return fmt.Errorf("config MaxQueueWait must not be negative (got %s)", cfg.MaxQueueWait)
 	}
 	for k, v := range req.ExtraEnv {
-		if k == "" || strings.ContainsRune(k, '=') || containsNUL(k) {
+		if k == "" || strings.ContainsRune(k, '=') || fsutil.ContainsNUL(k) {
 			return fmt.Errorf("invalid extra env key %q", k)
 		}
-		if containsNUL(v) {
+		if fsutil.ContainsNUL(v) {
 			return fmt.Errorf("extra env value for %q contains NUL byte", k)
 		}
 	}
 	return nil
-}
-
-func containsNUL(s string) bool {
-	return strings.IndexByte(s, 0) >= 0
 }
 
 func resolveWorkDir(cfg abstract.Config, req abstract.ExecRequest) (string, error) {
@@ -699,7 +621,7 @@ func resolveWorkDir(cfg abstract.Config, req abstract.ExecRequest) (string, erro
 // systemd-run cannot collapse missing (127) and non-executable (126) failures
 // into exit code 1.
 func resolveExecutable(command, workDir, pathEnv string) (string, int, error) {
-	if hasPathSeparator(command) {
+	if strings.ContainsRune(command, '/') {
 		candidate := command
 		if !filepath.IsAbs(candidate) {
 			candidate = filepath.Join(workDir, candidate)
@@ -733,20 +655,13 @@ func resolveExecutable(command, workDir, pathEnv string) (string, int, error) {
 	return "", exitCodeNotFound, fmt.Errorf("executable %q not found in PATH", command)
 }
 
-func hasPathSeparator(s string) bool {
-	if strings.ContainsRune(s, '/') {
-		return true
-	}
-	return filepath.Separator != '/' && strings.ContainsRune(s, filepath.Separator)
-}
-
 func checkCandidate(display, candidate string, skipDir bool) (string, int, error) {
 	info, err := os.Stat(candidate)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
 			return "", exitCodeNoExec, fmt.Errorf("executable %q not accessible: %w", display, err)
 		}
-		if skipDir || errors.Is(err, os.ErrNotExist) || isNotDirErr(err) {
+		if skipDir || errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			return "", exitCodeNotFound, fmt.Errorf("executable %q not found: %w", display, err)
 		}
 		return "", exitCodeNoExec, fmt.Errorf("executable %q: %w", display, err)
@@ -837,24 +752,14 @@ func ensureSystemdEnv(env []string) []string {
 	return formatSortedEnv(kv)
 }
 
-// buildScopedBusEnv keeps systemd-run's own D-Bus connection vars aligned with
-// systemdCtlEnv while emitting KEY=VALUE -E overrides for any explicit caller
-// value (from baseEnv or req.ExtraEnv) that differs from systemdCtlEnv.
-func buildScopedBusEnv(baseEnv, childEnv, systemdCtlEnv []string, extra map[string]string) ([]string, []string) {
-	baseKV := envSliceToMap(baseEnv)
+func buildScopedBusEnv(childEnv, systemdCtlEnv []string) ([]string, []string) {
 	kv := envSliceToMap(childEnv)
 	ctlKV := envSliceToMap(systemdCtlEnv)
 	var setEnv []string
 	for _, key := range systemdBusEnvKeys {
 		ctlVal, hasCtl := ctlKV[key]
-		if extraVal, hasExtra := extra[key]; hasExtra {
-			if !hasCtl || extraVal != ctlVal {
-				setEnv = append(setEnv, key+"="+extraVal)
-			}
-		} else if baseVal, hasBase := baseKV[key]; hasBase {
-			if !hasCtl || baseVal != ctlVal {
-				setEnv = append(setEnv, key+"="+baseVal)
-			}
+		if childVal, hasChild := kv[key]; hasChild && (!hasCtl || childVal != ctlVal) {
+			setEnv = append(setEnv, key+"="+childVal)
 		}
 		if hasCtl {
 			kv[key] = ctlVal
@@ -866,13 +771,8 @@ func buildScopedBusEnv(baseEnv, childEnv, systemdCtlEnv []string, extra map[stri
 }
 
 func formatSortedEnv(kv map[string]string) []string {
-	keys := make([]string, 0, len(kv))
-	for k := range kv {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	out := make([]string, 0, len(keys))
-	for _, k := range keys {
+	out := make([]string, 0, len(kv))
+	for _, k := range slices.Sorted(maps.Keys(kv)) {
 		out = append(out, k+"="+kv[k])
 	}
 	return out
@@ -907,52 +807,11 @@ func isValidScopeUnit(unit string) bool {
 	return true
 }
 
-// memgateUnitRE matches the lean-fast-<pid>-<8hex>.scope names that
-// memgate.NewUnitName generates for runs admitted by memgated.
-var memgateUnitRE = regexp.MustCompile(`^lean-fast-[0-9]+-[0-9a-f]{8}\.scope$`)
-
-func isOwnedScopeUnit(unit string) bool {
-	if !isValidScopeUnit(unit) {
-		return false
-	}
-	return (strings.HasPrefix(unit, scopeUnitPrefix) && len(unit) > len(scopeUnitPrefix)+len(".scope")) || memgateUnitRE.MatchString(unit)
-}
-
-// isValidSliceName accepts plain systemd slice unit names such as app.slice.
-func isValidSliceName(slice string) bool {
-	if len(slice) <= len(".slice") || len(slice) > 255 || !strings.HasSuffix(slice, ".slice") {
-		return false
-	}
-	if strings.HasPrefix(slice, "-") || strings.HasPrefix(slice, ".") || strings.Contains(slice, "..") {
-		return false
-	}
-	for i := 0; i < len(slice); i++ {
-		c := slice[i]
-		switch {
-		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
-		case c == '-', c == '_', c == '.', c == ':':
-		default:
-			return false
-		}
-	}
-	return true
-}
-
 // setEnv returns env with key set to val, replacing earlier entries.
 func setEnv(env []string, key, val string) []string {
 	kv := envSliceToMap(env)
 	kv[key] = val
 	return formatSortedEnv(kv)
-}
-
-func bytesToMiB(n int64) abstract.MiB {
-	if n <= 0 {
-		return 0
-	}
-	if n > math.MaxInt64-(mibBytes-1) {
-		return abstract.MiB(n / mibBytes)
-	}
-	return abstract.MiB((n + mibBytes - 1) / mibBytes)
 }
 
 // limitedBuffer keeps up to maxBytes of captured output while draining any
@@ -963,17 +822,9 @@ type limitedBuffer struct {
 	buf      bytes.Buffer
 }
 
-func newLimitedBuffer(maxBytes int) *limitedBuffer {
-	return &limitedBuffer{maxBytes: maxBytes}
-}
-
 func (b *limitedBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.maxBytes <= 0 {
-		b.buf.Write(p)
-		return len(p), nil
-	}
 	rem := b.maxBytes - b.buf.Len()
 	if rem > 0 {
 		if len(p) <= rem {
@@ -994,24 +845,4 @@ func (b *limitedBuffer) bytesCopy() []byte {
 	out := make([]byte, b.buf.Len())
 	copy(out, b.buf.Bytes())
 	return out
-}
-
-func lookPathInList(name, pathEnv string) (string, error) {
-	if hasPathSeparator(name) {
-		abs, _, err := checkCandidate(name, name, false)
-		return abs, err
-	}
-	if pathEnv == "" {
-		return "", fmt.Errorf("%q not found: PATH is empty", name)
-	}
-	for _, dir := range filepath.SplitList(pathEnv) {
-		if dir == "" {
-			continue
-		}
-		candidate := filepath.Join(dir, name)
-		if abs, _, err := checkCandidate(candidate, candidate, true); err == nil {
-			return abs, nil
-		}
-	}
-	return "", fmt.Errorf("%q not found in PATH", name)
 }

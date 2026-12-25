@@ -43,7 +43,7 @@ func assertUnitNotFailed(t *testing.T, unitName string) {
 		}
 		if time.Now().After(deadline) {
 			listOut, _ := exec.Command("systemctl", "--user", "list-units", "--state=failed", "--no-pager", "--", unitName).CombinedOutput()
-			_ = resetFailedScope(context.Background(), unitName)
+			_ = resetFailedScopeCmd(context.Background(), "systemctl", os.Environ(), unitName)
 			t.Fatalf("unit %s lingered in state ActiveState=%q LoadState=%q Result=%q:\n%s",
 				unitName, props.ActiveState, props.LoadState, props.Result, string(listOut))
 		}
@@ -51,7 +51,7 @@ func assertUnitNotFailed(t *testing.T, unitName string) {
 	}
 	listOut, _ := exec.Command("systemctl", "--user", "list-units", "--state=failed", "--no-pager", "--plain", "--no-legend", "--", unitName).Output()
 	if strings.TrimSpace(string(listOut)) != "" {
-		_ = resetFailedScope(context.Background(), unitName)
+		_ = resetFailedScopeCmd(context.Background(), "systemctl", os.Environ(), unitName)
 		t.Fatalf("unit %s remained listed as failed:\n%s", unitName, string(listOut))
 	}
 }
@@ -76,7 +76,6 @@ func TestLinuxParsersAndSafetyGuards(t *testing.T) {
 		raw := strings.Join([]string{
 			"LoadState=loaded",
 			"ActiveState=failed",
-			"SubState=failed",
 			"Result=oom-kill",
 			"ControlGroup=",
 			"MemoryPeak=16777216",
@@ -109,15 +108,6 @@ func TestLinuxParsersAndSafetyGuards(t *testing.T) {
 		}
 		if _, ok := parseCgroupV2Path("1:name=systemd:/foo\n"); ok {
 			t.Fatal("should ignore cgroup v1 line")
-		}
-	})
-
-	t.Run("containsControllerToken matches whole word only", func(t *testing.T) {
-		if containsControllerToken("cpu memoryless pids\n", "memory") {
-			t.Fatal("substring match should not match memory")
-		}
-		if !containsControllerToken("cpu memory pids\n", "memory") {
-			t.Fatal("expected exact memory token match")
 		}
 	})
 
@@ -181,23 +171,6 @@ func TestLinuxParsersAndSafetyGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("killScope and resetFailedScope reject unsafe unit names", func(t *testing.T) {
-		fakeBin := t.TempDir()
-		called := filepath.Join(t.TempDir(), "systemctl-called")
-		makeExecutable(t, filepath.Join(fakeBin, "systemctl"), fmt.Sprintf("#!/bin/sh\necho \"$@\" > %q\nexit 0\n", called))
-		t.Setenv("PATH", fakeBin)
-		for _, bad := range []string{"", "*.scope", "other.scope", "lean-fast-exec-../evil.scope"} {
-			if err := killScope(context.Background(), defaultSlice, bad); err == nil {
-				t.Fatalf("killScope(%q) succeeded, want error", bad)
-			}
-			if err := resetFailedScope(context.Background(), bad); err == nil {
-				t.Fatalf("resetFailedScope(%q) succeeded, want error", bad)
-			}
-		}
-		if _, err := os.Stat(called); !os.IsNotExist(err) {
-			t.Fatalf("unsafe unit name must not invoke systemctl")
-		}
-	})
 	t.Run("probeSystemdRunCaps detects version-gated flags without caching errors", func(t *testing.T) {
 		dir := t.TempDir()
 		sd252 := filepath.Join(dir, "systemd-run-252")
@@ -210,15 +183,15 @@ func TestLinuxParsersAndSafetyGuards(t *testing.T) {
 		makeExecutable(t, flaky, "#!/bin/sh\necho 'transient error' >&2; exit 1\n")
 
 		c252, err := probeSystemdRunCaps(context.Background(), sd252)
-		if err != nil || c252.majorVersion != 252 || c252.oomPolicyScope || c252.noExpandEnv {
+		if err != nil || c252.oomPolicyScope || c252.noExpandEnv {
 			t.Fatalf("sd252 got (%+v, %v)", c252, err)
 		}
 		c253, err := probeSystemdRunCaps(context.Background(), sd253)
-		if err != nil || c253.majorVersion != 253 || !c253.oomPolicyScope || c253.noExpandEnv {
+		if err != nil || !c253.oomPolicyScope || c253.noExpandEnv {
 			t.Fatalf("sd253 got (%+v, %v)", c253, err)
 		}
 		c260, err := probeSystemdRunCaps(context.Background(), sd260)
-		if err != nil || c260.majorVersion != 260 || !c260.oomPolicyScope || !c260.noExpandEnv {
+		if err != nil || !c260.oomPolicyScope || !c260.noExpandEnv {
 			t.Fatalf("sd260 got (%+v, %v)", c260, err)
 		}
 		if _, err := probeSystemdRunCaps(context.Background(), flaky); err == nil {
@@ -299,6 +272,14 @@ func TestLinuxParsersAndSafetyGuards(t *testing.T) {
 			t.Fatalf("ENOMEM: got (%d, %s, %v)", code, kind, retry)
 		}
 	})
+}
+
+func writeFakeSystemdRun(t *testing.T, fakeBin, version, help, body string) {
+	t.Helper()
+	makeExecutable(t, filepath.Join(fakeBin, "systemd-run"), fmt.Sprintf(
+		"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  printf '%s\\n'\n  exit 0\nfi\nif [ \"$1\" = \"--help\" ]; then\n  printf '%s\\n'\n  exit 0\nfi\n%s\n",
+		version, help, body,
+	))
 }
 
 func newFakeSystemdEnv(t *testing.T) (fakeBin, fakeRoot string) {
@@ -414,18 +395,8 @@ func TestLinuxProbeFailClosedWithoutCgroupMemoryOrSystemd(t *testing.T) {
 
 	t.Run("systemd-run exit 1 before creating scope fails closed as ErrMemoryCapMissing", func(t *testing.T) {
 		fakeBin, fakeRoot := newFakeSystemdEnv(t)
-		makeExecutable(t, filepath.Join(fakeBin, "systemd-run"), `#!/bin/sh
-if [ "$1" = "--version" ]; then
-  printf 'systemd 260 (260.1)\n'
-  exit 0
-fi
-if [ "$1" = "--help" ]; then
-  printf '  --expand-environment=BOOL\n'
-  exit 0
-fi
-printf 'Failed to start transient scope unit: simulated bus failure\n' >&2
-exit 1
-`)
+		writeFakeSystemdRun(t, fakeBin, "systemd 260 (260.1)", "  --expand-environment=BOOL",
+			"printf 'Failed to start transient scope unit: simulated bus failure\\n' >&2\nexit 1")
 		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
 			Command:       exe,
 			MaxRamMiB:     32,
@@ -446,18 +417,8 @@ exit 1
 	t.Run("systemd 252 omits OOMPolicy=kill and --expand-environment=no", func(t *testing.T) {
 		fakeBin, fakeRoot := newFakeSystemdEnv(t)
 		argvFile := filepath.Join(t.TempDir(), "argv.txt")
-		makeExecutable(t, filepath.Join(fakeBin, "systemd-run"), fmt.Sprintf(`#!/bin/sh
-if [ "$1" = "--version" ]; then
-  printf 'systemd 252 (252.36)\n'
-  exit 0
-fi
-if [ "$1" = "--help" ]; then
-  printf '  --scope\n'
-  exit 0
-fi
-printf '%%s\n' "$@" > %q
-exit 0
-`, argvFile))
+		writeFakeSystemdRun(t, fakeBin, "systemd 252 (252.36)", "  --scope",
+			fmt.Sprintf("printf '%%s\\n' \"$@\" > %q\nexit 0", argvFile))
 		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
 			Command:       exe,
 			MaxRamMiB:     32,
@@ -488,18 +449,8 @@ exit 0
 	t.Run("WithDefaultMaxRamMiB passes exact MemoryMax", func(t *testing.T) {
 		fakeBin, fakeRoot := newFakeSystemdEnv(t)
 		argvFile := filepath.Join(t.TempDir(), "argv.txt")
-		makeExecutable(t, filepath.Join(fakeBin, "systemd-run"), fmt.Sprintf(`#!/bin/sh
-if [ "$1" = "--version" ]; then
-  printf 'systemd 260 (260.1)\n'
-  exit 0
-fi
-if [ "$1" = "--help" ]; then
-  printf '  --expand-environment=BOOL\n'
-  exit 0
-fi
-printf '%%s\n' "$@" > %q
-exit 0
-`, argvFile))
+		writeFakeSystemdRun(t, fakeBin, "systemd 260 (260.1)", "  --expand-environment=BOOL",
+			fmt.Sprintf("printf '%%s\\n' \"$@\" > %q\nexit 0", argvFile))
 
 		limits := abstract.HostLimits{MaxTotalRamMiB: 64}
 		for _, tc := range []struct {
@@ -857,7 +808,7 @@ func TestLinuxScopedCgroupKillDetachedGrandchildren(t *testing.T) {
 		assertPIDFileProcessDead(t, pidFile)
 	})
 
-	t.Run("external KillScope terminates active scoped run", func(t *testing.T) {
+	t.Run("external SIGKILL terminates active scoped run without OOM misclassification", func(t *testing.T) {
 		pidFile := filepath.Join(t.TempDir(), "sleep.pid")
 		unitCh := make(chan string, 1)
 		var once sync.Once
@@ -867,7 +818,7 @@ func TestLinuxScopedCgroupKillDetachedGrandchildren(t *testing.T) {
 			unit := <-unitCh
 			waitForPIDFile(t, pidFile, 3*time.Second)
 			time.Sleep(30 * time.Millisecond)
-			_ = killScope(context.Background(), defaultSlice, unit)
+			_ = systemctlKillScope(context.Background(), "systemctl", os.Environ(), unit)
 		}()
 
 		var observed string
@@ -1213,39 +1164,10 @@ sys.exit(rc)
 }
 
 func TestLinuxScopedCustomSliceAndUnit(t *testing.T) {
-	t.Run("rejects bad names before locking", func(t *testing.T) {
-		locked := false
-		lock := WithLock(func(context.Context, LockInfo) (ReleaseFunc, error) {
-			locked = true
-			return func() {}, nil
-		})
-		req := abstract.ExecRequest{Command: "true", MaxRamMiB: 64}
-		for _, opts := range [][]Option{
-			{WithSlice("bad/slice")},
-			{WithSlice("memgate")},
-			{WithScopeUnit("bad unit.scope")},
-			{WithScopeUnit("noscope")},
-		} {
-			res := Run(context.Background(), abstract.Config{}, req, append(opts, lock)...)
-			if res.Failure == nil || res.Failure.Kind != abstract.ErrInvalidInput || locked {
-				t.Fatalf("Run(%d opts) = %+v locked=%v, want ErrInvalidInput before lock", len(opts), res.Failure, locked)
-			}
-		}
-	})
-
-	t.Run("memgate units are owned", func(t *testing.T) {
-		if !isOwnedScopeUnit("lean-fast-123-0123abcd.scope") {
-			t.Fatal("memgate unit must be owned")
-		}
-		if isOwnedScopeUnit("lean-fast-123-0123ABCD.scope") || isOwnedScopeUnit("memrun-1-0123abcd.scope") {
-			t.Fatal("foreign units must not be owned")
-		}
-	})
-
 	t.Run("memgate slice sets MEMRUN_JOB and pins the slice", func(t *testing.T) {
 		requireLiveMemoryCap(t)
 		unit := fmt.Sprintf("lean-fast-%d-%08x.scope", os.Getpid(), uint32(time.Now().UnixNano()))
-		var lockUnit, observed string
+		var observed string
 		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
 			Command:       "sh",
 			Args:          []string{"-c", `cg=$(sed -n 's/^0:://p' /proc/self/cgroup); printf '%s\n%s\n' "$MEMRUN_JOB" "$cg"; cat "/sys/fs/cgroup$cg/memory.max"`},
@@ -1254,26 +1176,19 @@ func TestLinuxScopedCustomSliceAndUnit(t *testing.T) {
 			ExtraEnv:      map[string]string{memrunJobEnv: "caller-value"},
 		},
 			WithSlice(memgateSlice),
-			WithScopeUnit(unit),
+			WithScopeUnitFunc(func() string { return unit }),
 			WithScopeObserver(func(u string) { observed = u }),
-			WithLock(func(_ context.Context, info LockInfo) (ReleaseFunc, error) {
-				lockUnit = info.ScopeUnit
-				return func() {}, nil
-			}),
 		)
 		defer assertUnitNotFailed(t, observed)
 		if res.Failure != nil || res.ExitCode != 0 {
 			t.Fatalf("code=%d failure=%+v stderr=%q", res.ExitCode, res.Failure, res.Stderr)
 		}
-		if lockUnit != unit || observed != unit {
-			t.Fatalf("units lock=%q observed=%q, want %q", lockUnit, observed, unit)
+		if observed != unit {
+			t.Fatalf("observed=%q, want %q", observed, unit)
 		}
 		lines := strings.Split(strings.TrimSpace(string(res.Stdout)), "\n")
 		if len(lines) != 3 || lines[0] != unit || !strings.HasSuffix(lines[1], "/"+memgateSlice+"/"+unit) || lines[2] != fmt.Sprint(64*mibBytes) {
 			t.Fatalf("stdout = %q, want MEMRUN_JOB, memgate.slice cgroup, and a 64 MiB memory.max", lines)
-		}
-		if err := killScope(context.Background(), memgateSlice, unit); err != nil {
-			t.Fatalf("killScope on an ended memgate scope: %v", err)
 		}
 	})
 
