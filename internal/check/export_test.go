@@ -910,6 +910,13 @@ func TestExportOleanDirRealLean(t *testing.T) {
 	}
 
 	exportDir2 := filepath.Join(t.TempDir(), "exported-cached")
+	staleOlean := filepath.Join(exportDir2, "Sample", "Stale.olean")
+	if err := os.MkdirAll(filepath.Dir(staleOlean), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staleOlean, []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	expCached := Check(ctx, cfg, abstract.CheckRequest{
 		CheckAll:       true,
 		ExportOleanDir: abstract.DirPath(exportDir2),
@@ -917,10 +924,24 @@ func TestExportOleanDirRealLean(t *testing.T) {
 	if !expCached.Passed || expCached.Failure != nil {
 		t.Fatalf("cached export check failed: %+v", expCached)
 	}
+	if _, err := os.Stat(staleOlean); !os.IsNotExist(err) {
+		t.Fatalf("CheckAll export must prune stale .olean %q", staleOlean)
+	}
 	for _, mr := range expCached.Modules {
 		if !mr.ModuleCacheHit {
 			t.Fatalf("expected unstubbed CAS cache hit on second export run, got %+v", mr)
 		}
+	}
+	partialRes := Check(ctx, cfg, abstract.CheckRequest{
+		Targets:         []abstract.FilePath{"Sample/Dep.lean"},
+		SkipReverseDeps: true,
+		ExportOleanDir:  abstract.DirPath(exportDir2),
+	}, withWorkerBinary(workerBin))
+	if !partialRes.Passed || partialRes.Failure != nil {
+		t.Fatalf("single-target export failed: %+v", partialRes)
+	}
+	if _, err := os.Stat(filepath.Join(exportDir2, "Sample", "Main.olean")); err != nil {
+		t.Fatalf("single-target export must preserve unrelated Sample/Main.olean: %v", err)
 	}
 	axOut2 := runLeanPrintAxioms(t, tc, exportDir2, "import Sample.Main\n#print axioms depThm\n#print axioms mainThm\n")
 	if strings.Contains(axOut2, "sorryAx") {

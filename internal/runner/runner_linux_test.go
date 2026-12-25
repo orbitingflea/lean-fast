@@ -180,6 +180,24 @@ func TestLinuxParsersAndSafetyGuards(t *testing.T) {
 			t.Fatalf("got (%q, %v)", d, ok)
 		}
 	})
+
+	t.Run("killScope and resetFailedScope reject unsafe unit names", func(t *testing.T) {
+		fakeBin := t.TempDir()
+		called := filepath.Join(t.TempDir(), "systemctl-called")
+		makeExecutable(t, filepath.Join(fakeBin, "systemctl"), fmt.Sprintf("#!/bin/sh\necho \"$@\" > %q\nexit 0\n", called))
+		t.Setenv("PATH", fakeBin)
+		for _, bad := range []string{"", "*.scope", "other.scope", "lean-fast-exec-../evil.scope"} {
+			if err := killScope(context.Background(), defaultSlice, bad); err == nil {
+				t.Fatalf("killScope(%q) succeeded, want error", bad)
+			}
+			if err := resetFailedScope(context.Background(), bad); err == nil {
+				t.Fatalf("resetFailedScope(%q) succeeded, want error", bad)
+			}
+		}
+		if _, err := os.Stat(called); !os.IsNotExist(err) {
+			t.Fatalf("unsafe unit name must not invoke systemctl")
+		}
+	})
 	t.Run("probeSystemdRunCaps detects version-gated flags without caching errors", func(t *testing.T) {
 		dir := t.TempDir()
 		sd252 := filepath.Join(dir, "systemd-run-252")
