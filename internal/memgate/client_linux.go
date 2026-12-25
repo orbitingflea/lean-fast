@@ -113,14 +113,11 @@ func Discover(ctx context.Context, env []string) *Client {
 	return c
 }
 
-// probeUnit is a lean-fast unit name used only to probe memgated.
-const probeUnit = "lean-fast-0-00000000.scope"
-
 // acceptsUnitNames reports whether memgated accepts lean-fast-* unit names. It
 // claims more than any max_claim: memgated checks the unit name first and hangs
 // up on one it rejects, and otherwise refuses the claim without queuing it.
 func (c *Client) acceptsUnitNames(ctx context.Context) bool {
-	lease, _, f := c.ClaimUnit(ctx, probeUnit, math.MaxInt64, -1, "")
+	lease, _, f := c.ClaimUnit(ctx, NewUnitName(), math.MaxInt64, -1, "")
 	_ = lease.Release()
 	return f != nil && f.Kind == abstract.ErrTotalRamExceeded
 }
