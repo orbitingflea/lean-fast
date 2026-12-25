@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,7 +30,13 @@ const (
 	oleanMaxNameDepth           = 64
 	oleanMaxStringBytes         = 4096
 	maxOleanImportsCacheEntries = 65_536
+	oleanPageSize               = 32 * 1024 // 32 KiB per cached page
+	oleanPageCacheSlots         = 8         // 256 KiB bounded page cache per open reader
+	oleanMaxNameCacheEntries    = 16_384
+	maxSeedDigestVariants       = 16
 )
+
+var oleanMagicBytes = []byte(oleanMagicPrefix)
 
 type oleanImportsCacheEntry struct {
 	imports   []string
@@ -65,6 +72,7 @@ func putOleanImportsCache(stamp fsutil.StrictFileStamp, entry oleanImportsCacheE
 
 // OleanImportsCache provides optional persistent memoization for decoded
 // Lean 4 `.olean` v2 import headers keyed by (clean path, StrictFileStamp).
+// Implementations must be safe for concurrent calls from parallel wave workers.
 type OleanImportsCache interface {
 	LookupOleanImports(path string, stamp fsutil.StrictFileStamp) (imports []string, isV2 bool, hit bool)
 	StoreOleanImports(path string, stamp fsutil.StrictFileStamp, imports []string, isV2 bool)
@@ -145,11 +153,14 @@ func readOleanImportsWithStat(path string) ([]string, bool, os.FileInfo, error) 
 		return nil, false, postSt, nil
 	}
 
-	var magic [5]byte
-	if _, err := f.ReadAt(magic[:], 0); err != nil {
+	pr := acquireOleanPagedReader(f, fileSize)
+	defer pr.release()
+
+	magic, err := pr.sliceAt(0, len(oleanMagicPrefix))
+	if err != nil {
 		return nil, false, nil, err
 	}
-	if !bytes.Equal(magic[:], []byte(oleanMagicPrefix)) {
+	if !bytes.Equal(magic, oleanMagicBytes) {
 		postSt, _ := f.Stat()
 		return nil, false, postSt, nil
 	}
@@ -157,8 +168,8 @@ func readOleanImportsWithStat(path string) ([]string, bool, os.FileInfo, error) 
 		return nil, false, nil, fmt.Errorf("%w: %s too short (%d bytes)", errUnsupportedOlean, path, fileSize)
 	}
 
-	var hdr [oleanV2HeaderSize]byte
-	if _, err := f.ReadAt(hdr[:], 0); err != nil {
+	hdr, err := pr.sliceAt(0, oleanV2HeaderSize)
+	if err != nil {
 		return nil, false, nil, err
 	}
 	if hdr[5] != oleanVersion2 {
@@ -168,7 +179,7 @@ func readOleanImportsWithStat(path string) ([]string, bool, os.FileInfo, error) 
 	rootPtr := binary.LittleEndian.Uint64(hdr[88:96])
 
 	r := oleanRegionReader{
-		ra:       f,
+		pr:       pr,
 		baseAddr: baseAddr,
 		fileSize: uint64(fileSize),
 	}
@@ -180,13 +191,193 @@ func readOleanImportsWithStat(path string) ([]string, bool, os.FileInfo, error) 
 	return imports, true, postSt, nil
 }
 
+type oleanPageSlot struct {
+	pageIdx int64
+	valid   int
+	data    []byte
+}
+
+type oleanCachedName struct {
+	name     string
+	segCount int
+}
+
+// oleanPagedReader wraps an io.ReaderAt with a small fixed-slot page cache
+// (at most oleanPageCacheSlots * oleanPageSize bytes) so `.olean` object graph
+// traversal avoids thousands of tiny pread64 syscalls without loading whole files
+// or relying on mmap.
+type oleanPagedReader struct {
+	ra        io.ReaderAt
+	fileSize  int64
+	slots     [oleanPageCacheSlots]oleanPageSlot
+	nextSlot  int
+	strBuf    []byte
+	nameCache map[uint64]oleanCachedName
+}
+
+var oleanPagedReaderPool = sync.Pool{
+	New: func() any {
+		return &oleanPagedReader{}
+	},
+}
+
+func acquireOleanPagedReader(ra io.ReaderAt, fileSize int64) *oleanPagedReader {
+	pr := oleanPagedReaderPool.Get().(*oleanPagedReader)
+	pr.ra = ra
+	pr.fileSize = fileSize
+	pr.nextSlot = 0
+	for i := range pr.slots {
+		pr.slots[i].pageIdx = -1
+		pr.slots[i].valid = 0
+	}
+	if pr.nameCache != nil {
+		clear(pr.nameCache)
+	}
+	return pr
+}
+
+func (pr *oleanPagedReader) release() {
+	pr.ra = nil
+	pr.fileSize = 0
+	for i := range pr.slots {
+		pr.slots[i].pageIdx = -1
+		pr.slots[i].valid = 0
+	}
+	if len(pr.nameCache) > 2048 {
+		pr.nameCache = nil
+	} else if pr.nameCache != nil {
+		clear(pr.nameCache)
+	}
+	if cap(pr.strBuf) > oleanMaxStringBytes {
+		pr.strBuf = nil
+	}
+	oleanPagedReaderPool.Put(pr)
+}
+
+func (pr *oleanPagedReader) loadPage(pageIdx int64) (*oleanPageSlot, error) {
+	for i := range pr.slots {
+		if pr.slots[i].pageIdx == pageIdx {
+			return &pr.slots[i], nil
+		}
+	}
+	slot := &pr.slots[pr.nextSlot]
+	pr.nextSlot = (pr.nextSlot + 1) % oleanPageCacheSlots
+
+	pageStart := pageIdx * oleanPageSize
+	want := oleanPageSize
+	if rem := pr.fileSize - pageStart; rem < int64(want) {
+		want = int(rem)
+	}
+	if want <= 0 {
+		slot.pageIdx = -1
+		slot.valid = 0
+		return nil, io.ErrUnexpectedEOF
+	}
+	if len(slot.data) < oleanPageSize {
+		slot.data = make([]byte, oleanPageSize)
+	}
+	n, err := pr.ra.ReadAt(slot.data[:want], pageStart)
+	if err != nil && err != io.EOF {
+		slot.pageIdx = -1
+		slot.valid = 0
+		return nil, err
+	}
+	if n == 0 {
+		slot.pageIdx = -1
+		slot.valid = 0
+		return nil, io.ErrUnexpectedEOF
+	}
+	slot.pageIdx = pageIdx
+	slot.valid = n
+	return slot, nil
+}
+
+// sliceAt returns a temporary view of length bytes starting at off.
+// When the span lies within a single cached page, it returns a direct slice into
+// the page buffer with zero copies; across page boundaries it copies into dstBuf.
+// Callers must copy or consume the returned slice before the next read.
+func (pr *oleanPagedReader) sliceAt(off int64, length int) ([]byte, error) {
+	if length == 0 {
+		return nil, nil
+	}
+	if off < 0 || off > pr.fileSize || int64(length) > pr.fileSize-off {
+		return nil, io.ErrUnexpectedEOF
+	}
+	pageIdx := off / oleanPageSize
+	pageOff := int(off % oleanPageSize)
+	if pageOff+length <= oleanPageSize {
+		slot, err := pr.loadPage(pageIdx)
+		if err != nil {
+			return nil, err
+		}
+		if pageOff+length > slot.valid {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return slot.data[pageOff : pageOff+length], nil
+	}
+	if cap(pr.strBuf) < length {
+		pr.strBuf = make([]byte, length)
+	}
+	dst := pr.strBuf[:length]
+	if err := pr.readFullAt(off, dst); err != nil {
+		return nil, err
+	}
+	return dst, nil
+}
+
+func (pr *oleanPagedReader) readFullAt(off int64, dst []byte) error {
+	if len(dst) == 0 {
+		return nil
+	}
+	if off < 0 || off > pr.fileSize || int64(len(dst)) > pr.fileSize-off {
+		return io.ErrUnexpectedEOF
+	}
+	// Bypass the small page cache for large contiguous reads (e.g., giant import pointer arrays).
+	if len(dst) >= oleanPageSize {
+		n, err := pr.ra.ReadAt(dst, off)
+		if err != nil && !(err == io.EOF && n == len(dst)) {
+			return err
+		}
+		if n != len(dst) {
+			return io.ErrUnexpectedEOF
+		}
+		return nil
+	}
+	written := 0
+	for written < len(dst) {
+		curOff := off + int64(written)
+		pageIdx := curOff / oleanPageSize
+		pageOff := int(curOff % oleanPageSize)
+		slot, err := pr.loadPage(pageIdx)
+		if err != nil {
+			return err
+		}
+		avail := slot.valid - pageOff
+		if avail <= 0 {
+			return io.ErrUnexpectedEOF
+		}
+		need := len(dst) - written
+		take := avail
+		if take > need {
+			take = need
+		}
+		copy(dst[written:written+take], slot.data[pageOff:pageOff+take])
+		written += take
+		if take < need && pageOff+take < oleanPageSize {
+			// Underlying file ended before the end of this page (truncated mid-read).
+			return io.ErrUnexpectedEOF
+		}
+	}
+	return nil
+}
+
 type oleanRegionReader struct {
-	ra       io.ReaderAt
+	pr       *oleanPagedReader
 	baseAddr uint64
 	fileSize uint64
 }
 
-func (r oleanRegionReader) ptrOffset(ptr uint64, need uint64) (int64, error) {
+func (r *oleanRegionReader) ptrOffset(ptr uint64, need uint64) (int64, error) {
 	if ptr&1 != 0 {
 		return 0, errors.New("unexpected scalar pointer")
 	}
@@ -200,41 +391,42 @@ func (r oleanRegionReader) ptrOffset(ptr uint64, need uint64) (int64, error) {
 	return int64(off), nil
 }
 
-func (r oleanRegionReader) readBytesAt(ptr uint64, buf []byte) error {
+func (r *oleanRegionReader) readBytesAt(ptr uint64, buf []byte) error {
 	off, err := r.ptrOffset(ptr, uint64(len(buf)))
 	if err != nil {
 		return err
 	}
-	n, err := r.ra.ReadAt(buf, off)
-	if err != nil && !(err == io.EOF && n == len(buf)) {
-		return err
-	}
-	if n != len(buf) {
-		return io.ErrUnexpectedEOF
-	}
-	return nil
+	return r.pr.readFullAt(off, buf)
 }
 
-func (r oleanRegionReader) readObjHeader(ptr uint64) (numObjs uint8, tag uint8, err error) {
-	var buf [8]byte
-	if err := r.readBytesAt(ptr, buf[:]); err != nil {
+func (r *oleanRegionReader) readObjHeader(ptr uint64) (numObjs uint8, tag uint8, err error) {
+	off, err := r.ptrOffset(ptr, 8)
+	if err != nil {
+		return 0, 0, err
+	}
+	buf, err := r.pr.sliceAt(off, 8)
+	if err != nil {
 		return 0, 0, err
 	}
 	return buf[6], buf[7], nil
 }
 
-func (r oleanRegionReader) readU64At(ptr uint64, delta uint64) (uint64, error) {
+func (r *oleanRegionReader) readU64At(ptr uint64, delta uint64) (uint64, error) {
 	if ptr > ^uint64(0)-delta {
 		return 0, errors.New("pointer arithmetic overflow")
 	}
-	var buf [8]byte
-	if err := r.readBytesAt(ptr+delta, buf[:]); err != nil {
+	off, err := r.ptrOffset(ptr+delta, 8)
+	if err != nil {
 		return 0, err
 	}
-	return binary.LittleEndian.Uint64(buf[:]), nil
+	buf, err := r.pr.sliceAt(off, 8)
+	if err != nil {
+		return 0, err
+	}
+	return binary.LittleEndian.Uint64(buf), nil
 }
 
-func (r oleanRegionReader) readString(ptr uint64) (string, error) {
+func (r *oleanRegionReader) readString(ptr uint64) (string, error) {
 	_, tag, err := r.readObjHeader(ptr)
 	if err != nil {
 		return "", err
@@ -250,81 +442,123 @@ func (r oleanRegionReader) readString(ptr uint64) (string, error) {
 	if sz == 0 || sz > oleanMaxStringBytes {
 		return "", fmt.Errorf("invalid string size %d", sz)
 	}
-	raw := make([]byte, sz-1)
-	if len(raw) == 0 {
+	strLen := sz - 1
+	if strLen == 0 {
 		return "", nil
 	}
 	if ptr > ^uint64(0)-32 {
 		return "", errors.New("string payload pointer overflow")
 	}
-	if err := r.readBytesAt(ptr+32, raw); err != nil {
+	off, err := r.ptrOffset(ptr+32, strLen)
+	if err != nil {
+		return "", err
+	}
+	raw, err := r.pr.sliceAt(off, int(strLen))
+	if err != nil {
 		return "", err
 	}
 	return string(raw), nil
 }
 
-func (r oleanRegionReader) readName(ptr uint64, depth int) ([]string, error) {
+func formatLeanSegment(seg string) string {
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if c >= 0x80 {
+			return leanlex.FormatModuleSegments([]string{seg})
+		}
+		if c == '.' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
+			return "«" + seg + "»"
+		}
+	}
+	return seg
+}
+
+func (r *oleanRegionReader) readNameStr(ptr uint64, depth int) (string, int, error) {
 	if depth > oleanMaxNameDepth {
-		return nil, errors.New("name depth exceeds limit")
+		return "", 0, errors.New("name depth exceeds limit")
 	}
 	if ptr&1 != 0 {
 		if ptr>>1 == 0 {
-			return nil, nil // Name.anonymous
+			return "", 0, nil // Name.anonymous
 		}
-		return nil, fmt.Errorf("unexpected scalar name value %d", ptr>>1)
+		return "", 0, fmt.Errorf("unexpected scalar name value %d", ptr>>1)
+	}
+	if cached, ok := r.pr.nameCache[ptr]; ok && depth+cached.segCount <= oleanMaxNameDepth {
+		return cached.name, cached.segCount, nil
 	}
 	numObjs, tag, err := r.readObjHeader(ptr)
 	if err != nil {
-		return nil, err
+		return "", 0, err
 	}
+	var name string
+	var segCount int
 	switch tag {
 	case 1: // Name.str (pre : Name) (s : String)
 		if numObjs < 2 {
-			return nil, fmt.Errorf("Name.str expects >=2 obj fields, got %d", numObjs)
+			return "", 0, fmt.Errorf("Name.str expects >=2 obj fields, got %d", numObjs)
 		}
 		pre, err := r.readU64At(ptr, 8)
 		if err != nil {
-			return nil, err
+			return "", 0, err
 		}
 		strPtr, err := r.readU64At(ptr, 16)
 		if err != nil {
-			return nil, err
+			return "", 0, err
 		}
-		prefix, err := r.readName(pre, depth+1)
+		preName, preCount, err := r.readNameStr(pre, depth+1)
 		if err != nil {
-			return nil, err
+			return "", 0, err
 		}
 		part, err := r.readString(strPtr)
 		if err != nil {
-			return nil, err
+			return "", 0, err
 		}
-		return append(prefix, part), nil
+		seg := formatLeanSegment(part)
+		if preCount == 0 {
+			name = seg
+		} else {
+			name = preName + "." + seg
+		}
+		segCount = preCount + 1
 	case 2: // Name.num (pre : Name) (i : Nat)
 		if numObjs < 2 {
-			return nil, fmt.Errorf("Name.num expects >=2 obj fields, got %d", numObjs)
+			return "", 0, fmt.Errorf("Name.num expects >=2 obj fields, got %d", numObjs)
 		}
 		pre, err := r.readU64At(ptr, 8)
 		if err != nil {
-			return nil, err
+			return "", 0, err
 		}
 		numPtr, err := r.readU64At(ptr, 16)
 		if err != nil {
-			return nil, err
+			return "", 0, err
 		}
 		if numPtr&1 == 0 {
-			return nil, errors.New("non-scalar Name.num component unsupported")
+			return "", 0, errors.New("non-scalar Name.num component unsupported")
 		}
-		prefix, err := r.readName(pre, depth+1)
+		preName, preCount, err := r.readNameStr(pre, depth+1)
 		if err != nil {
-			return nil, err
+			return "", 0, err
 		}
-		return append(prefix, strconv.FormatUint(numPtr>>1, 10)), nil
+		seg := strconv.FormatUint(numPtr>>1, 10)
+		if preCount == 0 {
+			name = seg
+		} else {
+			name = preName + "." + seg
+		}
+		segCount = preCount + 1
 	default:
-		return nil, fmt.Errorf("unexpected Name tag %d", tag)
+		return "", 0, fmt.Errorf("unexpected Name tag %d", tag)
 	}
+	if r.pr.nameCache == nil {
+		r.pr.nameCache = make(map[uint64]oleanCachedName, 64)
+	}
+	if len(r.pr.nameCache) < oleanMaxNameCacheEntries {
+		r.pr.nameCache[ptr] = oleanCachedName{name: name, segCount: segCount}
+	}
+	return name, segCount, nil
 }
 
-func (r oleanRegionReader) decodeModuleImports(rootPtr uint64) ([]string, error) {
+func (r *oleanRegionReader) decodeModuleImports(rootPtr uint64) ([]string, error) {
 	numObjs, tag, err := r.readObjHeader(rootPtr)
 	if err != nil {
 		return nil, err
@@ -362,7 +596,7 @@ func (r oleanRegionReader) decodeModuleImports(rootPtr uint64) ([]string, error)
 		return nil, err
 	}
 	out := make([]string, 0, sz)
-	seen := make(map[string]bool, sz)
+	seen := make(map[string]struct{}, sz)
 	for i := uint64(0); i < sz; i++ {
 		impPtr := binary.LittleEndian.Uint64(rawPtrs[i*8 : (i+1)*8])
 		impObjs, impTag, err := r.readObjHeader(impPtr)
@@ -376,16 +610,15 @@ func (r oleanRegionReader) decodeModuleImports(rootPtr uint64) ([]string, error)
 		if err != nil {
 			return nil, err
 		}
-		segs, err := r.readName(modNamePtr, 0)
+		modName, segCount, err := r.readNameStr(modNamePtr, 0)
 		if err != nil {
 			return nil, err
 		}
-		if len(segs) == 0 {
+		if segCount == 0 {
 			continue
 		}
-		modName := leanlex.FormatModuleSegments(segs)
-		if !seen[modName] {
-			seen[modName] = true
+		if _, dup := seen[modName]; !dup {
+			seen[modName] = struct{}{}
 			out = append(out, modName)
 		}
 	}
@@ -405,18 +638,107 @@ type externalModuleRecord struct {
 	fallbackFull bool
 }
 
+type cachedSeedDigest struct {
+	digest       Hash256
+	skipped      []string
+	visited      map[string]struct{}
+	visitedRoots map[string]bool
+}
+
+func moduleFirstSegment(mod string) string {
+	// Fast path: no UTF-8 lead byte 0xC2 (used by guillemet '«', U+00AB).
+	if strings.IndexByte(mod, 0xc2) < 0 {
+		if idx := strings.IndexByte(mod, '.'); idx >= 0 {
+			return mod[:idx]
+		}
+		return mod
+	}
+	segs := leanlex.SplitModuleSegments(mod)
+	if len(segs) == 0 {
+		return ""
+	}
+	return segs[0]
+}
+
+func (e *cachedSeedDigest) matches(localMods map[string]bool) bool {
+	for _, m := range e.skipped {
+		if !localMods[m] {
+			return false
+		}
+	}
+	if len(localMods) == 0 {
+		return true
+	}
+	if len(localMods) <= len(e.visited) {
+		lastMissRoot := ""
+		for m, ok := range localMods {
+			if !ok {
+				continue
+			}
+			// Fast prefix check when the previous local module's top-level root missed visitedRoots.
+			if lastMissRoot != "" && len(m) > len(lastMissRoot) && m[len(lastMissRoot)] == '.' && m[:len(lastMissRoot)] == lastMissRoot {
+				continue
+			}
+			root := moduleFirstSegment(m)
+			if !e.visitedRoots[root] {
+				if strings.IndexByte(root, 0xc2) < 0 {
+					lastMissRoot = root
+				}
+				continue
+			}
+			if _, hit := e.visited[m]; hit {
+				return false
+			}
+		}
+	} else {
+		for m := range e.visited {
+			if localMods[m] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 type externalImportCache struct {
 	pkgDirs       []string
+	pkgDirsDigest Hash256
 	sysLibDir     string
 	digestCache   fsutil.FileDigestCache
 	oleanCache    OleanImportsCache
 	noCache       bool
+
+	// Immutable top-level directory indexes populated once in newExternalImportCache.
+	rootDirPkgIdx   map[string][]int
+	rootOleanPkgIdx map[string][]int
+	unindexedPkgIdx []int
+	sysRootDirs     map[string]bool
+	sysRootOleans   map[string]bool
+	sysUnindexed    bool
+	srcRootsBy      map[string][]string
+
+	// Lazily populated directory filename cache (protects parallel wave locates).
+	dirEntsMu sync.RWMutex
+	dirEnts   map[string]map[string]struct{}
+
 	mods          map[string]externalModuleRecord
 	natLibs       map[string][]externalPartHash
 	fullTree      map[string]Hash256
 	nativeErr     map[string]error
-	srcRootsBy    map[string][]string
-	digestBySeeds map[Hash256]Hash256
+	digestBySeeds map[Hash256][]cachedSeedDigest
+}
+
+func computeSourceRoots(searchDir string) []string {
+	var roots []string
+	// Standard Lake layout: `<pkg>/.lake/build/lib/lean` -> package root is 4 parents up.
+	if filepath.Base(searchDir) == "lean" &&
+		filepath.Base(filepath.Dir(searchDir)) == "lib" &&
+		filepath.Base(filepath.Dir(filepath.Dir(searchDir))) == "build" &&
+		filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(searchDir)))) == ".lake" {
+		pkgRoot := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(searchDir))))
+		roots = append(roots, pkgRoot, filepath.Join(pkgRoot, "src"))
+	}
+	return roots
 }
 
 func newExternalImportCache(
@@ -440,18 +762,94 @@ func newExternalImportCache(
 		digestCache = nil
 		oleanCache = nil
 	}
+
+	hPkg := sha256.New()
+	fsutil.WriteUint64(hPkg, uint64(len(cleanDirs)))
+	for _, d := range cleanDirs {
+		fsutil.WriteFramed(hPkg, []byte(d))
+	}
+	var pkgDirsDigest Hash256
+	copy(pkgDirsDigest[:], hPkg.Sum(nil))
+
+	rootDirPkgIdx := make(map[string][]int, len(cleanDirs)*2)
+	rootOleanPkgIdx := make(map[string][]int, len(cleanDirs)*2)
+	var unindexedPkgIdx []int
+	dirEnts := make(map[string]map[string]struct{}, len(cleanDirs)*2)
+	srcRootsBy := make(map[string][]string, len(cleanDirs))
+
+	for i, sd := range cleanDirs {
+		srcRootsBy[sd] = computeSourceRoots(sd)
+		ents, err := os.ReadDir(sd)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				unindexedPkgIdx = append(unindexedPkgIdx, i)
+			}
+			continue
+		}
+		names := make(map[string]struct{}, len(ents))
+		for _, ent := range ents {
+			name := ent.Name()
+			names[name] = struct{}{}
+			isDir := ent.IsDir()
+			isSymlink := ent.Type()&os.ModeSymlink != 0
+			if isDir || isSymlink {
+				rootDirPkgIdx[name] = append(rootDirPkgIdx[name], i)
+			}
+			if !isDir && strings.HasSuffix(name, ".olean") {
+				stem := strings.TrimSuffix(name, ".olean")
+				rootOleanPkgIdx[stem] = append(rootOleanPkgIdx[stem], i)
+			}
+		}
+		dirEnts[sd] = names
+	}
+
+	sysLibDir := filepath.Clean(string(tc.Sysroot.LibLeanDir()))
+	var sysRootDirs map[string]bool
+	var sysRootOleans map[string]bool
+	sysUnindexed := false
+	if sysLibDir != "" {
+		ents, err := os.ReadDir(sysLibDir)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				sysUnindexed = true
+			}
+		} else {
+			sysRootDirs = make(map[string]bool, len(ents))
+			sysRootOleans = make(map[string]bool, len(ents))
+			for _, ent := range ents {
+				name := ent.Name()
+				isDir := ent.IsDir()
+				isSymlink := ent.Type()&os.ModeSymlink != 0
+				if isDir || isSymlink {
+					sysRootDirs[name] = true
+				}
+				if !isDir && strings.HasSuffix(name, ".olean") {
+					sysRootOleans[strings.TrimSuffix(name, ".olean")] = true
+				}
+			}
+		}
+	}
+
 	return &externalImportCache{
-		pkgDirs:       cleanDirs,
-		sysLibDir:     filepath.Clean(string(tc.Sysroot.LibLeanDir())),
-		digestCache:   digestCache,
-		oleanCache:    oleanCache,
-		noCache:       noCache,
-		mods:          make(map[string]externalModuleRecord),
-		natLibs:       make(map[string][]externalPartHash),
-		fullTree:      make(map[string]Hash256),
-		nativeErr:     make(map[string]error),
-		srcRootsBy:    make(map[string][]string),
-		digestBySeeds: make(map[Hash256]Hash256),
+		pkgDirs:         cleanDirs,
+		pkgDirsDigest:   pkgDirsDigest,
+		sysLibDir:       sysLibDir,
+		digestCache:     digestCache,
+		oleanCache:      oleanCache,
+		noCache:         noCache,
+		rootDirPkgIdx:   rootDirPkgIdx,
+		rootOleanPkgIdx: rootOleanPkgIdx,
+		unindexedPkgIdx: unindexedPkgIdx,
+		sysRootDirs:     sysRootDirs,
+		sysRootOleans:   sysRootOleans,
+		sysUnindexed:    sysUnindexed,
+		srcRootsBy:      srcRootsBy,
+		dirEnts:         dirEnts,
+		mods:            make(map[string]externalModuleRecord),
+		natLibs:         make(map[string][]externalPartHash),
+		fullTree:        make(map[string]Hash256),
+		nativeErr:       make(map[string]error),
+		digestBySeeds:   make(map[Hash256][]cachedSeedDigest),
 	}
 }
 
@@ -466,17 +864,32 @@ func (c *externalImportCache) candidateSourceRoots(searchDir string) []string {
 	if cached, ok := c.srcRootsBy[searchDir]; ok {
 		return cached
 	}
-	var roots []string
-	// Standard Lake layout: `<pkg>/.lake/build/lib/lean` -> package root is 4 parents up.
-	if filepath.Base(searchDir) == "lean" &&
-		filepath.Base(filepath.Dir(searchDir)) == "lib" &&
-		filepath.Base(filepath.Dir(filepath.Dir(searchDir))) == "build" &&
-		filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(searchDir)))) == ".lake" {
-		pkgRoot := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(searchDir))))
-		roots = append(roots, pkgRoot, filepath.Join(pkgRoot, "src"))
+	return computeSourceRoots(searchDir)
+}
+
+func (c *externalImportCache) dirEntrySet(dir string) (map[string]struct{}, bool) {
+	c.dirEntsMu.RLock()
+	names, ok := c.dirEnts[dir]
+	c.dirEntsMu.RUnlock()
+	if ok {
+		return names, names != nil
 	}
-	c.srcRootsBy[searchDir] = roots
-	return roots
+	ents, err := os.ReadDir(dir)
+	var loaded map[string]struct{}
+	if err == nil {
+		loaded = make(map[string]struct{}, len(ents))
+		for _, ent := range ents {
+			loaded[ent.Name()] = struct{}{}
+		}
+	}
+	c.dirEntsMu.Lock()
+	if existing, exists := c.dirEnts[dir]; exists {
+		c.dirEntsMu.Unlock()
+		return existing, existing != nil
+	}
+	c.dirEnts[dir] = loaded
+	c.dirEntsMu.Unlock()
+	return loaded, loaded != nil
 }
 
 func (c *externalImportCache) scanSiblingLeanImports(searchDir, mod string) ([]string, bool) {
@@ -542,6 +955,52 @@ type locatedExternalModule struct {
 	parts     []locatedExternalPart
 }
 
+func (c *externalImportCache) locateInPkgDir(mod, sd string, segs []string) (locatedExternalModule, bool, error) {
+	stem := filepath.Join(append([]string{sd}, segs...)...)
+	baseOlean := stem + ".olean"
+	st, err := os.Stat(baseOlean)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return locatedExternalModule{}, false, nil
+		}
+		return locatedExternalModule{}, false, fmt.Errorf("stat external module %s (%s): %w", mod, baseOlean, err)
+	}
+	if st.IsDir() {
+		return locatedExternalModule{}, false, nil
+	}
+
+	parts := make([]locatedExternalPart, 0, len(externalArtifactSuffixes))
+	parts = append(parts, locatedExternalPart{suffix: ".olean", path: baseOlean, info: st})
+	dirNames, hasDirNames := c.dirEntrySet(filepath.Dir(baseOlean))
+	baseStem := segs[len(segs)-1]
+	for _, sfx := range externalArtifactSuffixes[1:] {
+		if hasDirNames {
+			if _, exists := dirNames[baseStem+sfx]; !exists {
+				continue
+			}
+		}
+		p := stem + sfx
+		fi, serr := os.Stat(p)
+		if serr != nil {
+			if errors.Is(serr, os.ErrNotExist) {
+				continue
+			}
+			return locatedExternalModule{}, false, fmt.Errorf("stat external artifact %s: %w", p, serr)
+		}
+		if fi.IsDir() {
+			continue
+		}
+		parts = append(parts, locatedExternalPart{suffix: sfx, path: p, info: fi})
+	}
+	return locatedExternalModule{
+		status:    2,
+		searchDir: sd,
+		baseOlean: baseOlean,
+		baseInfo:  st,
+		parts:     parts,
+	}, true, nil
+}
+
 func (c *externalImportCache) locateModule(mod string) (locatedExternalModule, error) {
 	segs := leanlex.SplitModuleSegments(mod)
 	if !hasSafeModuleSegments(segs) {
@@ -549,65 +1008,79 @@ func (c *externalImportCache) locateModule(mod string) (locatedExternalModule, e
 	}
 
 	// First match in package search path order wins (matching Lean LEAN_PATH semantics).
-	for _, sd := range c.pkgDirs {
-		stem := filepath.Join(append([]string{sd}, segs...)...)
-		baseOlean := stem + ".olean"
-		st, err := os.Stat(baseOlean)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
+	// Use top-level directory index to skip non-matching pkgDirs in O(1) without ENOENT storms.
+	var matched []int
+	if len(segs) == 1 {
+		matched = c.rootOleanPkgIdx[segs[0]]
+	} else {
+		matched = c.rootDirPkgIdx[segs[0]]
+	}
+	if len(c.unindexedPkgIdx) == 0 {
+		for _, idx := range matched {
+			loc, found, err := c.locateInPkgDir(mod, c.pkgDirs[idx], segs)
+			if err != nil {
+				return locatedExternalModule{}, err
 			}
-			return locatedExternalModule{}, fmt.Errorf("stat external module %s (%s): %w", mod, baseOlean, err)
-		}
-		if st.IsDir() {
-			continue
-		}
-
-		parts := make([]locatedExternalPart, 0, len(externalArtifactSuffixes))
-		for _, sfx := range externalArtifactSuffixes {
-			p := stem + sfx
-			var fi os.FileInfo
-			if sfx == ".olean" {
-				fi = st
-			} else {
-				var serr error
-				fi, serr = os.Stat(p)
-				if serr != nil {
-					if errors.Is(serr, os.ErrNotExist) {
-						continue
-					}
-					return locatedExternalModule{}, fmt.Errorf("stat external artifact %s: %w", p, serr)
-				}
-				if fi.IsDir() {
-					continue
-				}
+			if found {
+				return loc, nil
 			}
-			parts = append(parts, locatedExternalPart{suffix: sfx, path: p, info: fi})
 		}
-		return locatedExternalModule{
-			status:    2,
-			searchDir: sd,
-			baseOlean: baseOlean,
-			baseInfo:  st,
-			parts:     parts,
-		}, nil
+	} else {
+		// Merge sorted matched and unindexedPkgIdx in exact pkgDirs priority order.
+		mi, ui := 0, 0
+		for mi < len(matched) || ui < len(c.unindexedPkgIdx) {
+			var idx int
+			switch {
+			case ui >= len(c.unindexedPkgIdx):
+				idx = matched[mi]
+				mi++
+			case mi >= len(matched):
+				idx = c.unindexedPkgIdx[ui]
+				ui++
+			case matched[mi] < c.unindexedPkgIdx[ui]:
+				idx = matched[mi]
+				mi++
+			case c.unindexedPkgIdx[ui] < matched[mi]:
+				idx = c.unindexedPkgIdx[ui]
+				ui++
+			default:
+				idx = matched[mi]
+				mi++
+				ui++
+			}
+			loc, found, err := c.locateInPkgDir(mod, c.pkgDirs[idx], segs)
+			if err != nil {
+				return locatedExternalModule{}, err
+			}
+			if found {
+				return loc, nil
+			}
+		}
 	}
 
 	if c.sysLibDir != "" {
-		sysOlean := filepath.Join(append([]string{c.sysLibDir}, segs...)...) + ".olean"
-		if st, err := os.Stat(sysOlean); err == nil && !st.IsDir() {
-			return locatedExternalModule{status: 1}, nil
+		checkSys := c.sysUnindexed
+		if !checkSys {
+			if len(segs) == 1 {
+				checkSys = c.sysRootOleans[segs[0]]
+			} else {
+				checkSys = c.sysRootDirs[segs[0]]
+			}
+		}
+		if checkSys {
+			sysOlean := filepath.Join(append([]string{c.sysLibDir}, segs...)...) + ".olean"
+			if st, err := os.Stat(sysOlean); err == nil && !st.IsDir() {
+				return locatedExternalModule{status: 1}, nil
+			}
 		}
 	}
 
 	return locatedExternalModule{status: 0}, nil
 }
 
-func (c *externalImportCache) resolveLocatedModule(mod string, loc locatedExternalModule) (externalModuleRecord, error) {
+func (c *externalImportCache) resolveLocatedModulePure(mod string, loc locatedExternalModule) (externalModuleRecord, error) {
 	if loc.status != 2 {
-		rec := externalModuleRecord{status: loc.status}
-		c.mods[mod] = rec
-		return rec, nil
+		return externalModuleRecord{status: loc.status}, nil
 	}
 	hashOpts := c.hashOpts()
 	parts := make([]externalPartHash, 0, len(loc.parts))
@@ -643,7 +1116,6 @@ func (c *externalImportCache) resolveLocatedModule(mod string, loc locatedExtern
 			rec.fallbackFull = true
 		}
 	}
-	c.mods[mod] = rec
 	return rec, nil
 }
 
@@ -729,38 +1201,26 @@ func (c *externalImportCache) fallbackDirTreeHash(searchDir string) (Hash256, er
 
 func (c *externalImportCache) seedCacheKey(tc Toolchain, seeds []string, localMods map[string]bool) Hash256 {
 	sortedSeeds := make([]string, 0, len(seeds))
-	seen := make(map[string]bool, len(seeds))
+	seen := make(map[string]struct{}, len(seeds))
 	for _, s := range seeds {
-		if s == "" || localMods[s] || seen[s] {
+		if s == "" || localMods[s] {
 			continue
 		}
-		seen[s] = true
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
 		sortedSeeds = append(sortedSeeds, s)
 	}
 	sort.Strings(sortedSeeds)
 
-	sortedLocal := make([]string, 0, len(localMods))
-	for m, ok := range localMods {
-		if ok {
-			sortedLocal = append(sortedLocal, m)
-		}
-	}
-	sort.Strings(sortedLocal)
-
 	h := sha256.New()
-	fsutil.WriteFramed(h, []byte("ext_imports_v1"))
+	fsutil.WriteFramed(h, []byte("ext_imports_v2"))
 	fsutil.WriteFramed(h, tc.Digest[:])
-	fsutil.WriteUint64(h, uint64(len(c.pkgDirs)))
-	for _, d := range c.pkgDirs {
-		fsutil.WriteFramed(h, []byte(d))
-	}
+	fsutil.WriteFramed(h, c.pkgDirsDigest[:])
 	fsutil.WriteUint64(h, uint64(len(sortedSeeds)))
 	for _, s := range sortedSeeds {
 		fsutil.WriteFramed(h, []byte(s))
-	}
-	fsutil.WriteUint64(h, uint64(len(sortedLocal)))
-	for _, m := range sortedLocal {
-		fsutil.WriteFramed(h, []byte(m))
 	}
 	var key Hash256
 	copy(key[:], h.Sum(nil))
@@ -769,38 +1229,78 @@ func (c *externalImportCache) seedCacheKey(tc Toolchain, seeds []string, localMo
 
 // computeDigest hashes the transitive external module closure starting from seedModules,
 // excluding any module listed in localMods (which are hashed via their local export digests).
-// Identical closures are memoized within a single PlanCheck call.
+// Identical closures are memoized within a single PlanCheck call; non-shadowing localMods
+// entries share cache entries while any shadowing local module is verified exactly against
+// each cached closure's visited and skipped module sets.
 func (c *externalImportCache) computeDigest(tc Toolchain, seedModules []string, localMods map[string]bool) (Hash256, error) {
 	cacheKey := c.seedCacheKey(tc, seedModules, localMods)
-	if sum, hit := c.digestBySeeds[cacheKey]; hit {
-		return sum, nil
+	if entries := c.digestBySeeds[cacheKey]; len(entries) > 0 {
+		for i := range entries {
+			if entries[i].matches(localMods) {
+				return entries[i].digest, nil
+			}
+		}
 	}
 	extDigestComputeCounter.Add(1)
-	out, err := c.computeDigestUncached(tc, seedModules, localMods)
+	out, entry, err := c.computeDigestUncached(tc, seedModules, localMods)
 	if err != nil {
 		return Hash256{}, err
 	}
-	c.digestBySeeds[cacheKey] = out
+	entries := c.digestBySeeds[cacheKey]
+	if len(entries) < maxSeedDigestVariants {
+		c.digestBySeeds[cacheKey] = append(entries, entry)
+	}
 	return out, nil
+}
+
+func waveWorkerCount(n int, capWorkers int) int {
+	if n <= 1 {
+		return 1
+	}
+	w := runtime.GOMAXPROCS(0)
+	if w < 1 {
+		w = 1
+	}
+	if w > capWorkers {
+		w = capWorkers
+	}
+	if w > n {
+		w = n
+	}
+	return w
 }
 
 func (c *externalImportCache) computeDigestUncached(
 	tc Toolchain,
 	seedModules []string,
 	localMods map[string]bool,
-) (Hash256, error) {
+) (Hash256, cachedSeedDigest, error) {
 	visited := make(map[string]externalModuleRecord)
 	queue := make([]string, 0, len(seedModules))
 	queued := make(map[string]bool, len(seedModules))
-	enqueue := func(m string) {
-		if m == "" || localMods[m] || queued[m] {
+	var skipped []string
+	var skippedSeen map[string]bool
+	enqueue := func(m string, fromSeed bool) {
+		if m == "" || queued[m] {
+			return
+		}
+		if localMods[m] {
+			if !fromSeed {
+				if skippedSeen == nil {
+					skippedSeen = make(map[string]bool)
+				}
+				if !skippedSeen[m] {
+					skippedSeen[m] = true
+					skipped = append(skipped, m)
+				}
+			}
 			return
 		}
 		queued[m] = true
 		queue = append(queue, m)
 	}
 	for _, s := range seedModules {
-		enqueue(s)
+		enqueue(s, true)
 	}
 
 	usedDirs := make(map[string]bool)
@@ -818,7 +1318,7 @@ func (c *externalImportCache) computeDigestUncached(
 			}
 		}
 		for _, imp := range rec.imports {
-			enqueue(imp)
+			enqueue(imp, false)
 		}
 	}
 	type pendingWaveMod struct {
@@ -828,19 +1328,73 @@ func (c *externalImportCache) computeDigestUncached(
 	for len(queue) > 0 {
 		wave := queue
 		queue = nil
-		var pending []pendingWaveMod
-		var prefetchPaths []string
-		needPrefetch := !c.noCache && c.digestCache != nil
+		var uncached []string
 		for _, mod := range wave {
 			if rec, cached := c.mods[mod]; cached {
 				recordVisited(mod, rec)
 				continue
 			}
-			loc, err := c.locateModule(mod)
-			if err != nil {
-				return Hash256{}, err
+			uncached = append(uncached, mod)
+		}
+		if len(uncached) == 0 {
+			continue
+		}
+
+		// Phase 1: locate all uncached modules in this wave (parallelized for large waves).
+		located := make([]locatedExternalModule, len(uncached))
+		locErrs := make([]error, len(uncached))
+		locWorkers := 1
+		if len(uncached) >= 8 {
+			locWorkers = waveWorkerCount(len(uncached), 8)
+		}
+		if locWorkers <= 1 {
+			for i, mod := range uncached {
+				loc, err := c.locateModule(mod)
+				if err != nil {
+					return Hash256{}, cachedSeedDigest{}, err
+				}
+				located[i] = loc
 			}
-			pending = append(pending, pendingWaveMod{mod: mod, loc: loc})
+		} else {
+			var cursor atomic.Int64
+			var failed atomic.Bool
+			var wg sync.WaitGroup
+			wg.Add(locWorkers)
+			for w := 0; w < locWorkers; w++ {
+				go func() {
+					defer wg.Done()
+					for {
+						if failed.Load() {
+							return
+						}
+						idx := int(cursor.Add(1) - 1)
+						if idx >= len(uncached) {
+							return
+						}
+						loc, err := c.locateModule(uncached[idx])
+						if err != nil {
+							locErrs[idx] = err
+							failed.Store(true)
+							return
+						}
+						located[idx] = loc
+					}
+				}()
+			}
+			wg.Wait()
+			for i := range uncached {
+				if locErrs[i] != nil {
+					return Hash256{}, cachedSeedDigest{}, locErrs[i]
+				}
+			}
+		}
+
+		pending := make([]pendingWaveMod, len(uncached))
+		var prefetchPaths []string
+		needPrefetch := !c.noCache && c.digestCache != nil
+		for i, mod := range uncached {
+			loc := located[i]
+			pending[i] = pendingWaveMod{mod: mod, loc: loc}
 			if needPrefetch && loc.status == 2 {
 				for _, lp := range loc.parts {
 					prefetchPaths = append(prefetchPaths, lp.path)
@@ -850,18 +1404,76 @@ func (c *externalImportCache) computeDigestUncached(
 		if len(prefetchPaths) > 0 {
 			c.digestCache.PrefetchPaths(prefetchPaths)
 		}
-		for _, pm := range pending {
-			rec, err := c.resolveLocatedModule(pm.mod, pm.loc)
-			if err != nil {
-				return Hash256{}, err
+
+		// Phase 2: resolve (hash artifacts + decode `.olean` imports) in parallel across wave.
+		resolved := make([]externalModuleRecord, len(pending))
+		resErrs := make([]error, len(pending))
+		var extIndices []int
+		for i, pm := range pending {
+			if pm.loc.status != 2 {
+				resolved[i] = externalModuleRecord{status: pm.loc.status}
+			} else {
+				extIndices = append(extIndices, i)
 			}
-			recordVisited(pm.mod, rec)
+		}
+		resWorkers := waveWorkerCount(len(extIndices), 16)
+		if resWorkers <= 1 {
+			for _, idx := range extIndices {
+				pm := pending[idx]
+				rec, err := c.resolveLocatedModulePure(pm.mod, pm.loc)
+				if err != nil {
+					resErrs[idx] = err
+					break
+				}
+				resolved[idx] = rec
+			}
+		} else {
+			var cursor atomic.Int64
+			var failed atomic.Bool
+			var wg sync.WaitGroup
+			wg.Add(resWorkers)
+			for w := 0; w < resWorkers; w++ {
+				go func() {
+					defer wg.Done()
+					for {
+						if failed.Load() {
+							return
+						}
+						pos := int(cursor.Add(1) - 1)
+						if pos >= len(extIndices) {
+							return
+						}
+						idx := extIndices[pos]
+						pm := pending[idx]
+						rec, err := c.resolveLocatedModulePure(pm.mod, pm.loc)
+						if err != nil {
+							resErrs[idx] = err
+							failed.Store(true)
+							return
+						}
+						resolved[idx] = rec
+					}
+				}()
+			}
+			wg.Wait()
+		}
+
+		for i, pm := range pending {
+			if resErrs[i] != nil {
+				return Hash256{}, cachedSeedDigest{}, resErrs[i]
+			}
+			c.mods[pm.mod] = resolved[i]
+			recordVisited(pm.mod, resolved[i])
 		}
 	}
 
 	names := make([]string, 0, len(visited))
+	visitedSet := make(map[string]struct{}, len(visited))
+	visitedRoots := make(map[string]bool, 8)
 	for m := range visited {
 		names = append(names, m)
+		visitedSet[m] = struct{}{}
+		visitedRoots[moduleFirstSegment(m)] = true
 	}
 	sort.Strings(names)
 
@@ -888,7 +1500,7 @@ func (c *externalImportCache) computeDigestUncached(
 	for sd := range usedDirs {
 		libs, err := c.nativeLibHashes(sd)
 		if err != nil {
-			return Hash256{}, err
+			return Hash256{}, cachedSeedDigest{}, err
 		}
 		natEntries = append(natEntries, libs...)
 	}
@@ -909,7 +1521,7 @@ func (c *externalImportCache) computeDigestUncached(
 	for sd := range fallbackDirs {
 		sum, err := c.fallbackDirTreeHash(sd)
 		if err != nil {
-			return Hash256{}, err
+			return Hash256{}, cachedSeedDigest{}, err
 		}
 		fbSums = append(fbSums, sum)
 	}
@@ -923,7 +1535,13 @@ func (c *externalImportCache) computeDigestUncached(
 
 	var out Hash256
 	copy(out[:], h.Sum(nil))
-	return out, nil
+	entry := cachedSeedDigest{
+		digest:       out,
+		skipped:      skipped,
+		visited:      visitedSet,
+		visitedRoots: visitedRoots,
+	}
+	return out, entry, nil
 }
 
 // ComputeModuleExternalEnvDigestWithCache computes the strict per-module
@@ -946,23 +1564,34 @@ func ComputeModuleExternalEnvDigestWithCache(
 
 func collectExternalSeedsForModule(pm *PlannedModule, nodes map[string]*PlannedModule, modLocal map[string]bool) []string {
 	var seeds []string
-	seen := make(map[string]bool)
+	needInit := false
+	seen := make(map[string]struct{}, 16)
+	hasLocal := len(modLocal) > 0
 	addHdr := func(hdr ParsedHeader) {
-		if !hdr.Prelude && !seen["Init"] {
-			seen["Init"] = true
+		if !hdr.Prelude && !needInit {
+			needInit = true
 			seeds = append(seeds, "Init")
 		}
 		for _, imp := range hdr.Imports {
-			if imp.Module == "" {
+			m := imp.Module
+			if m == "" {
 				continue
 			}
-			if modLocal[imp.Module] {
+			if m == "Init" {
+				if !needInit && (!hasLocal || !modLocal[m]) {
+					needInit = true
+					seeds = append(seeds, "Init")
+				}
 				continue
 			}
-			if !seen[imp.Module] {
-				seen[imp.Module] = true
-				seeds = append(seeds, imp.Module)
+			if hasLocal && modLocal[m] {
+				continue
 			}
+			if _, ok := seen[m]; ok {
+				continue
+			}
+			seen[m] = struct{}{}
+			seeds = append(seeds, m)
 		}
 	}
 	addHdr(pm.Header)
