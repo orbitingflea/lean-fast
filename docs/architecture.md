@@ -4,26 +4,26 @@ title: Architecture
 description: Lean 4 constraints, package layout, on-disk cache layout, transitive .olean hashing, modular worker protocol, host limits, and memgated queue coordination in lean-fast.
 tags: [lean-fast, architecture, cache, worker, memgate]
 status: stable
-generated: { by: antigravity/gemini-4-neon, at: 2026-12-25T08:40:00Z }
+generated: { by: antigravity/gemini-4-neon, at: 2026-12-25T15:50:00Z }
 sources:
   - id: abstract-contract
     resource: ../abstract/leanfast.go
     title: Public Go interface contract and HostLimits struct
   - id: worker-elab
     resource: ../internal/worker/src/Worker/Elab.lean
-    title: Worker snapshot handling (snap? := none, lines 67-70), sorry tracking (line 591), and stub warning suppression (line 669)
+    title: Worker snapshot handling (snap? := none, lines 68-88), depSigs replay check (lines 334-358), sorry tracking (line 591), and stub warning suppression (line 669)
   - id: worker-main
     resource: ../internal/worker/src/Worker/Main.lean
-    title: One-shot worker lifecycle and .olean mmap constraint (lines 886-887)
+    title: Attributed theorem header folding into fileAutoDigest (lines 372-377) and .olean mmap constraint (lines 886-887)
   - id: lean4-module-cpp
     resource: https://github.com/leanprover/lean4/blob/33d75f63a2f8574414ef1960563242930c45438f/src/library/module.cpp
     title: Lean 4 .olean hashed base_addr mmap derivation and clash fallback
   - id: worker-hashing
     resource: ../internal/worker/src/Worker/Hashing.lean
-    title: Command span, scope fingerprint, identifier resolution, and implicit @[defeq] / := rfl hashing (lines 183-356)
+    title: Command span, scope fingerprint, identifier resolution, mkThmHeaderDigest/isSyntacticRfl (lines 357-377), and Merkle hasDefEq hashing (lines 613-620)
   - id: worker-proofcache
     resource: ../internal/worker/src/Worker/ProofCache.lean
-    title: ProofCacheRecord (sorryDecls, diags) and computeProofCacheKeyHex (lines 102-214)
+    title: ProofCacheRecord (depSigs, sorryDecls, diags) and computeProofCacheKeyHex (lines 102-214)
   - id: workspace-baseline
     resource: ../internal/workspace/baseline.go
     title: NextRippleTargets export-hash and transitive axiom-inspector rippling (lines 308-433)
@@ -56,9 +56,14 @@ established four structural constraints that shape `lean-fast`:
    command span (including proof, comments, and indentation), scope
    fingerprint (section `variable`s, `open` declarations, and options), file
    automation digest (`@[simp]`, instances, and similar), identifier-resolution
-   hash, implicit `@[defeq]` / `:= rfl` marker, and toolchain and external
-   environment digests, while recording `sorryDecls` even when `warn.sorry` is
-   suppressed during stub replay.[^worker-hashing][^worker-proofcache][^worker-elab]
+   hash, module/package identity, and toolchain, external-environment,
+   local-module-automation, and tracked-input digests.[^worker-hashing][^worker-proofcache]
+   A key hit is replayed only after `tryReplayCachedTheorem` verifies every
+   dependency's Merkle signature in `ProofCacheRecord.depSigs` (which includes
+   `hasDefEq` tags for dependencies); attributed theorems also fold their
+   header digest (including `isSyntacticRfl`) into `fileAutoDigest` for
+   subsequent theorems, and records keep `sorryDecls` even when `warn.sorry`
+   is suppressed during stub replay.[^worker-elab][^worker-main][^worker-hashing][^worker-proofcache]
    Proof-only edits that leave exported signatures and module `AxiomDigest`
    unchanged reuse unchanged theorems without rippling to reverse dependencies;
    when a proof edit alters `AxiomDigest` (for example introducing `sorry` or
