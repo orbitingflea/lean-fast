@@ -226,23 +226,26 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 		}
 	}
 
-	for loopErr == nil && curBytes > maxDiskBytes {
-		if cerr := ctx.Err(); cerr != nil {
-			loopErr = cerr
-			break
-		}
-		deleted, derr := s.evictFileStampsBatch(ctx, fileStampEvictBatchLimit)
-		if derr != nil {
-			loopErr = derr
-			break
-		}
-		if deleted == 0 {
-			break
-		}
-		pendingDeletes += deleted
-		if ferr := flushAndMeasure(); ferr != nil {
-			loopErr = ferr
-			break
+	if loopErr == nil && curBytes > maxDiskBytes {
+		stampTarget := maxDiskBytes / 2
+		for curBytes > stampTarget {
+			if cerr := ctx.Err(); cerr != nil {
+				loopErr = cerr
+				break
+			}
+			deleted, derr := s.evictFileStampsBatch(ctx, fileStampEvictBatchLimit)
+			if derr != nil {
+				loopErr = derr
+				break
+			}
+			if deleted == 0 {
+				break
+			}
+			pendingDeletes += deleted
+			if ferr := flushAndMeasure(); ferr != nil {
+				loopErr = ferr
+				break
+			}
 		}
 	}
 

@@ -84,6 +84,21 @@ func TestEnforceBudgetEvictsFileStampsToMeetBudget(t *testing.T) {
 	if st.CachedFileStamps >= len(stamps) {
 		t.Fatalf("CachedFileStamps = %d, expected eviction below %d", st.CachedFileStamps, len(stamps))
 	}
+
+	alloc2 := writeModuleBundle(t, s, "cd/mod2", 2, 16*1024)
+	if err := s.RegisterModule(ctx, "mod2", "cd/mod2", alloc2); err != nil {
+		t.Fatal(err)
+	}
+	repNext, err := s.EnforceBudget(ctx, tightBudget, clk.Now())
+	if err != nil {
+		t.Fatalf("EnforceBudget(follow-up): %v", err)
+	}
+	if repNext.EvictedModules != 0 {
+		t.Fatalf("follow-up check evicted new module due to zero headroom after file_stamps trim: %+v", repNext)
+	}
+	if ok, err := s.HasModule(ctx, "mod2"); err != nil || !ok {
+		t.Fatalf("mod2 missing after follow-up EnforceBudget: ok=%v err=%v", ok, err)
+	}
 }
 
 func TestSweepDeadWorktreesSkipsLivePIDTempDirs(t *testing.T) {
