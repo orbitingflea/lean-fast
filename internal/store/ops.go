@@ -259,29 +259,143 @@ func relDirsOverlap(a, b string) bool {
 	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 
+const (
+	// overlapQueryDepth1 checks exact rel_dir match and descendant prefix range
+	// against covering index idx_modules_rel_dir (rel_dir, key).
+	// In UTF-8/ASCII binary collation, '/' (0x2F) is immediately followed by '0' (0x30),
+	// so rel_dir >= p||'/' AND rel_dir < p||'0' matches exactly strings with prefix p||'/'.
+	overlapQueryDepth1 = `
+		SELECT 1 FROM modules WHERE rel_dir = ?2 AND key != ?1
+		UNION ALL
+		SELECT 1 FROM modules WHERE rel_dir >= ?3 AND rel_dir < ?4 AND key != ?1
+		LIMIT 1
+	`
+	// overlapQueryDepth2 covers the standard 2-segment sharded layout ("ab/mod")
+	// in a single covering-index lookup for exact, parent ancestor, and descendants.
+	overlapQueryDepth2 = `
+		SELECT 1 FROM modules WHERE rel_dir IN (?2, ?3) AND key != ?1
+		UNION ALL
+		SELECT 1 FROM modules WHERE rel_dir >= ?4 AND rel_dir < ?5 AND key != ?1
+		LIMIT 1
+	`
+	overlapDescendantQuery = `
+		SELECT 1 FROM modules WHERE rel_dir >= ?2 AND rel_dir < ?3 AND key != ?1
+		LIMIT 1
+	`
+	overlapAncestorChunkSize = 128
+)
+
+type overlapStmts struct {
+	depth1 *sql.Stmt
+	depth2 *sql.Stmt
+}
+
+func (os *overlapStmts) close() {
+	if os.depth1 != nil {
+		_ = os.depth1.Close()
+		os.depth1 = nil
+	}
+	if os.depth2 != nil {
+		_ = os.depth2.Close()
+		os.depth2 = nil
+	}
+}
+
 // hasOverlappingModuleRef reports whether another modules row besides
 // excludeKey references relDir directly, as a nested descendant under relDir,
-// or as an ancestor containing relDir. Exact prefix comparison via substr
-// avoids LIKE wildcard ambiguity on module paths containing '%' or '_'.
+// or as an ancestor containing relDir. Uses covering index idx_modules_rel_dir
+// with exact/ancestor equality and binary-collation prefix bounds ('/'..'0')
+// to avoid both full table scans and LIKE wildcard ambiguity.
 func hasOverlappingModuleRef(ctx context.Context, tx *sql.Tx, relDir, excludeKey string) (bool, error) {
+	return hasOverlappingModuleRefWithStmts(ctx, tx, nil, relDir, excludeKey)
+}
+
+func hasOverlappingModuleRefWithStmts(ctx context.Context, tx *sql.Tx, stmts *overlapStmts, relDir, excludeKey string) (bool, error) {
+	descLo := relDir + "/"
+	descHi := relDir + "0"
+
+	firstSlash := strings.IndexByte(relDir, '/')
 	var found int
-	err := tx.QueryRowContext(ctx, `
-		SELECT 1 FROM modules
-		WHERE key != ?1
-		  AND (
-			rel_dir = ?2
-			OR substr(rel_dir, 1, length(?2) + 1) = ?2 || '/'
-			OR substr(?2, 1, length(rel_dir) + 1) = rel_dir || '/'
-		  )
-		LIMIT 1
-	`, excludeKey, relDir).Scan(&found)
+	if firstSlash < 0 {
+		var err error
+		if stmts != nil {
+			if stmts.depth1 == nil {
+				stmts.depth1, err = tx.PrepareContext(ctx, overlapQueryDepth1)
+				if err != nil {
+					return false, err
+				}
+			}
+			err = stmts.depth1.QueryRowContext(ctx, excludeKey, relDir, descLo, descHi).Scan(&found)
+		} else {
+			err = tx.QueryRowContext(ctx, overlapQueryDepth1, excludeKey, relDir, descLo, descHi).Scan(&found)
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+
+	if strings.IndexByte(relDir[firstSlash+1:], '/') < 0 && firstSlash > 0 {
+		var err error
+		if stmts != nil {
+			if stmts.depth2 == nil {
+				stmts.depth2, err = tx.PrepareContext(ctx, overlapQueryDepth2)
+				if err != nil {
+					return false, err
+				}
+			}
+			err = stmts.depth2.QueryRowContext(ctx, excludeKey, relDir, relDir[:firstSlash], descLo, descHi).Scan(&found)
+		} else {
+			err = tx.QueryRowContext(ctx, overlapQueryDepth2, excludeKey, relDir, relDir[:firstSlash], descLo, descHi).Scan(&found)
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+
+	// Deeper path (3+ segments): check exact + all proper ancestors in bounded IN chunks,
+	// then check descendants via covering-index range scan.
+	ancestors := make([]string, 0, 4)
+	ancestors = append(ancestors, relDir)
+	for i := 0; i < len(relDir); i++ {
+		if relDir[i] == '/' && i > 0 {
+			ancestors = append(ancestors, relDir[:i])
+		}
+	}
+	for start := 0; start < len(ancestors); start += overlapAncestorChunkSize {
+		end := start + overlapAncestorChunkSize
+		if end > len(ancestors) {
+			end = len(ancestors)
+		}
+		chunk := ancestors[start:end]
+		args := make([]any, 0, len(chunk)+1)
+		var sb strings.Builder
+		sb.WriteString(`SELECT 1 FROM modules WHERE rel_dir IN (`)
+		for i, p := range chunk {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteByte('?')
+			args = append(args, p)
+		}
+		sb.WriteString(`) AND key != ? LIMIT 1`)
+		args = append(args, excludeKey)
+
+		err := tx.QueryRowContext(ctx, sb.String(), args...).Scan(&found)
+		if err == nil {
+			return true, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+	}
+
+	err := tx.QueryRowContext(ctx, overlapDescendantQuery, excludeKey, descLo, descHi).Scan(&found)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
-	if err != nil {
-		return false, err
-	}
-	return true, nil
+	return err == nil, err
 }
 
 // stageModuleForDeletion atomically moves target to a tmp.del.* path directly

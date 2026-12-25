@@ -93,6 +93,9 @@ CREATE TABLE IF NOT EXISTS modules (
 CREATE INDEX IF NOT EXISTS idx_modules_lru
 	ON modules (last_used_unix, created_unix, key);
 
+CREATE INDEX IF NOT EXISTS idx_modules_rel_dir
+	ON modules (rel_dir, key);
+
 CREATE TABLE IF NOT EXISTS worktrees (
 	key TEXT PRIMARY KEY,
 	worktree_path TEXT NOT NULL,
@@ -538,9 +541,12 @@ func ensureSchemaV1(ctx context.Context, db *sql.DB, nowUnix int64) error {
 		// Still ensure idempotent presence of all tables/indexes/counter row only if any check is missing.
 		var cnt int
 		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('schema_meta', 'proofs', 'modules', 'worktrees', 'eviction_counters', 'file_stamps')`).Scan(&cnt); err == nil && cnt == 6 {
-			var counterRows int
-			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM eviction_counters WHERE id = 1`).Scan(&counterRows); err == nil && counterRows == 1 {
-				return nil
+			var idxCnt int
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_proofs_lru', 'idx_modules_lru', 'idx_modules_rel_dir', 'idx_file_stamps_updated')`).Scan(&idxCnt); err == nil && idxCnt == 4 {
+				var counterRows int
+				if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM eviction_counters WHERE id = 1`).Scan(&counterRows); err == nil && counterRows == 1 {
+					return nil
+				}
 			}
 		}
 	}
@@ -898,12 +904,32 @@ func (s *Store) lockWrite() error {
 // liveDiskBytes measures live allocated disk across cache.sqlite, -wal, -shm,
 // and <cacheDir>/modules/ with (dev, ino) hardlink deduplication.
 func (s *Store) liveDiskBytes() (int64, error) {
-	return ComputeAllocBytes(
-		s.dbPath,
-		s.dbPath+"-wal",
-		s.dbPath+"-shm",
-		s.modulesDir,
-	)
+	dbBytes, modBytes, err := s.liveDiskBytesSplit()
+	if err != nil {
+		return 0, err
+	}
+	return dbBytes + modBytes, nil
+}
+
+// liveDiskBytesSplit measures SQLite files and <cacheDir>/modules/ in a single
+// inode-deduplicated pass so callers can re-stat only SQLite when modules/ was
+// not modified.
+func (s *Store) liveDiskBytesSplit() (dbBytes, modulesBytes int64, err error) {
+	seen := make(map[inodeKey]struct{}, 8)
+	dbBytes, err = computeAllocBytesInto(seen, s.dbPath, s.dbPath+"-wal", s.dbPath+"-shm")
+	if err != nil {
+		return 0, 0, err
+	}
+	modulesBytes, err = computeAllocBytesInto(seen, s.modulesDir)
+	if err != nil {
+		return 0, 0, err
+	}
+	return dbBytes, modulesBytes, nil
+}
+
+// dbDiskBytes measures live allocated disk for cache.sqlite and its WAL/SHM sidecars.
+func (s *Store) dbDiskBytes() (int64, error) {
+	return ComputeAllocBytes(s.dbPath, s.dbPath+"-wal", s.dbPath+"-shm")
 }
 
 // Stats returns a read-only snapshot of disk usage, cached entry counts, and

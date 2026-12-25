@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 
 	"github.com/orbitingflea/lean-fast/internal/fsutil"
 )
@@ -108,20 +107,35 @@ func collapseNestedPaths(paths []string) []string {
 		return cleaned[i] < cleaned[j]
 	})
 	out := make([]string, 0, len(cleaned))
-	sep := string(filepath.Separator)
+	kept := make(map[string]struct{}, len(cleaned))
 	for _, p := range cleaned {
-		covered := false
-		for _, prev := range out {
-			if p == prev || strings.HasPrefix(p, prev+sep) {
-				covered = true
-				break
-			}
+		if _, dup := kept[p]; dup {
+			continue
 		}
-		if !covered {
-			out = append(out, p)
+		if hasKeptAncestor(kept, p) {
+			continue
 		}
+		kept[p] = struct{}{}
+		out = append(out, p)
 	}
 	return out
+}
+
+func hasKeptAncestor(kept map[string]struct{}, p string) bool {
+	volLen := len(filepath.VolumeName(p))
+	if len(p) > volLen+1 && p[volLen] == filepath.Separator {
+		if _, ok := kept[p[:volLen+1]]; ok {
+			return true
+		}
+	}
+	for i := volLen + 1; i < len(p); i++ {
+		if p[i] == filepath.Separator {
+			if _, ok := kept[p[:i]]; ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // measureRemovableTrees reports how many non-directory entries live under paths

@@ -56,7 +56,7 @@ type lruCandidate struct {
 }
 
 const (
-	evictionFlushBatchLimit  = 32
+	evictionTxBatchLimit     = 256
 	fileStampEvictBatchLimit = 512
 )
 
@@ -91,11 +91,12 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 	nowUnix := now.Unix()
 
 	var report EvictionReport
-	before, err := s.liveDiskBytes()
+	dbBytes, modBytes, err := s.liveDiskBytesSplit()
 	if err != nil {
 		return report, err
 	}
-	report.DiskBytesBefore = before
+	report.DiskBytesBefore = dbBytes + modBytes
+	curBytes := report.DiskBytesBefore
 
 	wtFiles, wtBytes, deadRows, err := s.sweepDeadWorktreesLocked(ctx, now, false)
 	if err != nil {
@@ -105,22 +106,40 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 	report.DeadWorktreeFiles = wtFiles
 	report.DeadWorktreeBytes = wtBytes
 
-	curBytes, err := s.liveDiskBytes()
-	if err != nil {
-		return report, err
-	}
-
-	// Reclaim any pre-existing freelist/WAL slack before evicting live entries.
-	if curBytes > maxDiskBytes {
-		reclaimed, rerr := s.reclaimFreelistAndWAL(ctx)
-		if rerr != nil {
-			return report, rerr
-		}
-		report.VacuumPagesReclaimed += reclaimed
-		curBytes, err = s.liveDiskBytes()
+	if wtFiles > 0 {
+		dbBytes, modBytes, err = s.liveDiskBytesSplit()
 		if err != nil {
 			return report, err
 		}
+		curBytes = dbBytes + modBytes
+	} else if deadRows > 0 {
+		dbBytes, err = s.dbDiskBytes()
+		if err != nil {
+			return report, err
+		}
+		curBytes = dbBytes + modBytes
+	}
+
+	if curBytes <= maxDiskBytes {
+		report.DiskBytesAfter = curBytes
+		return report, nil
+	}
+
+	// Reclaim any pre-existing freelist/WAL slack before evicting live entries.
+	// This only touches SQLite files, so modulesDir does not need re-walking.
+	reclaimed, rerr := s.reclaimFreelistAndWAL(ctx)
+	if rerr != nil {
+		return report, rerr
+	}
+	report.VacuumPagesReclaimed += reclaimed
+	dbBytes, err = s.dbDiskBytes()
+	if err != nil {
+		return report, err
+	}
+	curBytes = dbBytes + modBytes
+	if curBytes <= maxDiskBytes {
+		report.DiskBytesAfter = curBytes
+		return report, nil
 	}
 
 	var pageSize int64
@@ -133,8 +152,8 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 
 	var (
 		pendingDeletes int
-		modulesFreed   int64
-		estimatedBytes = curBytes
+		modulesDirty   bool
+		dbDirty        bool
 		loopErr        error
 	)
 
@@ -145,84 +164,84 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 		}
 		report.VacuumPagesReclaimed += reclaimed
 		pendingDeletes = 0
-		modulesFreed = 0
-		next, merr := s.liveDiskBytes()
-		if merr != nil {
-			return merr
+		if modulesDirty {
+			dbBytes, modBytes, rerr = s.liveDiskBytesSplit()
+			if rerr != nil {
+				return rerr
+			}
+			modulesDirty = false
+		} else {
+			dbBytes, rerr = s.dbDiskBytes()
+			if rerr != nil {
+				return rerr
+			}
 		}
-		curBytes = next
-		estimatedBytes = next
+		dbDirty = false
+		curBytes = dbBytes + modBytes
 		return nil
 	}
 
-	shouldFlush := func() bool {
-		return estimatedBytes <= maxDiskBytes ||
-			curBytes-modulesFreed-s.freelistBytes(ctx, pageSize) <= maxDiskBytes ||
-			pendingDeletes >= evictionFlushBatchLimit
-	}
-
 	for curBytes > maxDiskBytes {
-		if cerr := ctx.Err(); cerr != nil {
-			loopErr = cerr
-			break
-		}
+		estimatedBytes := curBytes
+		var modulesFreedInPass int64
+		exhausted := false
 
-		step, ok, serr := s.evictOldestCandidateTx(ctx, nowUnix)
-		if serr != nil {
-			loopErr = serr
-			break
-		}
-		if !ok {
-			break
-		}
+		for estimatedBytes > maxDiskBytes {
+			if cerr := ctx.Err(); cerr != nil {
+				loopErr = cerr
+				break
+			}
 
-		report.EvictedCount++
-		if step.under24h {
-			report.EvictedUnder24h++
-		}
-		pendingDeletes++
+			needBytes := estimatedBytes - maxDiskBytes
+			batch, ok, serr := s.evictCandidateBatchTx(ctx, nowUnix, needBytes, evictionTxBatchLimit)
+			if serr != nil {
+				loopErr = serr
+				break
+			}
+			if !ok {
+				exhausted = true
+				break
+			}
 
-		switch step.kind {
-		case "module":
-			report.EvictedModules++
-			if step.staged {
-				if rerr := os.RemoveAll(step.trashPath); rerr != nil {
-					loopErr = rerr
+			report.EvictedCount += batch.evictedCount
+			report.EvictedModules += batch.evictedModules
+			report.EvictedProofs += batch.evictedProofs
+			report.EvictedUnder24h += batch.evictedUnder24h
+			pendingDeletes += batch.evictedCount
+			dbDirty = true
+			estimatedBytes -= batch.estimatedFreedBytes
+
+			if len(batch.staged) > 0 {
+				modulesDirty = true
+				modulesFreedInPass += batch.modulesFreedBytes
+				for _, st := range batch.staged {
+					if rerr := os.RemoveAll(st.trash); rerr != nil {
+						loopErr = rerr
+						break
+					}
+					pruneEmptyParents(filepath.Dir(st.orig), s.modulesDir)
+				}
+				if loopErr != nil {
 					break
 				}
-				pruneEmptyParents(filepath.Dir(step.target), s.modulesDir)
-				modulesFreed += step.freedBytes
 			}
-			delta := step.freedBytes
-			if delta <= 0 {
-				delta = 1
+
+			if estimatedBytes <= maxDiskBytes ||
+				curBytes-modulesFreedInPass-s.freelistBytes(ctx, pageSize) <= maxDiskBytes {
+				break
 			}
-			estimatedBytes -= delta
-		case "proof":
-			report.EvictedProofs++
-			delta := step.freedBytes
-			if delta <= 0 {
-				delta = 1
-			}
-			estimatedBytes -= delta
 		}
 		if loopErr != nil {
 			break
 		}
-
-		// Always checkpoint WAL in flushAndMeasure before re-measuring liveDiskBytes
-		// so WAL frames from DELETE cannot mask freed disk space.
-		if shouldFlush() {
+		if pendingDeletes > 0 {
 			if ferr := flushAndMeasure(); ferr != nil {
 				loopErr = ferr
 				break
 			}
 		}
-	}
-
-	if loopErr == nil && curBytes > maxDiskBytes && pendingDeletes > 0 {
-		if ferr := flushAndMeasure(); ferr != nil {
-			loopErr = ferr
+		if exhausted {
+			break
 		}
 	}
 
@@ -242,6 +261,7 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 				break
 			}
 			pendingDeletes += deleted
+			dbDirty = true
 			if ferr := flushAndMeasure(); ferr != nil {
 				loopErr = ferr
 				break
@@ -249,8 +269,9 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 		}
 	}
 
-	// Reclaim any trailing deletions and truncate WAL before final measurement.
-	if report.EvictedCount > 0 || pendingDeletes > 0 {
+	// Reclaim any trailing deletions (e.g. after mid-eviction context cancel)
+	// and truncate WAL before final measurement.
+	if pendingDeletes > 0 {
 		reclaimCtx := ctx
 		if reclaimCtx.Err() != nil {
 			reclaimCtx = context.Background()
@@ -260,12 +281,23 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 		} else if loopErr == nil {
 			loopErr = rerr
 		}
+		dbDirty = true
 	}
 
-	if after, aerr := s.liveDiskBytes(); aerr == nil {
-		report.DiskBytesAfter = after
-	} else if loopErr == nil {
-		loopErr = aerr
+	if modulesDirty {
+		if after, aerr := s.liveDiskBytes(); aerr == nil {
+			report.DiskBytesAfter = after
+		} else if loopErr == nil {
+			loopErr = aerr
+		}
+	} else if dbDirty {
+		if dbAfter, aerr := s.dbDiskBytes(); aerr == nil {
+			report.DiskBytesAfter = dbAfter + modBytes
+		} else if loopErr == nil {
+			loopErr = aerr
+		}
+	} else {
+		report.DiskBytesAfter = curBytes
 	}
 	return report, loopErr
 }
@@ -279,105 +311,288 @@ type evictedStep struct {
 	under24h   bool
 }
 
-// evictOldestCandidateTx selects the globally oldest LRU candidate, checks
-// overlapping module refs, stages any unshared module directory to tmp.del.*,
-// deletes the row, and updates eviction_counters inside a single IMMEDIATE
-// transaction so concurrent Store handles cannot touch or share the entry in
-// between. On rollback, any staged rename is restored.
+type stagedModuleDelete struct {
+	orig  string
+	trash string
+}
+
+type evictedBatch struct {
+	evictedCount        int
+	evictedModules      int
+	evictedProofs       int
+	evictedUnder24h     int
+	estimatedFreedBytes int64
+	modulesFreedBytes   int64
+	staged              []stagedModuleDelete
+	lastKind            string
+	lastTarget          string
+	lastFreedBytes      int64
+}
+
+// evictOldestCandidateTx evicts the single globally oldest LRU candidate inside
+// an IMMEDIATE transaction without deleting the staged directory on disk.
 func (s *Store) evictOldestCandidateTx(ctx context.Context, nowUnix int64) (evictedStep, bool, error) {
-	tx, err := s.writeDB.BeginTx(ctx, nil)
-	if err != nil {
-		return evictedStep{}, false, err
+	batch, ok, err := s.evictCandidateBatchTx(ctx, nowUnix, 1, 1)
+	if err != nil || !ok {
+		return evictedStep{}, ok, err
 	}
-	defer func() { _ = tx.Rollback() }()
-
-	var cand lruCandidate
-	err = tx.QueryRowContext(ctx, oldestCandidateQuery).Scan(
-		&cand.kind, &cand.key, &cand.relDir, &cand.byteSize, &cand.lastUsedUnix, &cand.createdUnix,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return evictedStep{}, false, nil
-	}
-	if err != nil {
-		return evictedStep{}, false, err
-	}
-
-	age := nowUnix - cand.lastUsedUnix
-	if age < 0 {
-		// Clamp future last_used_unix caused by clock skew to 0 (recent).
-		age = 0
-	}
-	isUnder24h := age < under24hSeconds
-	under24hInc := 0
-	if isUnder24h {
-		under24hInc = 1
-	}
-
 	step := evictedStep{
-		kind:     cand.kind,
-		under24h: isUnder24h,
+		kind:       batch.lastKind,
+		target:     batch.lastTarget,
+		freedBytes: batch.lastFreedBytes,
+		under24h:   batch.evictedUnder24h > 0,
 	}
-	restoreStaged := func() {
-		if step.staged {
-			_ = os.Rename(step.trashPath, step.target)
-		}
-	}
-
-	switch cand.kind {
-	case "module":
-		target, perr := s.resolveModulePath(cand.relDir)
-		if perr != nil {
-			return evictedStep{}, false, perr
-		}
-		step.target = target
-		hasOther, cerr := hasOverlappingModuleRef(ctx, tx, cand.relDir, cand.key)
-		if cerr != nil {
-			return evictedStep{}, false, cerr
-		}
-		if !hasOther {
-			// Use ComputeAllocBytes so modules hardlinked to external trees
-			// (e.g. worktrees or donor checkouts) still drop estimatedBytes
-			// and trigger an exact liveDiskBytes re-check without over-evicting.
-			allocBytes, merr := ComputeAllocBytes(target)
-			if merr != nil {
-				return evictedStep{}, false, merr
-			}
-			tp, ok, serr := s.stageModuleForDeletion(target)
-			if serr != nil {
-				return evictedStep{}, false, serr
-			}
-			step.freedBytes = allocBytes
-			step.trashPath = tp
-			step.staged = ok
-		}
-		if _, derr := tx.ExecContext(ctx, `DELETE FROM modules WHERE key = ?`, cand.key); derr != nil {
-			restoreStaged()
-			return evictedStep{}, false, derr
-		}
-	case "proof":
-		if _, derr := tx.ExecContext(ctx, `DELETE FROM proofs WHERE key = ?`, cand.key); derr != nil {
-			return evictedStep{}, false, derr
-		}
-		step.freedBytes = cand.byteSize
-	default:
-		return evictedStep{}, false, fmt.Errorf("store: unexpected candidate kind %q", cand.kind)
-	}
-
-	if _, cerr := tx.ExecContext(ctx, `
-		UPDATE eviction_counters
-		SET evicted_total = evicted_total + 1,
-		    evicted_under_24h = evicted_under_24h + ?
-		WHERE id = 1
-	`, under24hInc); cerr != nil {
-		restoreStaged()
-		return evictedStep{}, false, cerr
-	}
-	if err := tx.Commit(); err != nil {
-		restoreStaged()
-		return evictedStep{}, false, err
+	if len(batch.staged) == 1 {
+		step.staged = true
+		step.trashPath = batch.staged[0].trash
 	}
 	return step, true, nil
 }
+
+// evictCandidateBatchTx selects up to maxBatch globally oldest LRU candidates
+// across modules and proofs (stopping once estimatedFreedBytes >= needBytes),
+// checks overlapping module refs, stages unshared module directories to
+// tmp.del.*, deletes the rows, and updates eviction_counters inside a single
+// IMMEDIATE transaction. On rollback, any staged renames are restored in
+// reverse order.
+func (s *Store) evictCandidateBatchTx(ctx context.Context, nowUnix, needBytes int64, maxBatch int) (evictedBatch, bool, error) {
+	if maxBatch <= 0 {
+		maxBatch = 1
+	}
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return evictedBatch{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	modCands, err := fetchOldestModulesTx(ctx, tx, maxBatch)
+	if err != nil {
+		return evictedBatch{}, false, err
+	}
+	proofCands, err := fetchOldestProofsTx(ctx, tx, maxBatch)
+	if err != nil {
+		return evictedBatch{}, false, err
+	}
+	if len(modCands) == 0 && len(proofCands) == 0 {
+		return evictedBatch{}, false, nil
+	}
+
+	var (
+		batch        evictedBatch
+		delModStmt   *sql.Stmt
+		delProofStmt *sql.Stmt
+		ovStmts      overlapStmts
+	)
+	closeStmts := func() {
+		ovStmts.close()
+		if delModStmt != nil {
+			_ = delModStmt.Close()
+			delModStmt = nil
+		}
+		if delProofStmt != nil {
+			_ = delProofStmt.Close()
+			delProofStmt = nil
+		}
+	}
+	defer closeStmts()
+
+	restoreStaged := func() {
+		for i := len(batch.staged) - 1; i >= 0; i-- {
+			_ = os.Rename(batch.staged[i].trash, batch.staged[i].orig)
+		}
+	}
+	failTx := func(err error) (evictedBatch, bool, error) {
+		restoreStaged()
+		if cerr := ctx.Err(); cerr != nil {
+			return evictedBatch{}, false, cerr
+		}
+		return evictedBatch{}, false, err
+	}
+
+	mi, pi := 0, 0
+	for batch.evictedCount < maxBatch && (mi < len(modCands) || pi < len(proofCands)) {
+		if batch.evictedCount > 0 && batch.estimatedFreedBytes >= needBytes {
+			break
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			return failTx(cerr)
+		}
+
+		var cand lruCandidate
+		if pi >= len(proofCands) || (mi < len(modCands) && moduleBeforeProof(modCands[mi], proofCands[pi])) {
+			cand = modCands[mi]
+			mi++
+		} else {
+			cand = proofCands[pi]
+			pi++
+		}
+
+		age := nowUnix - cand.lastUsedUnix
+		if age < 0 {
+			// Clamp future last_used_unix caused by clock skew to 0 (recent).
+			age = 0
+		}
+		isUnder24h := age < under24hSeconds
+
+		switch cand.kind {
+		case "module":
+			target, perr := s.resolveModulePath(cand.relDir)
+			if perr != nil {
+				return failTx(perr)
+			}
+			hasOther, cerr := hasOverlappingModuleRefWithStmts(ctx, tx, &ovStmts, cand.relDir, cand.key)
+			if cerr != nil {
+				return failTx(cerr)
+			}
+			var freed int64
+			if !hasOther {
+				// Use ComputeAllocBytes so modules hardlinked to external trees
+				// (e.g. worktrees or donor checkouts) still drop estimatedBytes
+				// and trigger an exact liveDiskBytes re-check without over-evicting.
+				allocBytes, merr := ComputeAllocBytes(target)
+				if merr != nil {
+					return failTx(merr)
+				}
+				tp, ok, serr := s.stageModuleForDeletion(target)
+				if serr != nil {
+					return failTx(serr)
+				}
+				freed = allocBytes
+				if ok {
+					batch.staged = append(batch.staged, stagedModuleDelete{orig: target, trash: tp})
+					batch.modulesFreedBytes += allocBytes
+				}
+			}
+			if delModStmt == nil {
+				delModStmt, err = tx.PrepareContext(ctx, `DELETE FROM modules WHERE key = ?`)
+				if err != nil {
+					return failTx(err)
+				}
+			}
+			if _, derr := delModStmt.ExecContext(ctx, cand.key); derr != nil {
+				return failTx(derr)
+			}
+			batch.evictedModules++
+			batch.lastTarget = target
+			batch.lastFreedBytes = freed
+			delta := freed
+			if delta <= 0 {
+				delta = 1
+			}
+			batch.estimatedFreedBytes += delta
+		case "proof":
+			if delProofStmt == nil {
+				delProofStmt, err = tx.PrepareContext(ctx, `DELETE FROM proofs WHERE key = ?`)
+				if err != nil {
+					return failTx(err)
+				}
+			}
+			if _, derr := delProofStmt.ExecContext(ctx, cand.key); derr != nil {
+				return failTx(derr)
+			}
+			batch.evictedProofs++
+			batch.lastTarget = ""
+			batch.lastFreedBytes = cand.byteSize
+			delta := cand.byteSize
+			if delta <= 0 {
+				delta = 1
+			}
+			batch.estimatedFreedBytes += delta
+		default:
+			return failTx(fmt.Errorf("store: unexpected candidate kind %q", cand.kind))
+		}
+
+		batch.evictedCount++
+		batch.lastKind = cand.kind
+		if isUnder24h {
+			batch.evictedUnder24h++
+		}
+	}
+
+	closeStmts()
+
+	if _, cerr := tx.ExecContext(ctx, `
+		UPDATE eviction_counters
+		SET evicted_total = evicted_total + ?,
+		    evicted_under_24h = evicted_under_24h + ?
+		WHERE id = 1
+	`, batch.evictedCount, batch.evictedUnder24h); cerr != nil {
+		return failTx(cerr)
+	}
+	if err := tx.Commit(); err != nil {
+		return failTx(err)
+	}
+	return batch, true, nil
+}
+
+func fetchOldestModulesTx(ctx context.Context, tx *sql.Tx, limit int) ([]lruCandidate, error) {
+	rows, err := tx.QueryContext(ctx, oldestModulesQuery, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []lruCandidate
+	for rows.Next() {
+		cand := lruCandidate{kind: "module"}
+		if err := rows.Scan(&cand.key, &cand.relDir, &cand.byteSize, &cand.lastUsedUnix, &cand.createdUnix); err != nil {
+			return nil, err
+		}
+		out = append(out, cand)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func fetchOldestProofsTx(ctx context.Context, tx *sql.Tx, limit int) ([]lruCandidate, error) {
+	rows, err := tx.QueryContext(ctx, oldestProofsQuery, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []lruCandidate
+	for rows.Next() {
+		cand := lruCandidate{kind: "proof"}
+		if err := rows.Scan(&cand.key, &cand.byteSize, &cand.lastUsedUnix, &cand.createdUnix); err != nil {
+			return nil, err
+		}
+		out = append(out, cand)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// moduleBeforeProof matches oldestCandidateQuery's tie-break ordering
+// (last_used_unix ASC, created_unix ASC, key ASC, kind ASC where 'module' < 'proof').
+func moduleBeforeProof(m, p lruCandidate) bool {
+	if m.lastUsedUnix != p.lastUsedUnix {
+		return m.lastUsedUnix < p.lastUsedUnix
+	}
+	if m.createdUnix != p.createdUnix {
+		return m.createdUnix < p.createdUnix
+	}
+	return m.key <= p.key
+}
+
+const (
+	oldestModulesQuery = `
+		SELECT key, rel_dir, alloc_bytes, last_used_unix, created_unix
+		FROM modules
+		ORDER BY last_used_unix ASC, created_unix ASC, key ASC
+		LIMIT ?
+	`
+	oldestProofsQuery = `
+		SELECT key, size_bytes, last_used_unix, created_unix
+		FROM proofs
+		ORDER BY last_used_unix ASC, created_unix ASC, key ASC
+		LIMIT ?
+	`
+)
 
 const oldestCandidateQuery = `
 SELECT kind, key, rel_dir, byte_size, last_used_unix, created_unix FROM (
