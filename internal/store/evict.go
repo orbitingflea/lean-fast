@@ -13,11 +13,8 @@ import (
 
 // EvictionReport describes the outcome of an EnforceBudget pass.
 type EvictionReport struct {
-	DiskBytesBefore      int64
 	DiskBytesAfter       int64
 	DeadWorktreesRemoved int
-	DeadWorktreeFiles    int
-	DeadWorktreeBytes    int64
 	EvictedCount         int
 	EvictedProofs        int
 	EvictedModules       int
@@ -85,25 +82,14 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 	if maxDiskBytes <= 0 {
 		return EvictionReport{}, nil
 	}
-	if now.IsZero() {
-		now = s.now()
-	}
 	nowUnix := now.Unix()
 
 	var report EvictionReport
-	before, err := s.liveDiskBytes()
-	if err != nil {
-		return report, err
-	}
-	report.DiskBytesBefore = before
-
-	wtFiles, wtBytes, deadRows, err := s.sweepDeadWorktreesLocked(ctx, now, false)
+	_, _, deadRows, err := s.sweepDeadWorktreesLocked(ctx, now, false)
 	if err != nil {
 		return report, err
 	}
 	report.DeadWorktreesRemoved = deadRows
-	report.DeadWorktreeFiles = wtFiles
-	report.DeadWorktreeBytes = wtBytes
 
 	curBytes, err := s.liveDiskBytes()
 	if err != nil {
@@ -126,9 +112,6 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 	var pageSize int64
 	if err := s.writeDB.QueryRowContext(ctx, `PRAGMA page_size;`).Scan(&pageSize); err != nil {
 		return report, err
-	}
-	if pageSize <= 0 {
-		pageSize = 4096
 	}
 
 	var (
@@ -193,22 +176,13 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 				pruneEmptyParents(filepath.Dir(step.target), s.modulesDir)
 				modulesFreed += step.freedBytes
 			}
-			delta := step.freedBytes
-			if delta <= 0 {
-				delta = 1
-			}
-			estimatedBytes -= delta
 		case "proof":
 			report.EvictedProofs++
-			delta := step.freedBytes
-			if delta <= 0 {
-				delta = 1
-			}
-			estimatedBytes -= delta
 		}
 		if loopErr != nil {
 			break
 		}
+		estimatedBytes -= max(step.freedBytes, 1)
 
 		// Always checkpoint WAL in flushAndMeasure before re-measuring liveDiskBytes
 		// so WAL frames from DELETE cannot mask freed disk space.

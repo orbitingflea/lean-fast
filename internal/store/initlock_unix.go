@@ -10,9 +10,7 @@ import (
 )
 
 // withAdvisoryLock executes fn while holding an exclusive flock on lockPath.
-// Used only by atomicInitDB's fallback path on filesystems without hardlinks;
-// lockPath is not unlinked so concurrent openers always synchronize on the
-// same inode.
+// Used only by atomicInitDB's fallback path on filesystems without hardlinks.
 func withAdvisoryLock(lockPath string, fn func() error) error {
 	if info, err := os.Lstat(lockPath); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {

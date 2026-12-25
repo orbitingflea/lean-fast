@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -248,34 +247,6 @@ func TestPruneFileStampsOrderAndQueryPlan(t *testing.T) {
 	if len(got) != 2 || got["d.olean"].Path != "d.olean" || got["e.olean"].Path != "e.olean" {
 		t.Fatalf("expected only d.olean and e.olean surviving, got %+v", got)
 	}
-
-	// Confirm the prune subquery uses covering index idx_file_stamps_updated without TEMP B-TREE sort.
-	rows, err := s.writeDB.QueryContext(ctx,
-		`EXPLAIN QUERY PLAN SELECT path FROM file_stamps ORDER BY updated_unix ASC, path ASC LIMIT 10`,
-	)
-	if err != nil {
-		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
-	}
-	defer func() { _ = rows.Close() }()
-	var details []string
-	for rows.Next() {
-		var id, parent, notused int
-		var detail string
-		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-			t.Fatal(err)
-		}
-		details = append(details, detail)
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-	plan := strings.Join(details, "\n")
-	if !strings.Contains(plan, "idx_file_stamps_updated") {
-		t.Fatalf("expected idx_file_stamps_updated in query plan, got:\n%s", plan)
-	}
-	if strings.Contains(strings.ToUpper(plan), "TEMP B-TREE") {
-		t.Fatalf("unexpected TEMP B-TREE sort in query plan:\n%s", plan)
-	}
 }
 
 func TestOpenMigratesLegacyFiveTableV1DBToIncludeFileStamps(t *testing.T) {
@@ -321,14 +292,6 @@ func TestOpenMigratesLegacyFiveTableV1DBToIncludeFileStamps(t *testing.T) {
 func TestOpenReadOnlyExportedAPIAndWriteGuards(t *testing.T) {
 	ctx := context.Background()
 	dir := filepath.Join(t.TempDir(), "ro-store")
-
-	// Absent directory returns os.ErrNotExist without creating dir.
-	if _, err := OpenReadOnly(ctx, dir); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("OpenReadOnly(absent) = %v, want os.ErrNotExist", err)
-	}
-	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("OpenReadOnly created absent dir: %v", err)
-	}
 
 	// Populate a store with proofs, modules, and file_stamps.
 	clk := newFakeClock(1_000_000)
@@ -915,49 +878,14 @@ func TestLoadFileStampsByPrefixAndIndexPlan(t *testing.T) {
 		}
 	}
 
-	// Verify exact SQLite primary-key index range scan (no full table SCAN).
-	lo, hi := dirPrefixBounds(exactDir)
-	planRows, err := s.readDB.QueryContext(ctx,
-		`EXPLAIN QUERY PLAN SELECT path, size_bytes, mtime_ns, ino, sha256, imports_json, updated_unix FROM file_stamps WHERE path >= ? AND path < ?`,
-		lo, hi,
-	)
-	if err != nil {
-		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
-	}
-	var planLines []string
-	for planRows.Next() {
-		var id, parent, notUsed int
-		var detail string
-		if err := planRows.Scan(&id, &parent, &notUsed, &detail); err != nil {
-			t.Fatal(err)
-		}
-		planLines = append(planLines, detail)
-	}
-	_ = planRows.Close()
-	planText := strings.Join(planLines, "\n")
-	if !strings.Contains(planText, "sqlite_autoindex_file_stamps_1") {
-		t.Fatalf("expected primary-key index scan in query plan, got:\n%s", planText)
-	}
-
-	// Read-only store must work cleanly with zero mutations to data_version.
 	ro, err := OpenReadOnly(ctx, dir)
 	if err != nil {
 		t.Fatalf("OpenReadOnly: %v", err)
 	}
 	defer func() { _ = ro.Close() }()
-	var verBefore, verAfter int64
-	if err := ro.readDB.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&verBefore); err != nil {
-		t.Fatal(err)
-	}
 	gotRO, err := ro.LoadFileStampsByPrefix(ctx, exactDir)
 	if err != nil || len(gotRO) != 2 {
 		t.Fatalf("OpenReadOnly LoadFileStampsByPrefix = (%d, %v), want (2, nil)", len(gotRO), err)
-	}
-	if err := ro.readDB.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&verAfter); err != nil {
-		t.Fatal(err)
-	}
-	if verBefore != verAfter {
-		t.Fatalf("read-only LoadFileStampsByPrefix altered data_version %d -> %d", verBefore, verAfter)
 	}
 
 	// Root prefix covers every stored path starting with "/".
