@@ -28,18 +28,37 @@ type (
 	manifestPackage = lakefile.ManifestPackage
 	manifestInfo    = lakefile.ManifestInfo
 
-	ImportSpec       = leanlex.ImportSpec
-	ParsedHeader     = leanlex.ParsedHeader
-	HeaderRootStatus = leanlex.HeaderRootStatus
+	ImportSpec   = leanlex.ImportSpec
+	ParsedHeader = leanlex.ParsedHeader
 )
 
+// HeaderRootStatus classifies `<Root>.lean` for library header lint parity.
+type HeaderRootStatus uint8
+
 const (
-	HeaderRootAbsent    = leanlex.HeaderRootAbsent
-	HeaderRootSelf      = leanlex.HeaderRootSelf
-	HeaderRootListed    = leanlex.HeaderRootListed
-	HeaderRootUnlisted  = leanlex.HeaderRootUnlisted
-	HeaderRootMalformed = leanlex.HeaderRootMalformed
+	HeaderRootAbsent HeaderRootStatus = iota
+	HeaderRootSelf
+	HeaderRootListed
+	HeaderRootUnlisted
+	HeaderRootMalformed
 )
+
+func (s HeaderRootStatus) String() string {
+	switch s {
+	case HeaderRootAbsent:
+		return "absent"
+	case HeaderRootSelf:
+		return "self"
+	case HeaderRootListed:
+		return "listed"
+	case HeaderRootUnlisted:
+		return "unlisted"
+	case HeaderRootMalformed:
+		return "malformed"
+	default:
+		return "unknown"
+	}
+}
 
 // WorktreeKey returns the deterministic single-segment hex key identifying canonWT
 // inside `<cacheDir>/worktrees/<key>`.
@@ -74,7 +93,6 @@ type ProjectLayout struct {
 	PrecompileModules    bool
 	RequiresModuleSystem bool
 	AllowNonModules      bool
-	Requires             []string
 	ExternLibs           []string
 	PkgDynlibs           []string
 	PkgPlugins           []string
@@ -87,7 +105,6 @@ type ProjectLayout struct {
 	SemanticOpts         []LeanOption
 	Toolchain            Toolchain
 	MaxInstanceMB        int64
-	ProjectConfigPath    string
 	CacheRoot            string
 	OverlayRoot          OverlayDir
 	OverlayLib           OverlayLibDir
@@ -108,17 +125,10 @@ type discoverOptions struct {
 
 // ModuleSetupSpec contains the per-module Lean options, target flags, and native plugin/dynlib dependencies.
 type ModuleSetupSpec struct {
-	PackageName          string       `json:"package_name,omitempty"`
-	LibName              string       `json:"lib_name,omitempty"`
-	BuildType            string       `json:"build_type,omitempty"`
-	PrecompileModules    bool         `json:"precompile_modules,omitempty"`
-	RequiresModuleSystem bool         `json:"requires_module_system,omitempty"`
-	AllowNonModules      bool         `json:"allow_non_modules,omitempty"`
-	CLIArgOpts           []LeanOption `json:"cli_arg_opts,omitempty"`
-	SetupOpts            []LeanOption `json:"setup_opts,omitempty"`
-	SemanticOpts         []LeanOption `json:"semantic_opts,omitempty"`
-	Dynlibs              []string     `json:"dynlibs,omitempty"`
-	Plugins              []string     `json:"plugins,omitempty"`
+	PackageName  string       `json:"package_name,omitempty"`
+	SemanticOpts []LeanOption `json:"semantic_opts,omitempty"`
+	Dynlibs      []string     `json:"dynlibs,omitempty"`
+	Plugins      []string     `json:"plugins,omitempty"`
 }
 
 // discoverProject discovers a project workspace using default fail-closed options.
@@ -267,7 +277,6 @@ func discoverProjectWithOptions(ctx context.Context, cacheRoot, worktreeOrFile, 
 		PrecompileModules:    cfg.PrecompileModules,
 		RequiresModuleSystem: cfg.RequiresModuleSystem,
 		AllowNonModules:      cfg.AllowNonModules,
-		Requires:             cfg.Requires,
 		ExternLibs:           cfg.ExternLibs,
 		PkgDynlibs:           cfg.PkgDynlibs,
 		PkgPlugins:           cfg.PkgPlugins,
@@ -280,7 +289,6 @@ func discoverProjectWithOptions(ctx context.Context, cacheRoot, worktreeOrFile, 
 		SemanticOpts:         cfg.SemanticOpts,
 		Toolchain:            tc,
 		MaxInstanceMB:        projCfg.MaxInstanceMB,
-		ProjectConfigPath:    projCfgPath,
 		CacheRoot:            resolvedCache,
 		OverlayRoot:          ovRoot,
 		OverlayLib:           ovLib,
@@ -294,42 +302,15 @@ func discoverProjectWithOptions(ctx context.Context, cacheRoot, worktreeOrFile, 
 
 // SetupSpecForFile resolves effective Lean options, target flags, dynlibs, and plugins for absFile.
 func (p *ProjectLayout) SetupSpecForFile(absFile string) ModuleSetupSpec {
-	if p == nil {
-		return ModuleSetupSpec{}
-	}
-	clean := filepath.Clean(absFile)
-	if lib, ok := selectBestMatchingLib(clean, p.Libs); ok {
-		bt := lakefile.EffectiveBuildType(p.PkgBuildType, lib.BuildType)
-		cliOpts := lakefile.FoldLeanOptions(p.PkgWeakArgOpts, lib.WeakArgOpts, p.PkgMoreArgOpts, lib.MoreArgOpts)
-		setupOpts := lakefile.FoldLeanOptions(lakefile.BuildTypeLeanOptions(bt), p.PkgLeanOpts, lib.LeanOpts)
-		return ModuleSetupSpec{
-			PackageName:          p.PackageName,
-			LibName:              lib.Name,
-			BuildType:            bt,
-			PrecompileModules:    p.PrecompileModules || lib.PrecompileModules,
-			RequiresModuleSystem: p.RequiresModuleSystem || lib.RequiresModuleSystem,
-			AllowNonModules:      p.AllowNonModules || lib.AllowNonModules,
-			CLIArgOpts:           cliOpts,
-			SetupOpts:            setupOpts,
-			SemanticOpts:         lakefile.FoldLeanOptions(cliOpts, setupOpts),
-			Dynlibs:              mergeCleanStringLists(p.PkgDynlibs, lib.Dynlibs),
-			Plugins:              mergeCleanStringLists(p.PkgPlugins, lib.Plugins),
-		}
-	}
-	bt := lakefile.EffectiveBuildType(p.PkgBuildType, "")
-	cliOpts := lakefile.FoldLeanOptions(p.PkgWeakArgOpts, p.PkgMoreArgOpts)
-	setupOpts := lakefile.FoldLeanOptions(lakefile.BuildTypeLeanOptions(bt), p.PkgLeanOpts)
+	lib, _ := selectBestMatchingLib(filepath.Clean(absFile), p.Libs)
+	bt := lakefile.EffectiveBuildType(p.PkgBuildType, lib.BuildType)
+	cliOpts := lakefile.FoldLeanOptions(p.PkgWeakArgOpts, lib.WeakArgOpts, p.PkgMoreArgOpts, lib.MoreArgOpts)
+	setupOpts := lakefile.FoldLeanOptions(lakefile.BuildTypeLeanOptions(bt), p.PkgLeanOpts, lib.LeanOpts)
 	return ModuleSetupSpec{
-		PackageName:          p.PackageName,
-		BuildType:            bt,
-		PrecompileModules:    p.PrecompileModules,
-		RequiresModuleSystem: p.RequiresModuleSystem,
-		AllowNonModules:      p.AllowNonModules,
-		CLIArgOpts:           cliOpts,
-		SetupOpts:            setupOpts,
-		SemanticOpts:         lakefile.FoldLeanOptions(cliOpts, setupOpts),
-		Dynlibs:              mergeCleanStringLists(p.PkgDynlibs),
-		Plugins:              mergeCleanStringLists(p.PkgPlugins),
+		PackageName:  p.PackageName,
+		SemanticOpts: lakefile.FoldLeanOptions(cliOpts, setupOpts),
+		Dynlibs:      mergeCleanStringLists(p.PkgDynlibs, lib.Dynlibs),
+		Plugins:      mergeCleanStringLists(p.PkgPlugins, lib.Plugins),
 	}
 }
 
