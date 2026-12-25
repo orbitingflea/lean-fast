@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"unicode"
@@ -78,8 +80,113 @@ func isSafeSeg(s string) bool {
 func hasKey(m map[string]struct{}, k string) bool { _, ok := m[k]; return ok }
 
 func pathWithin(base, cand string) bool {
-	rel, err := filepath.Rel(filepath.Clean(base), filepath.Clean(cand))
+	cb, cc := filepath.Clean(base), filepath.Clean(cand)
+	if runtime.GOOS != "windows" && filepath.IsAbs(cb) && filepath.IsAbs(cc) {
+		if cc == cb {
+			return true
+		}
+		if len(cc) <= len(cb) || !strings.HasPrefix(cc, cb) {
+			return false
+		}
+		if cb[len(cb)-1] == filepath.Separator {
+			return true
+		}
+		return cc[len(cb)] == filepath.Separator
+	}
+	rel, err := filepath.Rel(cb, cc)
 	return err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))))
+}
+
+type canonCache struct {
+	entries map[string]string
+}
+
+func newCanonCache() *canonCache {
+	return &canonCache{entries: make(map[string]string)}
+}
+
+func (cc *canonCache) canon(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return canonPath(p)
+	}
+	if c, ok := cc.entries[abs]; ok {
+		return c
+	}
+	if runtime.GOOS == "windows" {
+		res := canonPath(abs)
+		cc.entries[abs] = res
+		return res
+	}
+	return cc.canonAbsUnix(abs)
+}
+
+func (cc *canonCache) canonAbsUnix(abs string) string {
+	if c, ok := cc.entries[abs]; ok {
+		return c
+	}
+	parent := filepath.Dir(abs)
+	if parent == abs {
+		cc.entries[abs] = abs
+		return abs
+	}
+	li, err := os.Lstat(abs)
+	if (err == nil && li.Mode()&os.ModeSymlink == 0) || errors.Is(err, os.ErrNotExist) {
+		pCanon := cc.canonAbsUnix(parent)
+		res := filepath.Join(pCanon, filepath.Base(abs))
+		cc.entries[abs] = res
+		return res
+	}
+	res := canonPath(abs)
+	cc.entries[abs] = res
+	return res
+}
+
+// resolveRegularInside verifies p resolves to a regular file within the
+// already-canonicalized canonRoot and returns its canonical path.
+func (cc *canonCache) resolveRegularInside(canonRoot, p string) (string, bool) {
+	if runtime.GOOS == "windows" {
+		if st, err := os.Stat(p); err != nil || !st.Mode().IsRegular() {
+			return "", false
+		}
+		res, err := filepath.EvalSymlinks(p)
+		if err != nil || !pathWithin(canonRoot, res) {
+			return "", false
+		}
+		return res, true
+	}
+	li, err := os.Lstat(p)
+	if err != nil {
+		return "", false
+	}
+	if li.Mode()&os.ModeSymlink != 0 {
+		st, sErr := os.Stat(p)
+		if sErr != nil || !st.Mode().IsRegular() {
+			return "", false
+		}
+		res, rErr := filepath.EvalSymlinks(p)
+		if rErr != nil || !pathWithin(canonRoot, res) {
+			return "", false
+		}
+		return res, true
+	}
+	if !li.Mode().IsRegular() {
+		return "", false
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		res, rErr := filepath.EvalSymlinks(p)
+		if rErr != nil || !pathWithin(canonRoot, res) {
+			return "", false
+		}
+		return res, true
+	}
+	dirCanon := cc.canonAbsUnix(filepath.Dir(abs))
+	res := filepath.Join(dirCanon, filepath.Base(abs))
+	if !pathWithin(canonRoot, res) {
+		return "", false
+	}
+	return res, true
 }
 
 func anyWithin(roots []string, p string) bool {
@@ -144,7 +251,15 @@ func modRelPath(mod string) (string, []string, bool) {
 }
 
 func isRegularInside(root, p string) bool {
-	if st, err := os.Stat(p); err != nil || !st.Mode().IsRegular() {
+	li, err := os.Lstat(p)
+	if err != nil {
+		return false
+	}
+	if li.Mode()&os.ModeSymlink != 0 {
+		if st, sErr := os.Stat(p); sErr != nil || !st.Mode().IsRegular() {
+			return false
+		}
+	} else if !li.Mode().IsRegular() {
 		return false
 	}
 	res, err := filepath.EvalSymlinks(p)
@@ -240,6 +355,14 @@ type projectIndex struct {
 	rootCfg                    lakefile.Config
 	localSrcDirs, excluded     []string
 	packages                   []*pkgInfo
+	cc                         *canonCache
+}
+
+func (idx *projectIndex) canonCache() *canonCache {
+	if idx.cc == nil {
+		idx.cc = newCanonCache()
+	}
+	return idx.cc
 }
 
 func readManifestEntries(ctx context.Context, projRoot string) (manifestName, lakeDir, pkgsDir string, entries []manifestEntry, hasManaged bool, err error) {
@@ -446,7 +569,8 @@ func isCacheHost(manifestName string, cfg lakefile.Config, h lakefile.DynamicHin
 }
 
 func loadProjectIndex(ctx context.Context, projRoot string) (*projectIndex, error) {
-	projRoot = canonPath(projRoot)
+	cc := newCanonCache()
+	projRoot = cc.canon(projRoot)
 	manifestName, lDir, pDir, entries, _, err := readManifestEntries(ctx, projRoot)
 	if err != nil {
 		return nil, err
@@ -455,9 +579,20 @@ func loadProjectIndex(ctx context.Context, projRoot string) (*projectIndex, erro
 	if err != nil {
 		return nil, err
 	}
-	idx := &projectIndex{projRoot: projRoot, lakeDir: lDir, pkgsDir: pDir, entries: entries, rootCfg: rootCfg, localSrcDirs: pkgSrcDirs(projRoot, rootCfg, rootHints)}
+	idx := &projectIndex{
+		projRoot:     projRoot,
+		lakeDir:      lDir,
+		pkgsDir:      pDir,
+		entries:      entries,
+		rootCfg:      rootCfg,
+		localSrcDirs: pkgSrcDirsWithCache(cc, projRoot, rootCfg, rootHints),
+		cc:           cc,
+	}
 	addExcl := func(raw string) {
-		if c := canonPath(raw); strings.TrimSpace(raw) != "" && !pathWithin(c, projRoot) {
+		if strings.TrimSpace(raw) == "" {
+			return
+		}
+		if c := cc.canon(raw); !pathWithin(c, projRoot) {
 			idx.excluded = append(idx.excluded, c)
 		}
 	}
@@ -475,6 +610,7 @@ func loadProjectIndex(ctx context.Context, projRoot string) (*projectIndex, erro
 		if err != nil {
 			return nil, err
 		}
+		cc.entries[cp] = cp
 		if e.pkg.SubDir != "" {
 			if rb, be := filepath.EvalSymlinks(e.baseDir); be == nil && !pathWithin(rb, cp) {
 				return nil, errInvalid("package %q subDir %q escapes package directory", e.pkg.Name, e.pkg.SubDir)
@@ -499,7 +635,7 @@ func loadProjectIndex(ctx context.Context, projRoot string) (*projectIndex, erro
 			mf = ""
 		}
 		cached := isCacheHost(name, cfg, hints)
-		pi := &pkgInfo{name, cp, e.baseDir, mf, cfg, hints, pkgSrcDirs(cp, cfg, hints), cached}
+		pi := &pkgInfo{name, cp, e.baseDir, mf, cfg, hints, pkgSrcDirsWithCache(cc, cp, cfg, hints), cached}
 		idx.packages, byLower[strings.ToLower(name)] = append(idx.packages, pi), pi
 		if cached {
 			cacheQ = append(cacheQ, pi)
@@ -522,16 +658,18 @@ func loadProjectIndex(ctx context.Context, projRoot string) (*projectIndex, erro
 		for _, r := range cur.cfg.Requires {
 			enqDep(r)
 		}
-		if sub := filepath.Join(cur.rootDir, filepath.FromSlash(cur.manifest)); cur.manifest != "" && isRegularInside(cur.rootDir, sub) {
-			var sm struct{ Packages []struct{ Name string } }
-			if data, rErr := os.ReadFile(sub); rErr == nil && json.Unmarshal(data, &sm) == nil {
-				for _, sp := range sm.Packages {
-					enqDep(sp.Name)
+		if sub := filepath.Join(cur.rootDir, filepath.FromSlash(cur.manifest)); cur.manifest != "" {
+			if _, ok := cc.resolveRegularInside(cur.rootDir, sub); ok {
+				var sm struct{ Packages []struct{ Name string } }
+				if data, rErr := os.ReadFile(sub); rErr == nil && json.Unmarshal(data, &sm) == nil {
+					for _, sp := range sm.Packages {
+						enqDep(sp.Name)
+					}
 				}
 			}
 		}
 	}
-	idx.excluded = pruneNestedDirs(idx.excluded)
+	idx.excluded = pruneNestedDirsWithCache(idx.excluded, cc)
 	return idx, nil
 }
 
@@ -544,63 +682,70 @@ func discoverBoundaries(ctx context.Context, projRoot string, targets []abstract
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	seen, depRoots, uncached := map[string]struct{}{}, map[string]struct{}{}, map[string]struct{}{}
-	var queue []string
-	enq := func(p string) {
-		if c := canonPath(p); !hasKey(seen, c) {
-			seen[c], queue = struct{}{}, append(queue, c)
+	cc := idx.canonCache()
+	seen := make(map[string]struct{}, len(seeds))
+	seenMod := make(map[string]struct{})
+	depRoots, uncached := map[string]struct{}{}, map[string]struct{}{}
+	queue := make([]string, 0, len(seeds))
+	enqCanon := func(c string) {
+		if !hasKey(seen, c) {
+			seen[c] = struct{}{}
+			queue = append(queue, c)
 		}
 	}
 	for _, s := range seeds {
-		enq(s)
+		enqCanon(s)
 	}
-	for len(queue) > 0 {
+	var localIdx *localDirIndex
+	var pkgRes *pkgModuleResolver
+	readBuf := make([]byte, headerReadInitSize)
+	for head := 0; head < len(queue); head++ {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, nil, err
 		}
-		fp := queue[0]
-		queue = queue[1:]
-		data, err := os.ReadFile(fp)
+		fp := queue[head]
+		var imps []string
+		imps, readBuf, err = readModuleImports(fp, readBuf)
 		if err != nil {
-			return nil, nil, nil, &depError{abstract.ErrOther, fmt.Sprintf("read module %s: %v", fp, err), err}
-		}
-		imps, err := scanModuleImports(data)
-		if err != nil {
-			return nil, nil, nil, errInvalid("parse imports in %s: %v", fp, err)
+			return nil, nil, nil, err
 		}
 		for _, mod := range imps {
-			rel, _, ok := modRelPath(mod)
+			if hasKey(seenMod, mod) {
+				continue
+			}
+			seenMod[mod] = struct{}{}
+			rel, segs, ok := modRelPath(mod)
 			if !ok {
 				continue
 			}
-			isLocal := false
-			for _, d := range idx.localSrcDirs {
-				if c := filepath.Join(d, rel); isRegularInside(idx.projRoot, c) && !anyWithin(idx.excluded, canonPath(c)) {
-					enq(c)
-					isLocal = true
-					break
-				}
+			if localIdx == nil {
+				localIdx = newLocalDirIndex(idx.localSrcDirs)
 			}
-			if !isLocal {
-				if p, cand := resolvePkgModule(idx.packages, mod, false); p != nil {
-					if p.isCached {
-						depRoots[mod] = struct{}{}
-					} else {
-						uncached[p.name] = struct{}{}
-						if cand != "" {
-							enq(cand)
-						}
+			if c, isLocal := localIdx.resolve(idx.projRoot, idx.excluded, cc, rel, segs); isLocal {
+				enqCanon(c)
+				continue
+			}
+			if pkgRes == nil {
+				pkgRes = newPkgModuleResolver(idx.packages, cc, false)
+			}
+			if p, _, canonCand := pkgRes.resolve(mod, rel, segs); p != nil {
+				if p.isCached {
+					depRoots[mod] = struct{}{}
+				} else {
+					uncached[p.name] = struct{}{}
+					if canonCand != "" {
+						enqCanon(canonCand)
 					}
 				}
 			}
 		}
 	}
-	var roots []abstract.ModuleName
+	roots := make([]abstract.ModuleName, 0, len(depRoots))
 	for m := range depRoots {
 		roots = append(roots, abstract.ModuleName(m))
 	}
 	sort.Slice(roots, func(i, j int) bool { return roots[i] < roots[j] })
-	var ulist []string
+	ulist := make([]string, 0, len(uncached))
 	for name := range uncached {
 		ulist = append(ulist, name)
 	}
@@ -608,28 +753,239 @@ func discoverBoundaries(ctx context.Context, projRoot string, targets []abstract
 	return idx, roots, ulist, nil
 }
 
+type dirCandidate struct {
+	pkg   *pkgInfo
+	dir   string
+	order int
+}
+
+type topDirIndex struct {
+	dirByTop     map[string][]dirCandidate
+	fileByTop    map[string][]dirCandidate
+	fallbackDirs []dirCandidate
+	nextOrder    int
+}
+
+func newTopDirIndex() topDirIndex {
+	return topDirIndex{
+		dirByTop:  make(map[string][]dirCandidate),
+		fileByTop: make(map[string][]dirCandidate),
+	}
+}
+
+func (idx *topDirIndex) addDir(pkg *pkgInfo, dir string) {
+	cand := dirCandidate{pkg: pkg, dir: dir, order: idx.nextOrder}
+	idx.nextOrder++
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		if st, sErr := os.Stat(dir); sErr == nil && st.IsDir() {
+			idx.fallbackDirs = append(idx.fallbackDirs, cand)
+		}
+		return
+	}
+	seenDir := map[string]struct{}{}
+	seenFile := map[string]struct{}{}
+	for _, e := range ents {
+		low := strings.ToLower(e.Name())
+		if base, ok := strings.CutSuffix(low, ".lean"); ok && base != "" {
+			if !hasKey(seenFile, base) {
+				seenFile[base] = struct{}{}
+				idx.fileByTop[base] = append(idx.fileByTop[base], cand)
+			}
+		}
+		if e.IsDir() || e.Type()&fs.ModeSymlink != 0 {
+			if !hasKey(seenDir, low) {
+				seenDir[low] = struct{}{}
+				idx.dirByTop[low] = append(idx.dirByTop[low], cand)
+			}
+		}
+	}
+}
+
+// visit calls fn for every candidate matching segs in exact registration order,
+// stopping as soon as fn returns true.
+func (idx *topDirIndex) visit(segs []string, fn func(dirCandidate) bool) {
+	if len(segs) == 0 {
+		return
+	}
+	topKey := strings.ToLower(segs[0])
+	var cands []dirCandidate
+	if len(segs) == 1 {
+		cands = idx.fileByTop[topKey]
+	} else {
+		cands = idx.dirByTop[topKey]
+	}
+	if len(idx.fallbackDirs) == 0 {
+		for _, c := range cands {
+			if fn(c) {
+				return
+			}
+		}
+		return
+	}
+	i, j := 0, 0
+	for i < len(cands) || j < len(idx.fallbackDirs) {
+		var c dirCandidate
+		if j >= len(idx.fallbackDirs) || (i < len(cands) && cands[i].order < idx.fallbackDirs[j].order) {
+			c = cands[i]
+			i++
+		} else {
+			c = idx.fallbackDirs[j]
+			j++
+		}
+		if fn(c) {
+			return
+		}
+	}
+}
+
+type localDirIndex struct {
+	top topDirIndex
+}
+
+func newLocalDirIndex(dirs []string) *localDirIndex {
+	li := &localDirIndex{top: newTopDirIndex()}
+	for _, d := range dirs {
+		li.top.addDir(nil, d)
+	}
+	return li
+}
+
+func (li *localDirIndex) resolve(projRoot string, excluded []string, cc *canonCache, rel string, segs []string) (string, bool) {
+	var found string
+	li.top.visit(segs, func(cand dirCandidate) bool {
+		if res, ok := cc.resolveRegularInside(projRoot, filepath.Join(cand.dir, rel)); ok && !anyWithin(excluded, res) {
+			found = res
+			return true
+		}
+		return false
+	})
+	return found, found != ""
+}
+
+type pkgModuleResolver struct {
+	cc                *canonCache
+	top               topDirIndex
+	exactMatch        map[string]*pkgInfo
+	strictPrefixMatch map[string]*pkgInfo
+}
+
+func newPkgModuleResolver(pkgs []*pkgInfo, cc *canonCache, includeExe bool) *pkgModuleResolver {
+	r := &pkgModuleResolver{
+		cc:                cc,
+		top:               newTopDirIndex(),
+		exactMatch:        make(map[string]*pkgInfo),
+		strictPrefixMatch: make(map[string]*pkgInfo),
+	}
+	setFirst := func(m map[string]*pkgInfo, key string, p *pkgInfo) {
+		if _, exists := m[key]; !exists {
+			m[key] = p
+		}
+	}
+	for _, p := range pkgs {
+		for _, d := range p.srcDirs {
+			r.top.addDir(p, d)
+		}
+		if includeExe {
+			for _, l := range p.cfg.Libs {
+				if l.IsExe && l.SrcDir != "" && isCacheName(l.Name) {
+					r.top.addDir(p, l.SrcDir)
+				}
+			}
+			for _, ex := range p.hints.CacheExes {
+				if sd := resolvePkgHintSubDir(p.rootDir, p.cfg.PkgSrcDir, ex.SrcDir); sd != "" {
+					r.top.addDir(p, sd)
+				}
+			}
+		}
+		for _, l := range p.cfg.Libs {
+			if l.IsExe {
+				continue
+			}
+			for _, root := range l.Roots {
+				if root = strings.TrimSpace(root); root != "" {
+					setFirst(r.exactMatch, root, p)
+					setFirst(r.strictPrefixMatch, root, p)
+				}
+			}
+			for _, g := range l.Globs {
+				if g = strings.TrimSpace(g); g == "" {
+					continue
+				}
+				if b, ok := strings.CutSuffix(g, ".+"); ok && b != "" {
+					setFirst(r.strictPrefixMatch, b, p)
+				} else if b, ok := strings.CutSuffix(g, ".*"); ok && b != "" {
+					setFirst(r.exactMatch, b, p)
+					setFirst(r.strictPrefixMatch, b, p)
+				} else {
+					setFirst(r.exactMatch, g, p)
+				}
+			}
+		}
+		for _, ln := range p.hints.LibNames {
+			if ln = strings.TrimSpace(ln); ln != "" {
+				setFirst(r.exactMatch, ln, p)
+				setFirst(r.strictPrefixMatch, ln, p)
+			}
+		}
+	}
+	return r
+}
+
+func (r *pkgModuleResolver) resolve(mod, rel string, segs []string) (*pkgInfo, string, string) {
+	var hitPkg *pkgInfo
+	var hitJoined, hitCanon string
+	r.top.visit(segs, func(cand dirCandidate) bool {
+		joined := filepath.Join(cand.dir, rel)
+		if res, ok := r.cc.resolveRegularInside(r.cc.canon(cand.pkg.rootDir), joined); ok {
+			hitPkg, hitJoined, hitCanon = cand.pkg, joined, res
+			return true
+		}
+		return false
+	})
+	if hitPkg != nil {
+		return hitPkg, hitJoined, hitCanon
+	}
+	if p := r.exactMatch[mod]; p != nil {
+		return p, "", ""
+	}
+	for i := len(mod) - 1; i > 0; i-- {
+		if mod[i] == '.' {
+			if p := r.strictPrefixMatch[mod[:i]]; p != nil {
+				return p, "", ""
+			}
+		}
+	}
+	return nil, "", ""
+}
+
 func resolvePkgModule(pkgs []*pkgInfo, mod string, includeExe bool) (*pkgInfo, string) {
 	rel, _, ok := modRelPath(mod)
 	if !ok {
 		return nil, ""
 	}
+	cc := newCanonCache()
 	for _, p := range pkgs {
+		canonRoot := cc.canon(p.rootDir)
 		for _, d := range p.srcDirs {
-			if c := filepath.Join(d, rel); isRegularInside(p.rootDir, c) {
+			c := filepath.Join(d, rel)
+			if _, ok := cc.resolveRegularInside(canonRoot, c); ok {
 				return p, c
 			}
 		}
 		if includeExe {
 			for _, l := range p.cfg.Libs {
 				if l.IsExe && l.SrcDir != "" && isCacheName(l.Name) {
-					if c := filepath.Join(l.SrcDir, rel); isRegularInside(p.rootDir, c) {
+					c := filepath.Join(l.SrcDir, rel)
+					if _, ok := cc.resolveRegularInside(canonRoot, c); ok {
 						return p, c
 					}
 				}
 			}
 			for _, ex := range p.hints.CacheExes {
-				if sd := resolvePkgHintSubDir(p.rootDir, p.cfg.PkgSrcDir, ex.SrcDir); sd != "" {
-					if c := filepath.Join(sd, rel); isRegularInside(p.rootDir, c) {
+				if sd := resolvePkgHintSubDirWithCache(cc, p.rootDir, p.cfg.PkgSrcDir, ex.SrcDir); sd != "" {
+					c := filepath.Join(sd, rel)
+					if _, ok := cc.resolveRegularInside(canonRoot, c); ok {
 						return p, c
 					}
 				}
@@ -707,31 +1063,57 @@ func (idx *projectIndex) collectSeeds(ctx context.Context, targets []abstract.Fi
 	if len(targets) > 0 {
 		return validateTargets(ctx, idx.projRoot, targets)
 	}
+	cc := idx.canonCache()
 	seen, out := map[string]struct{}{}, []string(nil)
-	add := func(p string) {
-		if c := canonPath(p); pathWithin(idx.projRoot, c) && !anyWithin(idx.excluded, c) && filepath.Base(c) != "lakefile.lean" && !hasKey(seen, c) {
+	addCanon := func(c string) {
+		if pathWithin(idx.projRoot, c) && !anyWithin(idx.excluded, c) && filepath.Base(c) != "lakefile.lean" && !hasKey(seen, c) {
 			seen[c], out = struct{}{}, append(out, c)
 		}
 	}
 	walkSub := func(root string) error {
-		if _, err := os.Lstat(root); err != nil {
+		cRoot := cc.canon(root)
+		if _, err := os.Lstat(cRoot); err != nil {
 			return nil
 		}
-		return walkRealDirs(ctx, root, func(d string) bool {
-			b := filepath.Base(d)
-			_, gErr := os.Lstat(filepath.Join(d, ".git"))
-			return b != ".lake" && b != ".git" && b != ".worktrees" && gErr != nil && !anyWithin(idx.excluded, canonPath(d))
-		}, func(p string, _ fs.FileInfo) error {
-			if strings.HasSuffix(filepath.Base(p), ".lean") {
-				add(p)
+		return filepath.WalkDir(cRoot, func(p string, d fs.DirEntry, err error) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) && p != cRoot {
+					return nil
+				}
+				return err
+			}
+			if p == cRoot || d == nil {
+				return nil
+			}
+			typ := d.Type()
+			if typ&os.ModeSymlink != 0 {
+				return nil
+			}
+			if d.IsDir() {
+				b := d.Name()
+				if b == ".lake" || b == ".git" || b == ".worktrees" || anyWithin(idx.excluded, p) {
+					return fs.SkipDir
+				}
+				if _, gErr := os.Lstat(filepath.Join(p, ".git")); gErr == nil {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			if typ.IsRegular() && strings.HasSuffix(d.Name(), ".lean") {
+				addCanon(p)
 			}
 			return nil
 		})
 	}
 	seedMod := func(srcDir, mod string) bool {
-		if rel, _, ok := modRelPath(mod); ok && isRegularInside(idx.projRoot, filepath.Join(srcDir, rel)) {
-			add(filepath.Join(srcDir, rel))
-			return true
+		if rel, _, ok := modRelPath(mod); ok {
+			if res, inside := cc.resolveRegularInside(idx.projRoot, filepath.Join(srcDir, rel)); inside {
+				addCanon(res)
+				return true
+			}
 		}
 		return false
 	}
@@ -744,10 +1126,11 @@ func (idx *projectIndex) collectSeeds(ctx context.Context, targets []abstract.Fi
 		if info, err := os.Lstat(sub); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			return nil
 		}
-		if _, gErr := os.Lstat(filepath.Join(sub, ".git")); gErr == nil || !pathWithin(idx.projRoot, canonPath(sub)) || anyWithin(idx.excluded, canonPath(sub)) {
+		cSub := cc.canon(sub)
+		if _, gErr := os.Lstat(filepath.Join(sub, ".git")); gErr == nil || !pathWithin(idx.projRoot, cSub) || anyWithin(idx.excluded, cSub) {
 			return nil
 		}
-		return walkSub(sub)
+		return walkSub(cSub)
 	}
 	for _, l := range idx.rootCfg.Libs {
 		if strings.TrimSpace(l.SrcDir) == "" {
@@ -775,7 +1158,7 @@ func (idx *projectIndex) collectSeeds(ctx context.Context, targets []abstract.Fi
 		}
 	}
 	if len(idx.rootCfg.Libs) == 0 {
-		for _, d := range pruneNestedDirs(idx.localSrcDirs) {
+		for _, d := range pruneNestedDirsWithCache(idx.localSrcDirs, cc) {
 			if pathWithin(idx.projRoot, d) {
 				if err := walkSub(d); err != nil {
 					return nil, err
@@ -788,6 +1171,10 @@ func (idx *projectIndex) collectSeeds(ctx context.Context, targets []abstract.Fi
 }
 
 func resolvePkgHintSubDir(pkgRoot, pkgSrcDir, rel string) string {
+	return resolvePkgHintSubDirWithCache(nil, pkgRoot, pkgSrcDir, rel)
+}
+
+func resolvePkgHintSubDirWithCache(cc *canonCache, pkgRoot, pkgSrcDir, rel string) string {
 	rel = strings.TrimSpace(rel)
 	if rel == "" || fsutil.ContainsNUL(rel) {
 		return ""
@@ -797,21 +1184,37 @@ func resolvePkgHintSubDir(pkgRoot, pkgSrcDir, rel string) string {
 		return ""
 	}
 	base := lakefile.ResolveSubPath(pkgRoot, pkgSrcDir)
-	joined := canonPath(lakefile.ResolveSubPath(base, sl))
-	if !pathWithin(canonPath(pkgRoot), joined) {
+	rawJoined := lakefile.ResolveSubPath(base, sl)
+	var joined, canonRoot string
+	if cc != nil {
+		joined = cc.canon(rawJoined)
+		canonRoot = cc.canon(pkgRoot)
+	} else {
+		joined = canonPath(rawJoined)
+		canonRoot = canonPath(pkgRoot)
+	}
+	if !pathWithin(canonRoot, joined) {
 		return ""
 	}
 	return joined
 }
 
 func pkgSrcDirs(pkgRoot string, cfg lakefile.Config, hints lakefile.DynamicHints) []string {
-	out := []string{canonPath(lakefile.ResolveSubPath(pkgRoot, cfg.PkgSrcDir))}
+	return pkgSrcDirsWithCache(nil, pkgRoot, cfg, hints)
+}
+
+func pkgSrcDirsWithCache(cc *canonCache, pkgRoot string, cfg lakefile.Config, hints lakefile.DynamicHints) []string {
+	canon := canonPath
+	if cc != nil {
+		canon = cc.canon
+	}
+	out := []string{canon(lakefile.ResolveSubPath(pkgRoot, cfg.PkgSrcDir))}
 	seen := map[string]struct{}{out[0]: {}}
 	add := func(dir string) {
 		if strings.TrimSpace(dir) == "" {
 			return
 		}
-		if c := canonPath(dir); !hasKey(seen, c) {
+		if c := canon(dir); !hasKey(seen, c) {
 			seen[c], out = struct{}{}, append(out, c)
 		}
 	}
@@ -821,32 +1224,63 @@ func pkgSrcDirs(pkgRoot string, cfg lakefile.Config, hints lakefile.DynamicHints
 		}
 	}
 	for _, rel := range hints.LibSrcDirs {
-		add(resolvePkgHintSubDir(pkgRoot, cfg.PkgSrcDir, rel))
+		add(resolvePkgHintSubDirWithCache(cc, pkgRoot, cfg.PkgSrcDir, rel))
 	}
 	return out
 }
 
 func pruneNestedDirs(dirs []string) []string {
-	seen, clean := map[string]struct{}{}, make([]string, 0, len(dirs))
+	if len(dirs) == 0 {
+		return nil
+	}
+	return pruneNestedDirsWithCache(dirs, newCanonCache())
+}
+
+func pruneNestedDirsWithCache(dirs []string, cc *canonCache) []string {
+	seen := make(map[string]struct{}, len(dirs))
+	clean := make([]string, 0, len(dirs))
 	for _, d := range dirs {
-		if c := canonPath(d); !hasKey(seen, c) {
-			seen[c], clean = struct{}{}, append(clean, c)
+		if c := cc.canon(d); !hasKey(seen, c) {
+			seen[c] = struct{}{}
+			clean = append(clean, c)
 		}
 	}
 	sort.Slice(clean, func(i, j int) bool {
 		return len(clean[i]) < len(clean[j]) || (len(clean[i]) == len(clean[j]) && clean[i] < clean[j])
 	})
-	var out []string
+	kept := make(map[string]struct{}, len(clean))
+	out := make([]string, 0, len(clean))
 	for _, d := range clean {
-		if !anyWithin(out, d) {
-			out = append(out, d)
+		if hasKeptAncestor(kept, d) {
+			continue
 		}
+		kept[d] = struct{}{}
+		out = append(out, d)
 	}
 	return out
 }
 
+func hasKeptAncestor(kept map[string]struct{}, d string) bool {
+	if len(kept) == 0 {
+		return false
+	}
+	for cur := filepath.Dir(d); ; {
+		if hasKey(kept, cur) && pathWithin(cur, d) {
+			return true
+		}
+		if cur == ".." {
+			return false
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
+}
+
 func walkRealDirs(ctx context.Context, root string, visitDir func(string) bool, onFile func(string, fs.FileInfo) error) error {
-	return filepath.WalkDir(root, func(p string, _ fs.DirEntry, err error) error {
+	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -858,6 +1292,32 @@ func walkRealDirs(ctx context.Context, root string, visitDir func(string) bool, 
 		}
 		if p == root {
 			return nil
+		}
+		if d != nil {
+			typ := d.Type()
+			if typ&os.ModeSymlink != 0 {
+				return nil
+			}
+			if d.IsDir() {
+				if visitDir != nil && !visitDir(p) {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			if !typ.IsRegular() {
+				return nil
+			}
+			info, lErr := d.Info()
+			if errors.Is(lErr, os.ErrNotExist) {
+				return nil
+			}
+			if lErr != nil {
+				return lErr
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				return nil
+			}
+			return onFile(p, info)
 		}
 		info, lErr := os.Lstat(p)
 		if errors.Is(lErr, os.ErrNotExist) || (lErr == nil && info.Mode()&os.ModeSymlink != 0) {
@@ -879,12 +1339,69 @@ func walkRealDirs(ctx context.Context, root string, visitDir func(string) bool, 
 	})
 }
 
+const (
+	headerReadInitSize = 4096
+	headerMinLookahead = 16
+)
+
+// readModuleImports incrementally reads only the Lean module header prefix
+// needed to determine imports, reusing buf across calls.
+func readModuleImports(fp string, buf []byte) ([]string, []byte, error) {
+	f, err := os.Open(fp)
+	if err != nil {
+		return nil, buf, &depError{abstract.ErrOther, fmt.Sprintf("read module %s: %v", fp, err), err}
+	}
+	defer f.Close()
+
+	if cap(buf) < headerReadInitSize {
+		buf = make([]byte, headerReadInitSize)
+	}
+	n := 0
+	chunk := headerReadInitSize
+	for {
+		if n+chunk > cap(buf) {
+			newCap := cap(buf) * 2
+			if newCap < n+chunk {
+				newCap = n + chunk
+			}
+			grown := make([]byte, newCap)
+			copy(grown, buf[:n])
+			buf = grown
+		}
+		buf = buf[:cap(buf)]
+		got, rErr := f.Read(buf[n : n+chunk])
+		n += got
+		eof := errors.Is(rErr, io.EOF) || (got == 0 && rErr == nil)
+		if rErr != nil && !eof {
+			return nil, buf, &depError{abstract.ErrOther, fmt.Sprintf("read module %s: %v", fp, rErr), rErr}
+		}
+		imps, done, parseErr := scanModuleImportsPrefix(buf[:n], eof)
+		if done || eof {
+			if parseErr != nil {
+				return nil, buf, errInvalid("parse imports in %s: %v", fp, parseErr)
+			}
+			return imps, buf, nil
+		}
+		if chunk < 256*1024 {
+			chunk *= 4
+		}
+	}
+}
+
 // scanModuleImports uses leanlex.ScanHeader and continues across Lean 4.36
 // `private [meta] import [all]` directives.
 func scanModuleImports(src []byte) ([]string, error) {
+	imps, _, err := scanModuleImportsPrefix(src, true)
+	return imps, err
+}
+
+func scanModuleImportsPrefix(src []byte, eof bool) ([]string, bool, error) {
 	hdr, err := leanlex.ScanHeader(src)
 	if err != nil {
-		return nil, err
+		if !eof {
+			return nil, false, nil
+		}
+		return nil, true, err
 	}
 	seen, out := map[string]struct{}{}, []string(nil)
 	add := func(specs []leanlex.ImportSpec, skipInit bool) {
@@ -900,41 +1417,91 @@ func scanModuleImports(src []byte) ([]string, error) {
 	add(hdr.Imports, !hdr.Prelude)
 	rest := src[hdr.HeaderEndByte:]
 	if hdr.HeaderEndByte == 0 {
+		if !eof && len(rest) < 3 {
+			return nil, false, nil
+		}
 		rest = bytes.TrimPrefix(rest, []byte{0xEF, 0xBB, 0xBF})
 	}
 	for {
 		var ok bool
 		if rest, err = trimHeaderTrivia(rest); err != nil {
-			return nil, err
+			if !eof {
+				return nil, false, nil
+			}
+			return nil, true, err
+		}
+		if !eof && !hasCompleteNonHeaderLookahead(rest) {
+			return nil, false, nil
 		}
 		if rest, ok = cutKW(rest, "private"); !ok {
-			return out, nil
+			return out, true, nil
 		}
 		if rest, err = trimHeaderTrivia(rest); err != nil {
-			return nil, err
+			if !eof {
+				return nil, false, nil
+			}
+			return nil, true, err
+		}
+		if !eof && len(rest) < headerMinLookahead {
+			return nil, false, nil
 		}
 		if _, ok = cutKW(rest, "import"); !ok {
 			m, mOK := cutKW(rest, "meta")
 			if !mOK {
-				return out, nil
+				return out, true, nil
 			}
 			if m, err = trimHeaderTrivia(m); err != nil {
-				return nil, err
+				if !eof {
+					return nil, false, nil
+				}
+				return nil, true, err
+			}
+			if !eof && len(m) < headerMinLookahead {
+				return nil, false, nil
 			}
 			if _, ok = cutKW(m, "import"); !ok {
-				return out, nil
+				return out, true, nil
 			}
 		}
 		sub, err := leanlex.ScanHeader(rest)
 		if err != nil {
-			return nil, err
+			if !eof {
+				return nil, false, nil
+			}
+			return nil, true, err
 		}
 		if sub.HeaderEndByte == 0 {
-			return out, nil
+			if !eof {
+				return nil, false, nil
+			}
+			return out, true, nil
 		}
 		add(sub.Imports, true)
 		rest = rest[sub.HeaderEndByte:]
 	}
+}
+
+// hasCompleteNonHeaderLookahead reports whether rest (already trimmed of
+// leading header trivia) has enough trailing bytes to rule out an incomplete
+// header keyword or speculative `public`/`meta` prefix.
+func hasCompleteNonHeaderLookahead(rest []byte) bool {
+	if len(rest) < headerMinLookahead {
+		return false
+	}
+	cur := rest
+	if next, ok := cutKW(cur, "public"); ok {
+		var err error
+		if cur, err = trimHeaderTrivia(next); err != nil || len(cur) < headerMinLookahead {
+			return false
+		}
+	}
+	if next, ok := cutKW(cur, "meta"); ok {
+		var err error
+		if cur, err = trimHeaderTrivia(next); err != nil || len(cur) < headerMinLookahead {
+			return false
+		}
+	}
+	return true
 }
 
 func trimHeaderTrivia(b []byte) ([]byte, error) {
