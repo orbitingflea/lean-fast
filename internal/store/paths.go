@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -105,6 +106,27 @@ func ensureNoSymlinkUnder(baseDir, target string) error {
 
 func isOrphanTempName(name string) bool {
 	return strings.HasPrefix(name, "tmp.") || strings.HasPrefix(name, "run.")
+}
+
+func parseTempOwnerPID(name string) (int, bool) {
+	parts := strings.Split(name, ".")
+	var pidStr, seqStr string
+	switch {
+	case len(parts) == 3 && (parts[0] == "tmp" || parts[0] == "run"):
+		pidStr, seqStr = parts[1], parts[2]
+	case len(parts) == 4 && parts[0] == "tmp" && parts[1] == "del":
+		pidStr, seqStr = parts[2], parts[3]
+	default:
+		return 0, false
+	}
+	pid, err := strconv.Atoi(pidStr)
+	if err != nil || pid <= 0 {
+		return 0, false
+	}
+	if _, err := strconv.ParseUint(seqStr, 10, 64); err != nil {
+		return 0, false
+	}
+	return pid, true
 }
 
 // pathMaxModTime returns the newest mtime under root (without following symlinks)

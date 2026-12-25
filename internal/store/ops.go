@@ -674,6 +674,8 @@ func (s *Store) planDeadWorktreeSweep(ctx context.Context, now time.Time) (deadW
 	return plan, nil
 }
 
+const orphanLivePIDMaxAge = 24 * time.Hour
+
 func collectOrphanTemps(dir string, keep map[string]struct{}, seen map[string]struct{}, now time.Time, grace time.Duration, out *[]string) error {
 	dirEntries, err := os.ReadDir(dir)
 	if err != nil {
@@ -699,9 +701,14 @@ func collectOrphanTemps(dir string, keep map[string]struct{}, seen map[string]st
 			if merr != nil {
 				return merr
 			}
-			if !exists || now.Sub(newest) < grace {
-				// Skip fresh or future-dated temp entries that may belong to an in-flight check.
+			age := now.Sub(newest)
+			if !exists || age < grace {
 				continue
+			}
+			if age < max(orphanLivePIDMaxAge, grace) {
+				if pid, ok := parseTempOwnerPID(name); ok && isSameUserProcessAlive(pid) {
+					continue
+				}
 			}
 		}
 		seen[p] = struct{}{}

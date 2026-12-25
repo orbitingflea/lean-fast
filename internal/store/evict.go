@@ -55,7 +55,10 @@ type lruCandidate struct {
 	createdUnix  int64
 }
 
-const evictionFlushBatchLimit = 32
+const (
+	evictionFlushBatchLimit  = 32
+	fileStampEvictBatchLimit = 512
+)
 
 // EnforceBudget enforces an upper disk budget on live cache bytes (cache.sqlite,
 // -wal, -shm, and <cacheDir>/modules/, deduplicated by inode). Live worktree
@@ -217,6 +220,35 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 		}
 	}
 
+	if loopErr == nil && curBytes > maxDiskBytes && pendingDeletes > 0 {
+		if ferr := flushAndMeasure(); ferr != nil {
+			loopErr = ferr
+		}
+	}
+
+	if loopErr == nil && curBytes > maxDiskBytes {
+		stampTarget := maxDiskBytes / 2
+		for curBytes > stampTarget {
+			if cerr := ctx.Err(); cerr != nil {
+				loopErr = cerr
+				break
+			}
+			deleted, derr := s.evictFileStampsBatch(ctx, fileStampEvictBatchLimit)
+			if derr != nil {
+				loopErr = derr
+				break
+			}
+			if deleted == 0 {
+				break
+			}
+			pendingDeletes += deleted
+			if ferr := flushAndMeasure(); ferr != nil {
+				loopErr = ferr
+				break
+			}
+		}
+	}
+
 	// Reclaim any trailing deletions and truncate WAL before final measurement.
 	if report.EvictedCount > 0 || pendingDeletes > 0 {
 		reclaimCtx := ctx
@@ -366,6 +398,25 @@ SELECT kind, key, rel_dir, byte_size, last_used_unix, created_unix FROM (
 ORDER BY last_used_unix ASC, created_unix ASC, key ASC, kind ASC
 LIMIT 1
 `
+
+func (s *Store) evictFileStampsBatch(ctx context.Context, limit int) (int, error) {
+	res, err := s.writeDB.ExecContext(ctx, `
+		DELETE FROM file_stamps
+		WHERE path IN (
+			SELECT path FROM file_stamps
+			ORDER BY updated_unix ASC, path ASC
+			LIMIT ?
+		)
+	`, limit)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return int(n), nil
+}
 
 // reclaimFreelistAndWAL runs bounded PRAGMA incremental_vacuum(N) batches until
 // all reclaimable freelist pages are released, then checkpoints and truncates WAL.
