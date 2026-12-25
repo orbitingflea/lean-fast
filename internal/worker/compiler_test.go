@@ -86,9 +86,9 @@ func TestWorkerCompilesCleanlyWithLean(t *testing.T) {
 	if !fsutil.IsExecutableFile(bin1) {
 		t.Fatalf("built worker binary is not executable: %s", bin1)
 	}
-	bin2, err := EnsureWorkerBinary(ctx, cacheDir, tc)
+	bin2, err := ensureWorkerBinary(ctx, cacheDir, tc, []string{"-DwarningAsError=true"}, true)
 	if err != nil {
-		t.Fatalf("EnsureWorkerBinary (hit): %v", err)
+		t.Fatalf("ensureWorkerBinary (hit): %v", err)
 	}
 	if bin1 != bin2 {
 		t.Fatalf("cache hit path mismatch: %q != %q", bin1, bin2)
