@@ -977,3 +977,111 @@ require localcopy from copy "../dep"
 		}
 	})
 }
+
+func TestParseTOMLLeanOptionsArrayAndSingletonGlobs(t *testing.T) {
+	t.Run("array leanOptions and singleton glob", func(t *testing.T) {
+		proj := t.TempDir()
+		tomlSrc := `name = "demo"
+defaultTargets = ["Foo"]
+leanOptions = [
+  ["autoImplicit", false],
+  { name = "pp.all", value = true },
+  ["maxSynthPendingDepth", 3]
+]
+
+[[lean_lib]]
+name = "Foo"
+roots = ["Foo"]
+globs = "Foo.+"
+leanOptions = [
+  { name = "weak.linter.unusedVariables", value = false },
+  ["format.width", 100]
+]
+`
+		if err := os.WriteFile(filepath.Join(proj, "lakefile.toml"), []byte(tomlSrc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadDeclarative(proj)
+		if err != nil {
+			t.Fatalf("LoadDeclarative: %v", err)
+		}
+		wantPkgOpts := []LeanOption{
+			{Name: "autoImplicit", Value: false},
+			{Name: "maxSynthPendingDepth", Value: int64(3)},
+			{Name: "pp.all", Value: true},
+		}
+		if !reflect.DeepEqual(cfg.PkgLeanOpts, wantPkgOpts) {
+			t.Fatalf("PkgLeanOpts = %#v, want %#v", cfg.PkgLeanOpts, wantPkgOpts)
+		}
+		if len(cfg.Libs) != 1 {
+			t.Fatalf("Libs = %#v", cfg.Libs)
+		}
+		if !reflect.DeepEqual(cfg.Libs[0].Globs, []string{"Foo.+"}) {
+			t.Fatalf("Globs = %#v, want [Foo.+]", cfg.Libs[0].Globs)
+		}
+		wantLibOpts := []LeanOption{
+			{Name: "weak.linter.unusedVariables", Value: false},
+			{Name: "format.width", Value: int64(100)},
+		}
+		if !reflect.DeepEqual(cfg.Libs[0].LeanOpts, wantLibOpts) {
+			t.Fatalf("Lib LeanOpts = %#v, want %#v", cfg.Libs[0].LeanOpts, wantLibOpts)
+		}
+	})
+
+	t.Run("wrong-type globs roots defaultTargets and leanOptions error", func(t *testing.T) {
+		badCases := []struct {
+			name string
+			src  string
+		}{
+			{"globs_int", "name = \"p\"\n[[lean_lib]]\nname = \"L\"\nglobs = 42\n"},
+			{"globs_bad_elem", "name = \"p\"\n[[lean_lib]]\nname = \"L\"\nglobs = [\"L.+\", 42]\n"},
+			{"roots_string", "name = \"p\"\n[[lean_lib]]\nname = \"L\"\nroots = \"L\"\n"},
+			{"roots_bad_elem", "name = \"p\"\n[[lean_lib]]\nname = \"L\"\nroots = [123]\n"},
+			{"defaultTargets_string", "name = \"p\"\ndefaultTargets = \"L\"\n"},
+			{"defaultTargets_bad_elem", "name = \"p\"\ndefaultTargets = [123]\n"},
+			{"leanOptions_bad_pair_len", "name = \"p\"\nleanOptions = [[\"a\"]]\n"},
+			{"leanOptions_bad_table_missing", "name = \"p\"\nleanOptions = [{ name = \"a\" }]\n"},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				proj := t.TempDir()
+				if err := os.WriteFile(filepath.Join(proj, "lakefile.toml"), []byte(tc.src), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := LoadDeclarative(proj); err == nil {
+					t.Fatalf("%s: expected error, got nil", tc.name)
+				}
+			})
+		}
+	})
+}
+
+func TestDeclarativeGuillemetTargetRoot(t *testing.T) {
+	proj := t.TempDir()
+	src := `import Lake
+open Lake DSL
+package demo
+lean_lib ` + "\u00abFoo.Bar\u00bb" + `
+lean_exe ` + "\u00abBaz.Qux\u00bb" + `
+lean_lib Plain.Two
+`
+	if err := os.WriteFile(filepath.Join(proj, "lakefile.lean"), []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadDeclarative(proj)
+	if err != nil {
+		t.Fatalf("LoadDeclarative: %v", err)
+	}
+	if len(cfg.Libs) != 3 {
+		t.Fatalf("Libs len = %d, want 3", len(cfg.Libs))
+	}
+	if !reflect.DeepEqual(cfg.Libs[0].Roots, []string{"\u00abFoo.Bar\u00bb"}) {
+		t.Fatalf("lib 0 Roots = %#v, want [«Foo.Bar»]", cfg.Libs[0].Roots)
+	}
+	if !reflect.DeepEqual(cfg.Libs[1].Roots, []string{"\u00abBaz.Qux\u00bb"}) {
+		t.Fatalf("exe 1 Roots = %#v, want [«Baz.Qux»]", cfg.Libs[1].Roots)
+	}
+	if !reflect.DeepEqual(cfg.Libs[2].Roots, []string{"Plain.Two"}) {
+		t.Fatalf("lib 2 Roots = %#v, want [Plain.Two]", cfg.Libs[2].Roots)
+	}
+}
