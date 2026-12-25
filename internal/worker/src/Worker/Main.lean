@@ -501,7 +501,7 @@ private def runCheckBody
               sorryCount := c'; sorryDecls := a'; sorrySeen := s'
             if sorryOwners.isEmpty && cmdHadSorryMsg && addedTop.isEmpty then
               sorryCount := sorryCount + 1
-            if !req.noCache && !parseHadErr && !bypassProofCache then
+            if !req.noCache && !parseHadErr && !bypassProofCache && !hasErrors && sorryOwners.isEmpty && !cmdHadSorryMsg then
               if let some rec ← buildTheoremCacheRecord?
                   ictx m.anchorByte m.clampedEnd m.preEnv m.postEnv addedTop addedFull sorryOwners
                   localModIdxs phase2Memo localAxiomOverlay axMemoRef cmdMsgs then

@@ -533,6 +533,96 @@ func TestRealLeanEndToEnd(t *testing.T) {
 		}
 	})
 
+	t.Run("no_stale_sorry_cache_after_fixing_private_helper", func(t *testing.T) {
+		brokenSrc := strings.Join([]string{
+			"def pre_anchor : Nat := 1",
+			"theorem first_ok : True := trivial",
+			"private theorem helper_err (n : Nat) : n + 0 = n := by unknown_tactic_typo",
+			"private theorem helper_sorry (n : Nat) : 0 + n = n := by sorry",
+			"theorem downstream_after_err (n : Nat) : n + 0 = n := by",
+			"  exact helper_err n",
+			"theorem downstream_after_sorry (n : Nat) : 0 + n = n := by",
+			"  exact helper_sorry n",
+			"theorem downstream_own_sorry : 1 = 1 := by sorry",
+			"",
+		}, "\n")
+		proj := makeRealLeanProject(t, "stale-sorry", map[string]string{
+			"Sample/Proofs.lean": brokenSrc,
+		})
+		cacheDir := filepath.Join(t.TempDir(), "cache")
+		cfg := abstract.Config{ProjectDir: abstract.DirPath(proj), CacheDir: abstract.DirPath(cacheDir)}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		// Run 1: broken private helper + sorry helper must fail and must NOT poison
+		// theorem cache for downstream theorems.
+		r1 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/Proofs.lean"},
+			DenySorry:       true,
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if r1.Passed || r1.Failure != nil {
+			t.Fatalf("expected broken helper run to fail verification cleanly, got %+v", r1)
+		}
+
+		// Run 2: fix the private helpers (leaving downstream_after_err and downstream_after_sorry
+		// texts untouched) and replace downstream_own_sorry with a clean proof.
+		fixedSrc := strings.Join([]string{
+			"def pre_anchor : Nat := 1",
+			"theorem first_ok : True := trivial",
+			"private theorem helper_err (n : Nat) : n + 0 = n := by omega",
+			"private theorem helper_sorry (n : Nat) : 0 + n = n := by omega",
+			"theorem downstream_after_err (n : Nat) : n + 0 = n := by",
+			"  exact helper_err n",
+			"theorem downstream_after_sorry (n : Nat) : 0 + n = n := by",
+			"  exact helper_sorry n",
+			"theorem downstream_own_sorry : 1 = 1 := rfl",
+			"",
+		}, "\n")
+		targetPath := filepath.Join(proj, "Sample", "Proofs.lean")
+		time.Sleep(15 * time.Millisecond)
+		if err := os.WriteFile(targetPath, []byte(fixedSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r2 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/Proofs.lean"},
+			DenySorry:       true,
+			FailOnWarning:   true,
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !r2.Passed || r2.Failure != nil {
+			t.Fatalf("fixed file must pass DenySorry+FailOnWarning without stale sorry cache: %+v", r2)
+		}
+		m2 := findModuleResult(t, r2, "Sample.Proofs")
+		for _, d := range m2.Diagnostics {
+			if d.IsSorry {
+				t.Fatalf("unexpected stale sorry diagnostic after fixing helper: %+v", d)
+			}
+		}
+		if m2.TheoremsReused < 1 {
+			t.Fatalf("expected clean theorem above broken helper to still reuse on run 2, got %+v", m2)
+		}
+
+		// Run 3: append another clean theorem to confirm the now-clean theorems ARE cached and reused.
+		time.Sleep(15 * time.Millisecond)
+		if err := os.WriteFile(targetPath, []byte(fixedSrc+"theorem extra_clean : 2 + 2 = 4 := rfl\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r3 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/Proofs.lean"},
+			DenySorry:       true,
+			FailOnWarning:   true,
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !r3.Passed || r3.Failure != nil {
+			t.Fatalf("run 3 failed: %+v", r3)
+		}
+		m3 := findModuleResult(t, r3, "Sample.Proofs")
+		if m3.TheoremsReused < 5 {
+			t.Fatalf("expected fixed clean theorems to be reused on run 3, got %+v", m3)
+		}
+	})
+
 	if live := countLiveWorkerProcesses(t, workerBin); live != 0 {
 		t.Fatalf("leaked %d lean-fast-worker processes at end of integration suite", live)
 	}
