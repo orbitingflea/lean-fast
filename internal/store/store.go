@@ -93,6 +93,9 @@ CREATE TABLE IF NOT EXISTS modules (
 CREATE INDEX IF NOT EXISTS idx_modules_lru
 	ON modules (last_used_unix, created_unix, key);
 
+CREATE INDEX IF NOT EXISTS idx_modules_rel_dir
+	ON modules (rel_dir, key);
+
 CREATE TABLE IF NOT EXISTS worktrees (
 	key TEXT PRIMARY KEY,
 	worktree_path TEXT NOT NULL,
@@ -537,7 +540,11 @@ func ensureSchemaV1(ctx context.Context, db *sql.DB, nowUnix int64) error {
 		}
 		// Still ensure idempotent presence of all tables/indexes/counter row only if any check is missing.
 		var cnt int
-		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('schema_meta', 'proofs', 'modules', 'worktrees', 'eviction_counters', 'file_stamps')`).Scan(&cnt); err == nil && cnt == 6 {
+		if err := db.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM sqlite_master
+			WHERE (type = 'table' AND name IN ('schema_meta', 'proofs', 'modules', 'worktrees', 'eviction_counters', 'file_stamps'))
+			   OR (type = 'index' AND name IN ('idx_proofs_lru', 'idx_modules_lru', 'idx_modules_rel_dir', 'idx_file_stamps_updated'))
+		`).Scan(&cnt); err == nil && cnt == 10 {
 			var counterRows int
 			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM eviction_counters WHERE id = 1`).Scan(&counterRows); err == nil && counterRows == 1 {
 				return nil

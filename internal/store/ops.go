@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -259,22 +260,44 @@ func relDirsOverlap(a, b string) bool {
 	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 
-// hasOverlappingModuleRef reports whether another modules row besides
-// excludeKey references relDir directly, as a nested descendant under relDir,
-// or as an ancestor containing relDir. Exact prefix comparison via substr
-// avoids LIKE wildcard ambiguity on module paths containing '%' or '_'.
-func hasOverlappingModuleRef(ctx context.Context, tx *sql.Tx, relDir, excludeKey string) (bool, error) {
-	var found int
-	err := tx.QueryRowContext(ctx, `
+func overlappingModuleRefQuery(relDir, excludeKey string) (string, []any) {
+	args := make([]any, 0, 4)
+	args = append(args, excludeKey, relDir)
+
+	var inList strings.Builder
+	inList.WriteString("?2")
+	for off := 0; off < len(relDir); {
+		idx := strings.IndexByte(relDir[off:], '/')
+		if idx < 0 {
+			break
+		}
+		pos := off + idx
+		args = append(args, relDir[:pos])
+		inList.WriteString(",?")
+		inList.WriteString(strconv.Itoa(len(args)))
+		off = pos + 1
+	}
+
+	query := `
 		SELECT 1 FROM modules
 		WHERE key != ?1
 		  AND (
-			rel_dir = ?2
-			OR substr(rel_dir, 1, length(?2) + 1) = ?2 || '/'
-			OR substr(?2, 1, length(rel_dir) + 1) = rel_dir || '/'
+			rel_dir IN (` + inList.String() + `)
+			OR (rel_dir >= ?2 || '/' AND rel_dir < ?2 || '0')
 		  )
-		LIMIT 1
-	`, excludeKey, relDir).Scan(&found)
+		LIMIT 1`
+	return query, args
+}
+
+// hasOverlappingModuleRef reports whether another modules row besides
+// excludeKey references relDir directly, as a nested descendant under relDir,
+// or as an ancestor containing relDir. Exact/ancestor IN lookups and a byte-order
+// prefix range [relDir+"/", relDir+"0") let SQLite use idx_modules_rel_dir
+// without LIKE wildcard ambiguity on '%' or '_'.
+func hasOverlappingModuleRef(ctx context.Context, tx *sql.Tx, relDir, excludeKey string) (bool, error) {
+	query, args := overlappingModuleRefQuery(relDir, excludeKey)
+	var found int
+	err := tx.QueryRowContext(ctx, query, args...).Scan(&found)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

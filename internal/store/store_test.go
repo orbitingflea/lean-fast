@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2258,4 +2259,211 @@ func TestOfflineReadOnlySnapshotAndDryRun(t *testing.T) {
 			t.Fatalf("expected context.Canceled, got %v", err)
 		}
 	})
+}
+
+func TestHasOverlappingModuleRefUsesIndexAndSemantics(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	// Verify query plan uses covering index idx_modules_rel_dir across depths.
+	for _, relDir := range []string{"pkg", "ab/foo", "a/b/c/d"} {
+		q, args := overlappingModuleRefQuery(relDir, "k-self")
+		rows, err := s.readDB.Query("EXPLAIN QUERY PLAN "+q, args...)
+		if err != nil {
+			t.Fatalf("EXPLAIN QUERY PLAN(%q): %v", relDir, err)
+		}
+		var details []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				_ = rows.Close()
+				t.Fatal(err)
+			}
+			details = append(details, detail)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			t.Fatal(err)
+		}
+		_ = rows.Close()
+		joined := strings.Join(details, "\n")
+		if !strings.Contains(joined, "USING COVERING INDEX idx_modules_rel_dir") {
+			t.Fatalf("plan for %q does not use covering index idx_modules_rel_dir:\n%s", relDir, joined)
+		}
+		if strings.Contains(joined, "SCAN modules") {
+			t.Fatalf("plan for %q performs full scan:\n%s", relDir, joined)
+		}
+	}
+
+	seed := [][2]string{
+		{"k-foo", "ab/foo"},
+		{"k-foobar", "ab/foobar"},
+		{"k-foo0", "ab/foo0"},
+		{"k-foo-bar", "ab/foo-bar"},
+		{"k-foo-dot", "ab/foo.bar"},
+		{"k-wild", "p%q/x_y"},
+		{"k-wild-sib", "p123q/xAy"},
+		{"k-tree-root", "tree/a"},
+		{"k-tree-mid", "tree/a/b"},
+		{"k-tree-leaf", "tree/a/b/c"},
+	}
+	for _, row := range seed {
+		if err := s.RegisterModule(ctx, row[0], row[1], 1024); err != nil {
+			t.Fatalf("RegisterModule(%q, %q): %v", row[0], row[1], err)
+		}
+	}
+
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cases := []struct {
+		name    string
+		relDir  string
+		exclude string
+		want    bool
+	}{
+		{"sibling_foobar_and_foo0_no_overlap", "ab/foo", "k-foo", false},
+		{"sibling_foobar_isolated", "ab/foobar", "k-foobar", false},
+		{"sibling_foo0_isolated", "ab/foo0", "k-foo0", false},
+		{"sibling_dash_isolated", "ab/foo-bar", "k-foo-bar", false},
+		{"sibling_dot_isolated", "ab/foo.bar", "k-foo-dot", false},
+		{"exact_other_key", "ab/foo", "k-other", true},
+		{"descendant_of_existing", "ab/foo/sub", "k-other", true},
+		{"ancestor_of_existing", "ab", "k-other", true},
+		{"wildcard_no_false_match", "p%q/x_y", "k-wild", false},
+		{"wildcard_sibling_no_false_match", "p123q/xAy", "k-wild-sib", false},
+		{"wildcard_descendant_match", "p%q/x_y/sub", "k-other", true},
+		{"wildcard_ancestor_match", "p%q", "k-other", true},
+		{"tree_root_has_descendants", "tree/a", "k-tree-root", true},
+		{"tree_mid_has_neighbors", "tree/a/b", "k-tree-mid", true},
+		{"tree_leaf_has_ancestors", "tree/a/b/c", "k-tree-leaf", true},
+		{"unrelated_miss", "zz/none", "k-other", false},
+	}
+	for _, tc := range cases {
+		got, err := hasOverlappingModuleRef(ctx, tx, tc.relDir, tc.exclude)
+		if err != nil {
+			t.Fatalf("%s: err = %v", tc.name, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: hasOverlappingModuleRef(%q, %q) = %v, want %v", tc.name, tc.relDir, tc.exclude, got, tc.want)
+		}
+	}
+}
+
+func TestOpenAddsModulesRelDirIndexToExistingV1DB(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock(5_000_000)
+	dir := t.TempDir()
+
+	s, err := Open(dir, WithNow(clk.Now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RegisterModule(ctx, "k1", "ab/mod1", 4096); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.writeDB.Exec(`UPDATE eviction_counters SET evicted_total = 7, evicted_under_24h = 2 WHERE id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.writeDB.Exec(`DROP INDEX idx_modules_rel_dir`); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+
+	// Reopening a pre-existing schema v1 DB without idx_modules_rel_dir must
+	// create the index idempotently without bumping schema_version or losing state.
+	clk.Advance(time.Hour)
+	s2, err := Open(dir, WithNow(clk.Now))
+	if err != nil {
+		t.Fatalf("reopen v1 DB: %v", err)
+	}
+	defer func() { _ = s2.Close() }()
+
+	var idxCount int
+	if err := s2.readDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_modules_rel_dir'`).Scan(&idxCount); err != nil {
+		t.Fatal(err)
+	}
+	if idxCount != 1 {
+		t.Fatalf("idx_modules_rel_dir count = %d, want 1", idxCount)
+	}
+	var ver int
+	var updatedUnix int64
+	if err := s2.readDB.QueryRow(`SELECT version, updated_unix FROM schema_meta WHERE id = 1`).Scan(&ver, &updatedUnix); err != nil {
+		t.Fatal(err)
+	}
+	if ver != SchemaVersion || updatedUnix != 5_000_000 {
+		t.Fatalf("schema_meta = (v%d, %d), want (v%d, 5000000)", ver, updatedUnix, SchemaVersion)
+	}
+	st, err := s2.Stats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.CachedModules != 1 || st.EvictedTotal != 7 || st.EvictedUnder24h != 2 {
+		t.Fatalf("unexpected stats after v1 index migration: %+v", st)
+	}
+}
+
+func TestCollapseNestedPaths(t *testing.T) {
+	cases := []struct {
+		name string
+		in   []string
+		want []string
+	}{
+		{
+			name: "empty_and_blanks",
+			in:   []string{"", ""},
+			want: []string{},
+		},
+		{
+			name: "dedup_and_nested_trees",
+			in: []string{
+				"/cache/a/b/c",
+				"/cache/a/b",
+				"/cache/a/b/",
+				"/cache/a/./b",
+				"/cache/a/b/d/e",
+				"/cache/x/y",
+			},
+			want: []string{"/cache/a/b", "/cache/x/y"},
+		},
+		{
+			name: "sibling_prefix_collisions",
+			in: []string{
+				"/m/ab/foo/sub",
+				"/m/ab/foo",
+				"/m/ab/foobar",
+				"/m/ab/foo0",
+				"/m/ab/foo-bar",
+				"/m/ab/foo.bar",
+				"/m/ab/foo_bar",
+			},
+			want: []string{
+				"/m/ab/foo",
+				"/m/ab/foo0",
+				"/m/ab/foobar",
+				"/m/ab/foo-bar",
+				"/m/ab/foo.bar",
+				"/m/ab/foo_bar",
+			},
+		},
+		{
+			name: "relative_and_root_paths",
+			in:   []string{".", "a/b/c", "a/b", "a/bc", "/", "/x", "/x/y"},
+			want: []string{".", "/", "/x", "a/b", "a/bc"},
+		},
+	}
+	for _, tc := range cases {
+		got := collapseNestedPaths(tc.in)
+		if !slices.Equal(got, tc.want) {
+			t.Fatalf("%s: collapseNestedPaths(%v) = %v, want %v", tc.name, tc.in, got, tc.want)
+		}
+	}
 }

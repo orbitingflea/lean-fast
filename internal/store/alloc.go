@@ -107,17 +107,27 @@ func collapseNestedPaths(paths []string) []string {
 		}
 		return cleaned[i] < cleaned[j]
 	})
+	kept := make(map[string]struct{}, len(cleaned))
 	out := make([]string, 0, len(cleaned))
-	sep := string(filepath.Separator)
 	for _, p := range cleaned {
+		if _, dup := kept[p]; dup {
+			continue
+		}
 		covered := false
-		for _, prev := range out {
-			if p == prev || strings.HasPrefix(p, prev+sep) {
+		for off := 1; off < len(p); {
+			idx := strings.IndexByte(p[off:], filepath.Separator)
+			if idx < 0 {
+				break
+			}
+			pos := off + idx
+			if _, ok := kept[p[:pos]]; ok {
 				covered = true
 				break
 			}
+			off = pos + 1
 		}
 		if !covered {
+			kept[p] = struct{}{}
 			out = append(out, p)
 		}
 	}
