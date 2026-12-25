@@ -1,11 +1,16 @@
 package workspace
 
 import (
+	"encoding/json"
 	"fmt"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
+	"github.com/orbitingflea/lean-fast/internal/fsutil"
 	"github.com/orbitingflea/lean-fast/internal/leanlex"
 )
 
@@ -651,4 +656,314 @@ func TestNextRippleTargetsRandomizedEquivalence(t *testing.T) {
 				trial, gotFiles, gotMods, wantFiles, wantMods)
 		}
 	}
+}
+
+// buildSyntheticBaselinePlan levels a map of headers using levelModuleGraph so
+// TransitiveDeps and PrivateExportDeps match PlanCheck exactly.
+func buildSyntheticBaselinePlan(t *testing.T, overlayRoot string, headers map[string]ParsedHeader) (*ProjectLayout, *CheckPlan, map[string]bool, map[string]ResolvedModuleArtifact) {
+	t.Helper()
+	nodes := make(map[string]*PlannedModule, len(headers))
+	for mod, hdr := range headers {
+		seen := make(map[string]bool)
+		var localDeps []string
+		for _, imp := range hdr.Imports {
+			if _, ok := headers[imp.Module]; ok && !seen[imp.Module] {
+				seen[imp.Module] = true
+				localDeps = append(localDeps, imp.Module)
+			}
+		}
+		nodes[mod] = &PlannedModule{
+			Module:      mod,
+			AbsFile:     "/ws/" + mod + ".lean",
+			Header:      hdr,
+			LocalDeps:   localDeps,
+			HasAnalysis: true,
+		}
+	}
+	levelNames, err := levelModuleGraph(nodes)
+	if err != nil {
+		t.Fatalf("levelModuleGraph: %v", err)
+	}
+	plan := &CheckPlan{
+		Layout: &ProjectLayout{OverlayRoot: OverlayDir(overlayRoot)},
+		Levels: make([][]PlannedModule, len(levelNames)),
+	}
+	okMods := make(map[string]bool, len(nodes))
+	resolved := make(map[string]ResolvedModuleArtifact, len(nodes))
+	for lv, names := range levelNames {
+		plan.Levels[lv] = make([]PlannedModule, 0, len(names))
+		for _, mod := range names {
+			pm := nodes[mod]
+			plan.Levels[lv] = append(plan.Levels[lv], *pm)
+			okMods[mod] = true
+			pub := "pub-" + mod
+			priv := pub
+			if pm.Header.IsModule {
+				priv = "priv-" + mod
+			}
+			resolved[mod] = ResolvedModuleArtifact{
+				Module:            mod,
+				IsModule:          pm.Header.IsModule,
+				OleanExportHash:   pub,
+				PrivateExportHash: priv,
+				AxiomDigest:       "ax-" + mod,
+			}
+		}
+	}
+	return plan.Layout, plan, okMods, resolved
+}
+
+func TestBaselineStoreMinimalFrontierAndCache(t *testing.T) {
+	t.Run("non_module_diamond_and_chain_records_only_direct_deps_and_ripples", func(t *testing.T) {
+		headers := map[string]ParsedHeader{
+			"A": {IsModule: false},
+			"B": {IsModule: false, Imports: []leanlex.ImportSpec{{Module: "A"}}},
+			"C": {IsModule: false, Imports: []leanlex.ImportSpec{{Module: "A"}}},
+			"D": {IsModule: false, Imports: []leanlex.ImportSpec{{Module: "B"}, {Module: "C"}}},
+			"E": {IsModule: false, Imports: []leanlex.ImportSpec{{Module: "D"}}},
+		}
+		ov := t.TempDir()
+		layout, plan, okMods, resolved := buildSyntheticBaselinePlan(t, ov, headers)
+		bs := NewBaselineStore()
+		bs.Update(layout, plan, okMods, resolved)
+
+		loaded := bs.Load(layout)
+		if got := loaded["E"].UpstreamExportHashes; !reflect.DeepEqual(got, map[string]string{"D": "pub-D"}) {
+			t.Fatalf("E UpstreamExportHashes = %v, want only direct dep D", got)
+		}
+		if got := loaded["E"].PrivateExportDeps; !reflect.DeepEqual(got, map[string]bool{"D": true}) {
+			t.Fatalf("E PrivateExportDeps = %v, want only direct dep D", got)
+		}
+		if got := loaded["D"].UpstreamExportHashes; !reflect.DeepEqual(got, map[string]string{"B": "pub-B", "C": "pub-C"}) {
+			t.Fatalf("D UpstreamExportHashes = %v, want {B, C}", got)
+		}
+
+		// Warm unchanged check of A must not ripple.
+		rd := buildTestRevDepsFromHeaders(headers, nil)
+		planA := &CheckPlan{Levels: [][]PlannedModule{{{Module: "A", AbsFile: "/ws/A.lean", IsTarget: true}}}}
+		_, mods0, err := NextRippleTargets(planA, loaded, map[string]ResolvedModuleArtifact{"A": resolved["A"]}, &rd, map[string]bool{})
+		if err != nil || len(mods0) != 0 {
+			t.Fatalf("unchanged A rippled %v (err=%v)", mods0, err)
+		}
+
+		// Editing A ripples the entire downstream diamond {B, C, D, E}.
+		editedA := resolved["A"]
+		editedA.OleanExportHash = "pub-A-v2"
+		editedA.PrivateExportHash = "pub-A-v2"
+		_, mods1, err := NextRippleTargets(planA, loaded, map[string]ResolvedModuleArtifact{"A": editedA}, &rd, map[string]bool{})
+		if err != nil || !reflect.DeepEqual(mods1, []string{"B", "C", "D", "E"}) {
+			t.Fatalf("edited A rippled %v (err=%v), want [B C D E]", mods1, err)
+		}
+
+		// Updating only A (--skip-revdeps) leaves B/C stale against A; next check of A still ripples {B, C, D, E}.
+		bs.Update(layout, planA, map[string]bool{"A": true}, map[string]ResolvedModuleArtifact{"A": editedA})
+		loadedAfterSkip := bs.Load(layout)
+		_, mods2, err := NextRippleTargets(planA, loadedAfterSkip, map[string]ResolvedModuleArtifact{"A": editedA}, &rd, map[string]bool{})
+		if err != nil || !reflect.DeepEqual(mods2, []string{"B", "C", "D", "E"}) {
+			t.Fatalf("stale-after-skip A rippled %v (err=%v), want [B C D E]", mods2, err)
+		}
+	})
+
+	t.Run("module_import_all_chain_records_only_direct_deps", func(t *testing.T) {
+		headers := map[string]ParsedHeader{
+			"A": {IsModule: true},
+			"B": {IsModule: true, Imports: []leanlex.ImportSpec{{Module: "A", ImportAll: true, IsExported: true}}},
+			"C": {IsModule: true, Imports: []leanlex.ImportSpec{{Module: "B", ImportAll: true, IsExported: true}}},
+		}
+		ov := t.TempDir()
+		layout, plan, okMods, resolved := buildSyntheticBaselinePlan(t, ov, headers)
+		bs := NewBaselineStore()
+		bs.Update(layout, plan, okMods, resolved)
+
+		loaded := bs.Load(layout)
+		if got := loaded["C"].UpstreamExportHashes; !reflect.DeepEqual(got, map[string]string{"B": "priv-B"}) {
+			t.Fatalf("C UpstreamExportHashes = %v, want {B: priv-B}", got)
+		}
+		if got := loaded["C"].PrivateExportDeps; !reflect.DeepEqual(got, map[string]bool{"B": true}) {
+			t.Fatalf("C PrivateExportDeps = %v, want {B: true}", got)
+		}
+
+		// Private-only change on A ripples both B and C.
+		rd := buildTestRevDepsFromHeaders(headers, nil)
+		planA := &CheckPlan{Levels: [][]PlannedModule{{{Module: "A", AbsFile: "/ws/A.lean", IsTarget: true}}}}
+		editedA := resolved["A"]
+		editedA.PrivateExportHash = "priv-A-v2"
+		_, mods, err := NextRippleTargets(planA, loaded, map[string]ResolvedModuleArtifact{"A": editedA}, &rd, map[string]bool{})
+		if err != nil || !reflect.DeepEqual(mods, []string{"B", "C"}) {
+			t.Fatalf("private edit on A rippled %v (err=%v), want [B C]", mods, err)
+		}
+	})
+
+	t.Run("mixed_module_non_module_preserves_uncovered_private_deps", func(t *testing.T) {
+		// Case 1: A (module) <- public import - B (module) <- import - C (non-module).
+		// B does not observe A's private export, so C must keep A in its baseline.
+		// Case 2: P (non-module) <- private/meta import - M (module) <- import - U (non-module) <- import - V (non-module).
+		// M has a non-exported import of P, so U's OleanExportHash may not hash P; both U and V must keep P.
+		headers := map[string]ParsedHeader{
+			"A": {IsModule: true},
+			"B": {IsModule: true, Imports: []leanlex.ImportSpec{{Module: "A", IsExported: true}}},
+			"C": {IsModule: false, Imports: []leanlex.ImportSpec{{Module: "B"}}},
+
+			"P": {IsModule: false},
+			"M": {IsModule: true, Imports: []leanlex.ImportSpec{{Module: "P", IsExported: false, IsMeta: true}}},
+			"U": {IsModule: false, Imports: []leanlex.ImportSpec{{Module: "M"}}},
+			"V": {IsModule: false, Imports: []leanlex.ImportSpec{{Module: "U"}}},
+		}
+		ov := t.TempDir()
+		layout, plan, okMods, resolved := buildSyntheticBaselinePlan(t, ov, headers)
+		bs := NewBaselineStore()
+		bs.Update(layout, plan, okMods, resolved)
+
+		loaded := bs.Load(layout)
+		if got := loaded["C"].UpstreamExportHashes; !reflect.DeepEqual(got, map[string]string{"A": "priv-A", "B": "priv-B"}) {
+			t.Fatalf("C UpstreamExportHashes = %v, want {A: priv-A, B: priv-B}", got)
+		}
+		if !loaded["C"].PrivateExportDeps["A"] || !loaded["C"].PrivateExportDeps["B"] {
+			t.Fatalf("C PrivateExportDeps = %v, want A and B", loaded["C"].PrivateExportDeps)
+		}
+		if got := loaded["V"].UpstreamExportHashes; got["P"] != "pub-P" || got["U"] != "pub-U" {
+			t.Fatalf("V UpstreamExportHashes = %v, want P and U preserved across private module import", got)
+		}
+
+		// After A's private hash changes under --skip-revdeps, next check of A still detects C is stale!
+		rd := buildTestRevDepsFromHeaders(headers, nil)
+		planA := &CheckPlan{Levels: [][]PlannedModule{{{Module: "A", AbsFile: "/ws/A.lean", IsTarget: true}}}}
+		editedA := resolved["A"]
+		editedA.PrivateExportHash = "priv-A-v2"
+		bs.Update(layout, planA, map[string]bool{"A": true}, map[string]ResolvedModuleArtifact{"A": editedA})
+		loaded2 := bs.Load(layout)
+		_, mods, err := NextRippleTargets(planA, loaded2, map[string]ResolvedModuleArtifact{"A": editedA}, &rd, map[string]bool{})
+		if err != nil || !reflect.DeepEqual(mods, []string{"C"}) {
+			t.Fatalf("stale mixed private dep rippled %v (err=%v), want [C]", mods, err)
+		}
+	})
+
+	t.Run("noop_update_skips_write_and_external_write_invalidates_cache", func(t *testing.T) {
+		headers := map[string]ParsedHeader{
+			"A": {IsModule: false},
+			"B": {IsModule: false, Imports: []leanlex.ImportSpec{{Module: "A"}}},
+		}
+		ov := t.TempDir()
+		layout, plan, okMods, resolved := buildSyntheticBaselinePlan(t, ov, headers)
+		bs := NewBaselineStore()
+		bs.Update(layout, plan, okMods, resolved)
+
+		p := filepath.Join(ov, "last_hashes.json")
+		past := time.Now().Add(-5 * time.Second)
+		if err := os.Chtimes(p, past, past); err != nil {
+			t.Fatalf("chtimes: %v", err)
+		}
+		beforeSt, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("stat before: %v", err)
+		}
+
+		// Load then identical Update must not rewrite last_hashes.json or mutate preBaseline.
+		pre := bs.Load(layout)
+		bs.Update(layout, plan, okMods, resolved)
+		afterSt, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("stat after: %v", err)
+		}
+		if !afterSt.ModTime().Equal(beforeSt.ModTime()) {
+			t.Fatalf("expected no-op Update to skip writing last_hashes.json (mtime changed %v -> %v)", beforeSt.ModTime(), afterSt.ModTime())
+		}
+
+		// Simulate a concurrent process adding Other.Mod on disk.
+		onDisk := bs.readFile(ov)
+		onDisk["Other.Mod"] = ModuleBaseline{OleanExportHash: "pub-other"}
+		if err := fsutil.WriteJSONAtomic(p, onDisk); err != nil {
+			t.Fatalf("external write: %v", err)
+		}
+
+		// Update B with a new hash; must reload external Other.Mod and leave pre untouched.
+		resolved2 := map[string]ResolvedModuleArtifact{
+			"A": resolved["A"],
+			"B": {Module: "B", OleanExportHash: "pub-B-v2", PrivateExportHash: "pub-B-v2", AxiomDigest: "ax-B"},
+		}
+		bs.Update(layout, plan, map[string]bool{"B": true}, resolved2)
+		if pre["B"].OleanExportHash != "pub-B" {
+			t.Fatalf("Update mutated previously loaded preBaseline map: got %q, want pub-B", pre["B"].OleanExportHash)
+		}
+		merged := bs.Load(layout)
+		if merged["Other.Mod"].OleanExportHash != "pub-other" {
+			t.Fatalf("Update clobbered concurrent external entry: %+v", merged["Other.Mod"])
+		}
+		if merged["B"].OleanExportHash != "pub-B-v2" {
+			t.Fatalf("Update did not persist new B hash: %+v", merged["B"])
+		}
+	})
+
+	t.Run("legacy_bloated_baseline_is_compacted_and_deep_chain_stays_linear", func(t *testing.T) {
+		const n = 500
+		headers := make(map[string]ParsedHeader, n)
+		for i := 0; i < n; i++ {
+			mod := fmt.Sprintf("Demo.M%04d", i)
+			var imps []leanlex.ImportSpec
+			if i >= 1 {
+				imps = append(imps, leanlex.ImportSpec{Module: fmt.Sprintf("Demo.M%04d", i-1)})
+			}
+			if i >= 2 {
+				imps = append(imps, leanlex.ImportSpec{Module: fmt.Sprintf("Demo.M%04d", i-2)})
+			}
+			headers[mod] = ParsedHeader{IsModule: false, Imports: imps}
+		}
+		ov := t.TempDir()
+		layout, plan, okMods, resolved := buildSyntheticBaselinePlan(t, ov, headers)
+
+		// Seed a legacy bloated entry for the last module.
+		legacy := map[string]ModuleBaseline{
+			"Demo.M0499": {
+				OleanExportHash:      "pub-Demo.M0499",
+				PrivateExportHash:    "pub-Demo.M0499",
+				AxiomDigest:          "ax-Demo.M0499",
+				PrivateExportDeps:    map[string]bool{"Demo.M0000": true, "Demo.M0498": true, "Demo.M0497": true},
+				UpstreamExportHashes: map[string]string{"Demo.M0000": "pub-Demo.M0000", "Demo.M0498": "pub-Demo.M0498", "Demo.M0497": "pub-Demo.M0497"},
+			},
+		}
+		rawLegacy, _ := json.Marshal(legacy)
+		if err := os.WriteFile(filepath.Join(ov, "last_hashes.json"), rawLegacy, 0o644); err != nil {
+			t.Fatalf("write legacy: %v", err)
+		}
+
+		bs := NewBaselineStore()
+		bs.Update(layout, plan, okMods, resolved)
+		st, err := os.Stat(filepath.Join(ov, "last_hashes.json"))
+		if err != nil {
+			t.Fatalf("stat compacted: %v", err)
+		}
+		if st.Size() > 512*1024 {
+			t.Fatalf("expected 500-module last_hashes.json <= 512 KiB, got %d bytes", st.Size())
+		}
+		loaded := bs.Load(layout)
+		if len(loaded["Demo.M0499"].UpstreamExportHashes) != 2 {
+			t.Fatalf("expected legacy bloated entry to compact to 2 direct deps, got %d", len(loaded["Demo.M0499"].UpstreamExportHashes))
+		}
+	})
+
+	t.Run("synthetic_partial_plan_retains_private_deps_safely", func(t *testing.T) {
+		ov := t.TempDir()
+		layout := &ProjectLayout{OverlayRoot: OverlayDir(ov)}
+		plan := &CheckPlan{
+			Layout: layout,
+			Levels: [][]PlannedModule{{
+				{
+					Module:            "Synth.Leaf",
+					Header:            ParsedHeader{IsModule: false},
+					PrivateExportDeps: map[string]bool{"Synth.Root": true},
+					HasAnalysis:       true,
+				},
+			}},
+		}
+		resolved := map[string]ResolvedModuleArtifact{
+			"Synth.Root": {Module: "Synth.Root", OleanExportHash: "pub-root", PrivateExportHash: "priv-root"},
+			"Synth.Leaf": {Module: "Synth.Leaf", OleanExportHash: "pub-leaf", PrivateExportHash: "pub-leaf", AxiomDigest: "ax-leaf"},
+		}
+		bs := NewBaselineStore()
+		bs.Update(layout, plan, map[string]bool{"Synth.Leaf": true}, resolved)
+		loaded := bs.Load(layout)
+		if got := loaded["Synth.Leaf"].UpstreamExportHashes; !reflect.DeepEqual(got, map[string]string{"Synth.Root": "priv-root"}) {
+			t.Fatalf("synthetic partial plan lost private dep: %v", got)
+		}
+	})
 }
