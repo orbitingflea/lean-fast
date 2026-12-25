@@ -3,6 +3,7 @@ package toml
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -18,6 +19,7 @@ func ParseMap(data []byte) (map[string]any, error) {
 	b := bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 	p := &parser{src: b}
 	root := make(map[string]any)
+	explicitTables := make(map[string]bool)
 	cur := root
 
 	for {
@@ -52,12 +54,19 @@ func ParseMap(data []byte) (map[string]any, error) {
 					return nil, p.errf("expected ']' closing table")
 				}
 				p.pos++
-				cur, err = ensureTableTarget(root, keys)
+				var path string
+				cur, path, err = ensureTableTarget(root, keys)
 				if err != nil {
 					return nil, err
 				}
+				if explicitTables[path] {
+					return nil, p.errf("duplicate table %v", keys)
+				}
+				explicitTables[path] = true
 			}
-			p.consumeLineRemainder()
+			if err := p.consumeLineRemainder(); err != nil {
+				return nil, err
+			}
 			continue
 		}
 
@@ -78,14 +87,19 @@ func ParseMap(data []byte) (map[string]any, error) {
 		if err := assignDottedKey(cur, keys, val); err != nil {
 			return nil, err
 		}
-		p.consumeLineRemainder()
+		if err := p.consumeLineRemainder(); err != nil {
+			return nil, err
+		}
 	}
 	return root, nil
 }
 
-func ensureTableTarget(root map[string]any, keys []string) (map[string]any, error) {
+func ensureTableTarget(root map[string]any, keys []string) (map[string]any, string, error) {
 	cur := root
+	var path strings.Builder
 	for _, k := range keys {
+		path.WriteByte(0)
+		path.WriteString(k)
 		existing, ok := cur[k]
 		if !ok {
 			next := make(map[string]any)
@@ -98,22 +112,24 @@ func ensureTableTarget(root map[string]any, keys []string) (map[string]any, erro
 			cur = tv
 		case []any:
 			if len(tv) == 0 {
-				return nil, fmt.Errorf("empty array table %q", k)
+				return nil, "", fmt.Errorf("empty array table %q", k)
 			}
 			last, ok := tv[len(tv)-1].(map[string]any)
 			if !ok {
-				return nil, fmt.Errorf("non-table element in %q", k)
+				return nil, "", fmt.Errorf("non-table element in %q", k)
 			}
+			path.WriteByte(1)
+			path.WriteString(strconv.Itoa(len(tv) - 1))
 			cur = last
 		default:
-			return nil, fmt.Errorf("key %q conflicts with scalar", k)
+			return nil, "", fmt.Errorf("key %q conflicts with scalar", k)
 		}
 	}
-	return cur, nil
+	return cur, path.String(), nil
 }
 
 func ensureArrayTableTarget(root map[string]any, keys []string) (map[string]any, error) {
-	parent, err := ensureTableTarget(root, keys[:len(keys)-1])
+	parent, _, err := ensureTableTarget(root, keys[:len(keys)-1])
 	if err != nil {
 		return nil, err
 	}
@@ -132,11 +148,15 @@ func ensureArrayTableTarget(root map[string]any, keys []string) (map[string]any,
 }
 
 func assignDottedKey(dst map[string]any, keys []string, val any) error {
-	sub, err := ensureTableTarget(dst, keys[:len(keys)-1])
+	sub, _, err := ensureTableTarget(dst, keys[:len(keys)-1])
 	if err != nil {
 		return err
 	}
-	sub[keys[len(keys)-1]] = val
+	last := keys[len(keys)-1]
+	if _, exists := sub[last]; exists {
+		return fmt.Errorf("duplicate key %q", last)
+	}
+	sub[last] = val
 	return nil
 }
 
@@ -170,16 +190,21 @@ func (p *parser) skipSpaceAndComments(allowNewline bool) {
 	}
 }
 
-func (p *parser) consumeLineRemainder() {
+func (p *parser) consumeLineRemainder() error {
 	p.skipInlineSpace()
 	if !p.eof() && p.src[p.pos] == '#' {
 		for !p.eof() && p.src[p.pos] != '\n' {
 			p.pos++
 		}
 	}
-	if !p.eof() && p.src[p.pos] == '\n' {
-		p.pos++
+	if p.eof() {
+		return nil
 	}
+	if p.src[p.pos] == '\n' {
+		p.pos++
+		return nil
+	}
+	return p.errf("unexpected trailing character %q", p.src[p.pos])
 }
 
 func (p *parser) parseKeyPath() ([]string, error) {
@@ -315,24 +340,112 @@ func (p *parser) parseValue() (any, error) {
 			p.pos++
 		}
 		tok := string(p.src[start:p.pos])
+		if tok == "" {
+			return nil, p.errf("missing value")
+		}
 		if tok == "true" {
 			return true, nil
 		}
 		if tok == "false" {
 			return false, nil
 		}
-		cleaned := strings.ReplaceAll(tok, "_", "")
-		if iv, err := strconv.ParseInt(cleaned, 0, 64); err == nil {
-			if iv >= 0 {
-				return uint64(iv), nil
-			}
-			return iv, nil
+		if v, ok := parseTOMLInt(tok); ok {
+			return v, nil
 		}
-		if fv, err := strconv.ParseFloat(cleaned, 64); err == nil {
+		if fv, ok := parseTOMLFloat(tok); ok {
 			return fv, nil
 		}
-		return tok, nil
+		return nil, p.errf("invalid value %q", tok)
 	}
+}
+
+func hasValidUnderscores(s string) bool {
+	if s == "" || s[0] == '_' || s[len(s)-1] == '_' {
+		return false
+	}
+	return !strings.Contains(s, "__")
+}
+
+func parseTOMLInt(tok string) (any, bool) {
+	if len(tok) >= 2 && tok[0] == '0' {
+		var base int
+		switch tok[1] {
+		case 'x':
+			base = 16
+		case 'o':
+			base = 8
+		case 'b':
+			base = 2
+		}
+		if base != 0 {
+			digits := tok[2:]
+			if !hasValidUnderscores(digits) {
+				return nil, false
+			}
+			u, err := strconv.ParseUint(strings.ReplaceAll(digits, "_", ""), base, 64)
+			if err != nil {
+				return nil, false
+			}
+			return u, true
+		}
+	}
+	neg := false
+	digits := tok
+	if digits != "" && (digits[0] == '+' || digits[0] == '-') {
+		neg = digits[0] == '-'
+		digits = digits[1:]
+	}
+	if !hasValidUnderscores(digits) {
+		return nil, false
+	}
+	if len(digits) > 1 && digits[0] == '0' {
+		return nil, false
+	}
+	cleaned := strings.ReplaceAll(digits, "_", "")
+	if neg {
+		iv, err := strconv.ParseInt("-"+cleaned, 10, 64)
+		if err != nil {
+			return nil, false
+		}
+		if iv >= 0 {
+			return uint64(iv), true
+		}
+		return iv, true
+	}
+	uv, err := strconv.ParseUint(cleaned, 10, 64)
+	if err != nil {
+		return nil, false
+	}
+	return uv, true
+}
+
+func parseTOMLFloat(tok string) (float64, bool) {
+	switch tok {
+	case "inf", "+inf":
+		return math.Inf(1), true
+	case "-inf":
+		return math.Inf(-1), true
+	case "nan", "+nan", "-nan":
+		return math.NaN(), true
+	}
+	if !strings.ContainsAny(tok, ".eE") {
+		return 0, false
+	}
+	rest := tok
+	if rest != "" && (rest[0] == '+' || rest[0] == '-') {
+		rest = rest[1:]
+	}
+	if !hasValidUnderscores(rest) || strings.HasPrefix(rest, "0x") || strings.HasPrefix(rest, "0X") {
+		return 0, false
+	}
+	if len(rest) > 1 && rest[0] == '0' && rest[1] >= '0' && rest[1] <= '9' {
+		return 0, false
+	}
+	fv, err := strconv.ParseFloat(strings.ReplaceAll(tok, "_", ""), 64)
+	if err != nil {
+		return 0, false
+	}
+	return fv, true
 }
 
 func (p *parser) parseBasicString() (string, error) {
