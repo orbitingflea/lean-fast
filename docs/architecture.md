@@ -1,3 +1,37 @@
+---
+type: Reference
+title: Architecture
+description: Lean 4 constraints, package layout, on-disk cache layout, transitive .olean hashing, modular worker protocol, host limits, and memgated queue coordination in lean-fast.
+tags: [lean-fast, architecture, cache, worker, memgate]
+status: stable
+generated: { by: antigravity/gemini-4-neon, at: 2026-12-25T08:40:00Z }
+sources:
+  - id: abstract-contract
+    resource: ../abstract/leanfast.go
+    title: Public Go interface contract and HostLimits struct
+  - id: worker-elab
+    resource: ../internal/worker/src/Worker/Elab.lean
+    title: Worker snapshot handling (snap? := none, Command.State.snapshotTasks, lines 67-70)
+  - id: worker-main
+    resource: ../internal/worker/src/Worker/Main.lean
+    title: One-shot worker lifecycle and .olean mmap constraint (lines 886-887)
+  - id: lean4-module-cpp
+    resource: https://github.com/leanprover/lean4/blob/33d75f63a2f8574414ef1960563242930c45438f/src/library/module.cpp
+    title: Lean 4 .olean hashed base_addr mmap derivation and clash fallback
+  - id: worker-hashing
+    resource: ../internal/worker/src/Worker/Hashing.lean
+    title: Theorem stub hashing and invalidation (lines 354-356)
+  - id: check-tests
+    resource: ../internal/check/integration_test.go
+    title: Stub invalidation and no-pollution tests (lines 252, 417, 465; see also export_test.go:904)
+  - id: olean-imports
+    resource: ../internal/workspace/olean_imports.go
+    title: Transitive .olean v2 header import parsing and readOleanImportsWithCache (line 73)
+  - id: tickets-limits
+    resource: ../internal/tickets/limits.go
+    title: HostConfig (including dynamic_ram_multiplier) and host.json precedence over env vars (lines 43-91)
+---
+
 # Architecture
 
 ## Motivation and Lean 4 constraints
@@ -9,9 +43,9 @@ established four structural constraints that shape `lean-fast`:
 
 1. Retaining incremental LSP snapshot trees keeps private anonymous RAM pinned.
    Running with `snap? := none` and draining `Command.State.snapshotTasks`
-   captures async proof diagnostics without retaining snapshot trees.
+   captures async proof diagnostics without retaining snapshot trees.[^worker-elab]
 2. Loading any `.olean` twice in one OS process collides on its hashed `mmap`
-   `base_addr` and triggers a large heap relocation fallback.
+   `base_addr` and triggers a large heap relocation fallback.[^worker-main][^lean4-module-cpp]
 3. Cached theorem stubbing must stay invariant under blank-line shifts above a
    theorem while invalidating on any referenced or transitive `def` body edit,
    theorem statement edit, physical-line docstring/comment/indentation edit
@@ -19,9 +53,9 @@ established four structural constraints that shape `lean-fast`:
    change on `:= rfl` theorems, section `variable` change, identifier
    shadowing, or `module` visibility change. Stub replay must relocate cached
    compiler and linter warnings and track kernel `sorryAx` dependencies even
-   when `warn.sorry` is suppressed.
+   when `warn.sorry` is suppressed.[^worker-hashing][^check-tests]
 4. Verification artifacts containing temporary theorem stubs must never enter
-   `<repo>/.lake/build` or mutate a shared dependency checkout.
+   `<repo>/.lake/build` or mutate a shared dependency checkout.[^check-tests]
 
 ## Architecture overview
 
@@ -37,7 +71,7 @@ hashing, and `lakefile.lean` evaluation fallback cannot be toggled off.
 ## Package layout
 
 The module forms a clean acyclic dependency graph rooted at
-[abstract/leanfast.go](../abstract/leanfast.go):
+[abstract/leanfast.go](../abstract/leanfast.go):[^abstract-contract]
 
 - `abstract` -- Public Go contract (`abstract/leanfast.go`), depending only on
   the Go standard library (`context` and `time`). Defines typed path aliases,
@@ -174,10 +208,10 @@ Per-module external environment digests (`ComputeModuleExternalEnvDigestWithCach
 decode Lean 4 `.olean` v2 binary headers directly in Go and hash only the
 transitive external import closure actually imported by each module, so
 unrelated external modules do not invalidate cached keys. `readOleanImports`
-reads headers directly from disk; the internal helper `readOleanImportsCached`
+reads headers directly from disk; the internal helper `readOleanImportsWithCache`
 memoizes decoded import lists keyed by `fsutil.StrictFileStamp` and optional
 persistent `OleanImportsCache` (backed by SQLite `file_stamps` in
-`internal/check`).
+`internal/check`).[^olean-imports]
 
 ## Modular Lean worker (`internal/worker`)
 
@@ -203,9 +237,11 @@ under a build lock inside `<cacheDir>/toolchains/<key>/`. Each one-shot worker:
 
 ## Host limits and queue coordination
 
-`HostLimits` is read from `<cacheDir>/host.json` (with env fallbacks
-`LEAN_FAST_CACHE_DISK_MIB`, `LEAN_FAST_TOTAL_RAM_MIB`, and
-`LEAN_FAST_MAX_CONCURRENT`):
+`HostConfig` is read from `<cacheDir>/host.json` (with env fallbacks
+`LEAN_FAST_CACHE_DISK_MIB`, `LEAN_FAST_TOTAL_RAM_MIB`,
+`LEAN_FAST_MAX_CONCURRENT`, and `LEAN_FAST_DYNAMIC_RAM_MULTIPLIER`; values set
+in `host.json` take precedence over environment variables).[^tickets-limits] The
+public `HostLimits` struct exposes the first three fields:[^abstract-contract]
 
 - `max_cache_disk_mib`: Global LRU eviction ceiling covering `cache.sqlite`,
   sidecars, and `modules/`. When `check` evicts entries last used within
@@ -217,6 +253,9 @@ under a build lock inside `<cacheDir>/toolchains/<key>/`. Each one-shot worker:
   instead of being silently clamped. For `exec`, `MaxRamMiB == 0` defaults to
   `max_total_ram_mib`, and requests above it also fail fast before waiting.
 - `max_concurrent_checks`: Upper bound on simultaneous `check` ticket holders.
+
+`HostConfig` additionally reads:[^tickets-limits]
+
 - `dynamic_ram_multiplier` (env fallback `LEAN_FAST_DYNAMIC_RAM_MULTIPLIER`,
   default `2.0`, `0` disables): On Linux (where the `RssAnon` watchdog enforces
   per-file caps), each uncached module claims
@@ -249,3 +288,12 @@ memory while leaving shared `.olean` page cache uncapped and enforcing private
 `memgate.slice` scope with `MEMRUN_JOB` exported so nested `memrun` calls run
 in place. When no explicit per-file or `exec` RAM cap is set, the default cap
 is 90% of `memgated`'s current `max_claim`.
+
+[^abstract-contract]: `abstract/leanfast.go`
+[^worker-elab]: `internal/worker/src/Worker/Elab.lean`
+[^worker-main]: `internal/worker/src/Worker/Main.lean`
+[^lean4-module-cpp]: Lean 4 `src/library/module.cpp`
+[^worker-hashing]: `internal/worker/src/Worker/Hashing.lean`
+[^check-tests]: `internal/check/integration_test.go` and `export_test.go`
+[^olean-imports]: `internal/workspace/olean_imports.go`
+[^tickets-limits]: `internal/tickets/limits.go`
