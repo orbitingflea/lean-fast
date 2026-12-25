@@ -11,7 +11,7 @@ sources:
     title: Public Go interface contract and HostLimits struct
   - id: worker-elab
     resource: ../internal/worker/src/Worker/Elab.lean
-    title: Worker snapshot handling (snap? := none, Command.State.snapshotTasks, lines 67-70)
+    title: Worker snapshot handling (snap? := none, lines 67-70), sorry tracking (line 591), and stub warning suppression (line 669)
   - id: worker-main
     resource: ../internal/worker/src/Worker/Main.lean
     title: One-shot worker lifecycle and .olean mmap constraint (lines 886-887)
@@ -20,10 +20,16 @@ sources:
     title: Lean 4 .olean hashed base_addr mmap derivation and clash fallback
   - id: worker-hashing
     resource: ../internal/worker/src/Worker/Hashing.lean
-    title: Theorem stub hashing and invalidation (lines 354-356)
+    title: Command span, scope fingerprint, identifier resolution, and implicit @[defeq] / := rfl hashing (lines 183-356)
+  - id: worker-proofcache
+    resource: ../internal/worker/src/Worker/ProofCache.lean
+    title: ProofCacheRecord (sorryDecls, diags) and computeProofCacheKeyHex (lines 102-214)
+  - id: workspace-baseline
+    resource: ../internal/workspace/baseline.go
+    title: NextRippleTargets export-hash and transitive axiom-inspector rippling (lines 308-433)
   - id: check-tests
     resource: ../internal/check/integration_test.go
-    title: Theorem reuse, proof-edit isolation, and no-pollution tests (lines 252, 417, 465; see also export_test.go:904)
+    title: Theorem reuse, reverse-dep ripple, and readonly worktree integration tests (lines 296, 418, 462; see also export_test.go:843)
   - id: olean-imports
     resource: ../internal/workspace/olean_imports.go
     title: Transitive .olean v2 header import parsing and readOleanImportsWithCache (line 73)
@@ -46,9 +52,18 @@ established four structural constraints that shape `lean-fast`:
    trees.[^worker-elab]
 2. Loading any `.olean` twice in one OS process collides on its hashed `mmap`
    `base_addr` and triggers a heap relocation fallback.[^worker-main][^lean4-module-cpp]
-3. Cached theorem stubbing hashes theorem statements, referenced definitions,
-   and implicit `@[defeq]` / `:= rfl` dependencies[^worker-hashing] so proof-only
-   edits reuse unchanged theorems without rippling to reverse dependencies.[^check-tests]
+3. Cached theorem stubbing keys each `LFPCv5` record on the theorem's raw
+   command span (including proof, comments, and indentation), scope
+   fingerprint (section `variable`s, `open` declarations, and options), file
+   automation digest (`@[simp]`, instances, and similar), identifier-resolution
+   hash, implicit `@[defeq]` / `:= rfl` marker, and toolchain and external
+   environment digests, while recording `sorryDecls` even when `warn.sorry` is
+   suppressed during stub replay.[^worker-hashing][^worker-proofcache][^worker-elab]
+   Proof-only edits that leave exported signatures and module `AxiomDigest`
+   unchanged reuse unchanged theorems without rippling to reverse dependencies;
+   when a proof edit alters `AxiomDigest` (for example introducing `sorry` or
+   a new axiom), `NextRippleTargets` promotes transitive reverse importers that
+   inspect axioms.[^workspace-baseline][^check-tests]
 4. Verification artifacts containing temporary theorem stubs must never enter
    `<repo>/.lake/build` or mutate a shared dependency checkout.[^check-tests]
 
@@ -289,6 +304,8 @@ is 90% of `memgated`'s current `max_claim`.
 [^worker-main]: `internal/worker/src/Worker/Main.lean`
 [^lean4-module-cpp]: Lean 4 `src/library/module.cpp`
 [^worker-hashing]: `internal/worker/src/Worker/Hashing.lean`
+[^worker-proofcache]: `internal/worker/src/Worker/ProofCache.lean`
+[^workspace-baseline]: `internal/workspace/baseline.go`
 [^check-tests]: `internal/check/integration_test.go` and `export_test.go`
 [^olean-imports]: `internal/workspace/olean_imports.go`
 [^tickets-limits]: `internal/tickets/limits.go`
