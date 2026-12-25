@@ -199,36 +199,43 @@ func TestClaimFIFOQueuedThenAdmitted(t *testing.T) {
 		t.Fatalf("first Claim: %+v", f)
 	}
 	type result struct {
+		name   string
 		lease  *memgate.Lease
 		waited time.Duration
 		f      *abstract.Failure
 	}
-	order := make(chan string, 2)
 	results := make(chan result, 2)
 	for i, name := range []string{"second", "third"} {
 		go func() {
-			l, w, f := c.Claim(context.Background(), 512*mib, 0, name)
-			order <- name
-			results <- result{l, w, f}
+			l, w, f := c.Claim(context.Background(), 600*mib, 0, name)
+			results <- result{name, l, w, f}
 		}()
 		memgatetest.WaitFor(t, 2*time.Second, name+" queued", func() bool { return d.Queued() == i+1 })
 	}
 	time.Sleep(50 * time.Millisecond)
-	if len(order) != 0 {
+	if len(results) != 0 {
 		t.Fatal("a queued claim was admitted while capacity was full")
 	}
 	_ = first.Release()
-	for range 2 {
-		<-order
-		r := <-results
-		if r.f != nil {
-			t.Fatalf("queued Claim: %+v", r.f)
-		}
-		if r.waited < 40*time.Millisecond {
-			t.Fatalf("queued claim waited only %s", r.waited)
-		}
-		defer r.lease.Release()
+	secondRes := <-results
+	if secondRes.f != nil {
+		t.Fatalf("second queued Claim: %+v", secondRes.f)
 	}
+	if secondRes.name != "second" {
+		t.Fatalf("first admitted queued claim = %q, want second (FIFO)", secondRes.name)
+	}
+	if secondRes.waited < 40*time.Millisecond {
+		t.Fatalf("second queued claim waited only %s", secondRes.waited)
+	}
+	_ = secondRes.lease.Release()
+	thirdRes := <-results
+	if thirdRes.f != nil {
+		t.Fatalf("third queued Claim: %+v", thirdRes.f)
+	}
+	if thirdRes.name != "third" {
+		t.Fatalf("second admitted queued claim = %q, want third (FIFO)", thirdRes.name)
+	}
+	defer thirdRes.lease.Release()
 }
 
 func TestClaimRefused(t *testing.T) {

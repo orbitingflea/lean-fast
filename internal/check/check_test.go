@@ -1179,7 +1179,8 @@ func TestFileRamExceededWatchdogAndSelfReported(t *testing.T) {
 			withWorkerBinary(bin),
 			withSampleInterval(10*time.Millisecond),
 			withMemSampleFn(func(pid, pgid int) int64 {
-				if _, err := os.Stat(pidFile); err != nil {
+				data, err := os.ReadFile(pidFile)
+				if err != nil || strings.TrimSpace(string(data)) == "" {
 					return 2 * mibBytes
 				}
 				return 16 * mibBytes

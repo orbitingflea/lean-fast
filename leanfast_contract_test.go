@@ -727,26 +727,7 @@ func TestCleanWaitsBehindActiveCheck(t *testing.T) {
 		t.Fatalf("noop Clean unexpectedly failed behind active lease: %+v", noop.Failure)
 	}
 
-	// Wait until Clean queues an exec-wait-* ticket, hold briefly, then release.
-	ticketsDir := filepath.Join(cacheDir, "tickets")
-	releaseDone := make(chan struct{})
-	go func() {
-		defer close(releaseDone)
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			if ents, err := os.ReadDir(ticketsDir); err == nil {
-				for _, e := range ents {
-					if strings.HasPrefix(e.Name(), "exec-wait-") {
-						time.Sleep(60 * time.Millisecond)
-						_ = lease.Release()
-						return
-					}
-				}
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		_ = lease.Release()
-	}()
+	releaseDone := releaseAfterQueuedTicket(filepath.Join(cacheDir, "tickets"), "exec-wait-", lease.Release)
 	start := time.Now()
 	okRes := leanfast.Clean(ctx, abstract.Config{
 		CacheDir:     abstract.DirPath(cacheDir),
@@ -871,26 +852,7 @@ func TestExecWaitsBehindActiveCheck(t *testing.T) {
 		t.Fatalf("QueueWait = %s, want >= 50ms", tmo.QueueWait)
 	}
 
-	// Wait until Exec queues an exec-wait-* ticket, hold briefly, then release.
-	ticketsDir := filepath.Join(cacheDir, "tickets")
-	releaseDone := make(chan struct{})
-	go func() {
-		defer close(releaseDone)
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			if ents, err := os.ReadDir(ticketsDir); err == nil {
-				for _, e := range ents {
-					if strings.HasPrefix(e.Name(), "exec-wait-") {
-						time.Sleep(60 * time.Millisecond)
-						_ = lease.Release()
-						return
-					}
-				}
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		_ = lease.Release()
-	}()
+	releaseDone := releaseAfterQueuedTicket(filepath.Join(cacheDir, "tickets"), "exec-wait-", lease.Release)
 	okRes := leanfast.Exec(ctx, abstract.Config{
 		ProjectDir:   abstract.DirPath(tmp),
 		CacheDir:     abstract.DirPath(cacheDir),
@@ -1058,4 +1020,26 @@ func TestCheckStatusCleanRealLeanLifecycle(t *testing.T) {
 		t.Fatalf("Status after live clean = (modules=%d proofs=%d), want (0, 0)",
 			stAfter.CachedModules, stAfter.CachedProofs)
 	}
+}
+
+func releaseAfterQueuedTicket(ticketsDir, prefix string, release func() error) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if ents, err := os.ReadDir(ticketsDir); err == nil {
+				for _, e := range ents {
+					if strings.HasPrefix(e.Name(), prefix) {
+						time.Sleep(60 * time.Millisecond)
+						_ = release()
+						return
+					}
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		_ = release()
+	}()
+	return done
 }

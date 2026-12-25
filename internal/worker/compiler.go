@@ -46,7 +46,7 @@ func ensureWorkerBinary(ctx context.Context, cacheRoot string, tc toolchain.Tool
 	if err != nil {
 		return "", fmt.Errorf("resolve cache root: %w", err)
 	}
-	key, err := workerBuildKey(tc)
+	key, err := workerBuildKey(tc, extraLeanFlags...)
 	if err != nil {
 		return "", err
 	}
@@ -159,12 +159,15 @@ func ensureWorkerBinary(ctx context.Context, cacheRoot string, tc toolchain.Tool
 	return binPath, nil
 }
 
-func workerBuildKey(tc toolchain.Toolchain) (string, error) {
+func workerBuildKey(tc toolchain.Toolchain, extraLeanFlags ...string) (string, error) {
 	h := sha256.New()
 	fsutil.WriteFramed(h, []byte("LFWBIN2"))
 	fsutil.WriteFramed(h, tc.Digest[:])
 	fsutil.WriteFramed(h, []byte(runtime.GOOS+"/"+runtime.GOARCH))
 	fsutil.WriteFramed(h, embeddedWorkerCSupport)
+	for _, flag := range extraLeanFlags {
+		fsutil.WriteFramed(h, []byte("FLAG:"+flag))
+	}
 
 	var paths []string
 	err := fs.WalkDir(embeddedWorkerFS, "src/Worker", func(p string, d fs.DirEntry, wErr error) error {

@@ -434,10 +434,13 @@ lean_exe ExeMore where
 		liveCfg := `import Lake
 open Lake DSL
 
-def dynMem : Array String := #["-M", "2048", "--threads", "4", "--timeout", "100000", "--tstack", "8192", "-s", "8192"]
+def dynMem : Array String := #["-M", "2048", "--threads", "4", "--timeout", "100000", "--tstack", "8192", "-s", "8192", "-Dpp.all=true"]
+def dynBT : BuildType := if 2 + 2 == 4 then .debug else .release
 
 package memlive where
+  buildType := dynBT
   moreLeanArgs := dynMem
+  leanOptions := #[⟨` + "`autoImplicit" + `, false⟩, ⟨` + "`maxHeartbeats" + `, 400000⟩, ⟨` + "`pp.tag" + `, "ok"⟩]
 
 lean_lib LibInherit where
   roots := #[]
@@ -445,6 +448,7 @@ lean_lib LibInherit where
 
 lean_lib LibOverride where
   moreLeanArgs := #["--memory=3072"]
+  leanOptions := #[⟨` + "`autoImplicit" + `, true⟩]
   roots := #[]
   globs := #[.andSubmodules ` + "`AndSub" + `, Glob.andSubmodules ` + "`AndSubAlt" + `, ` + "`AndMacro.*" + `, .one ` + "`Single" + `]
 `
@@ -483,6 +487,25 @@ lean_lib LibOverride where
 		}
 		if cfg.PkgMaxMemoryMB != 2048 || len(cfg.Libs) != 2 || cfg.Libs[0].MaxMemoryMB != 2048 || cfg.Libs[1].MaxMemoryMB != 3072 {
 			t.Fatalf("live eval memory mismatch: pkg=%d libs=%+v", cfg.PkgMaxMemoryMB, cfg.Libs)
+		}
+		if cfg.PkgBuildType != "debug" {
+			t.Fatalf("live eval PkgBuildType = %q, want debug", cfg.PkgBuildType)
+		}
+		wantPkgOpts := []LeanOption{
+			{Name: "autoImplicit", Value: false},
+			{Name: "maxHeartbeats", Value: int64(400000)},
+			{Name: "pp.tag", Value: "ok"},
+		}
+		if !reflect.DeepEqual(cfg.PkgLeanOpts, wantPkgOpts) {
+			t.Fatalf("PkgLeanOpts = %#v, want %#v", cfg.PkgLeanOpts, wantPkgOpts)
+		}
+		wantMoreOpts := []LeanOption{{Name: "pp.all", Value: true}}
+		if !reflect.DeepEqual(cfg.PkgMoreArgOpts, wantMoreOpts) {
+			t.Fatalf("PkgMoreArgOpts = %#v, want %#v", cfg.PkgMoreArgOpts, wantMoreOpts)
+		}
+		wantOverrideOpts := []LeanOption{{Name: "autoImplicit", Value: true}}
+		if !reflect.DeepEqual(cfg.Libs[1].LeanOpts, wantOverrideOpts) {
+			t.Fatalf("LibOverride LeanOpts = %#v, want %#v", cfg.Libs[1].LeanOpts, wantOverrideOpts)
 		}
 		wantInheritGlobs := []string{"SubOnly.+", "SubOnlyAlt.+", "SubMacro.+"}
 		wantOverrideGlobs := []string{"AndSub.*", "AndSubAlt.*", "AndMacro.*", "Single"}

@@ -467,7 +467,7 @@ exit 0
 		}
 	})
 
-	t.Run("WithDefaultMaxRamMiB passes exact MemoryMax and rejects overshoot", func(t *testing.T) {
+	t.Run("WithDefaultMaxRamMiB passes exact MemoryMax", func(t *testing.T) {
 		fakeBin, fakeRoot := newFakeSystemdEnv(t)
 		argvFile := filepath.Join(t.TempDir(), "argv.txt")
 		makeExecutable(t, filepath.Join(fakeBin, "systemd-run"), fmt.Sprintf(`#!/bin/sh
