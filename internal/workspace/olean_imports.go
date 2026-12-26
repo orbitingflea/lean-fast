@@ -665,7 +665,9 @@ type externalImportCache struct {
 	noCache       bool
 	mods          map[string]*externalModuleNode
 	ordered       []*externalModuleNode
+	orderedSorted int
 	visitBits     []uint64
+	visitedNodes  []*externalModuleNode
 	dfsStack      []*externalModuleNode
 	natLibs       map[string]externalNatLibsRecord
 	fullTree      map[string]externalFullTreeRecord
@@ -1007,20 +1009,23 @@ func (c *externalImportCache) computeDigest(tc Toolchain, seedModules []string, 
 	return sum, err
 }
 
-func (c *externalImportCache) insertOrderedNodes(newNodes []*externalModuleNode) {
-	if len(newNodes) == 0 {
+func (c *externalImportCache) ensureOrderedSorted() {
+	if c.orderedSorted >= len(c.ordered) {
 		return
 	}
-	slices.SortFunc(newNodes, func(a, b *externalModuleNode) int {
+	if c.orderedSorted == 0 {
+		slices.SortFunc(c.ordered, func(a, b *externalModuleNode) int {
+			return strings.Compare(a.name, b.name)
+		})
+		c.orderedSorted = len(c.ordered)
+		return
+	}
+	tail := c.ordered[c.orderedSorted:]
+	slices.SortFunc(tail, func(a, b *externalModuleNode) int {
 		return strings.Compare(a.name, b.name)
 	})
-	if len(c.ordered) == 0 {
-		c.ordered = newNodes
-		return
-	}
-	oldLen := len(c.ordered)
-	c.ordered = slices.Grow(c.ordered, len(newNodes))[:oldLen+len(newNodes)]
-	i, j, k := oldLen-1, len(newNodes)-1, len(c.ordered)-1
+	newNodes := append([]*externalModuleNode(nil), tail...)
+	i, j, k := c.orderedSorted-1, len(newNodes)-1, len(c.ordered)-1
 	for j >= 0 {
 		if i >= 0 && c.ordered[i].name > newNodes[j].name {
 			c.ordered[k] = c.ordered[i]
@@ -1031,23 +1036,16 @@ func (c *externalImportCache) insertOrderedNodes(newNodes []*externalModuleNode)
 		}
 		k--
 	}
+	c.orderedSorted = len(c.ordered)
 }
 
 func (c *externalImportCache) computeDigestWithMTime(tc Toolchain, seedModules []string, localMods map[string]bool) (Hash256, time.Time, error) {
 	cacheKey, cacheable := c.seedCacheKey(tc, seedModules, localMods)
-	localCollisionChecked := false
-	localCollision := false
-	if cacheable {
+	localCollision := c.hasLocalCollision(localMods)
+	if cacheable && !localCollision {
 		if res, hit := c.digestBySeeds[cacheKey]; hit {
-			localCollision = c.hasLocalCollision(localMods)
-			localCollisionChecked = true
-			if !localCollision {
-				return res.sum, res.maxMTime, nil
-			}
+			return res.sum, res.maxMTime, nil
 		}
-	}
-	if !localCollisionChecked {
-		localCollision = c.hasLocalCollision(localMods)
 	}
 	extDigestComputeCounter.Add(1)
 	out, maxMTime, stoppedByLocal, err := c.computeDigestUncached(tc, seedModules, localMods, localCollision)
@@ -1069,12 +1067,23 @@ func (c *externalImportCache) computeDigestUncached(
 	needWords := (len(c.mods) + 63) / 64
 	if cap(c.visitBits) < needWords {
 		c.visitBits = make([]uint64, needWords)
-	} else {
+	} else if len(c.visitBits) < needWords {
+		oldLen := len(c.visitBits)
 		c.visitBits = c.visitBits[:needWords]
-		clear(c.visitBits)
+		clear(c.visitBits[oldLen:])
 	}
 	visited := c.visitBits
-	visitedCount := 0
+	visitedNodes := c.visitedNodes[:0]
+	defer func() {
+		if len(visitedNodes) < len(c.visitBits) {
+			for _, n := range visitedNodes {
+				c.visitBits[n.id>>6] = 0
+			}
+		} else {
+			clear(c.visitBits)
+		}
+		c.visitedNodes = visitedNodes[:0]
+	}()
 
 	var usedDirsBuf [16]bool
 	var usedDirs []bool
@@ -1089,19 +1098,19 @@ func (c *externalImportCache) computeDigestUncached(
 	var queued map[string]bool
 	stoppedByLocal := false
 
-	markVisited := func(id int) bool {
-		word := id >> 6
-		mask := uint64(1) << (uint(id) & 63)
+	markVisited := func(n *externalModuleNode) bool {
+		word := n.id >> 6
+		mask := uint64(1) << (uint(n.id) & 63)
 		if visited[word]&mask != 0 {
 			return false
 		}
 		visited[word] |= mask
-		visitedCount++
+		visitedNodes = append(visitedNodes, n)
 		return true
 	}
 
 	visitCached := func(start *externalModuleNode) {
-		if !markVisited(start.id) {
+		if !markVisited(start) {
 			return
 		}
 		stack := append(c.dfsStack[:0], start)
@@ -1141,7 +1150,7 @@ func (c *externalImportCache) computeDigestUncached(
 						if allResolved {
 							deps = append(deps, dep)
 						}
-						if markVisited(dep.id) {
+						if markVisited(dep) {
 							stack = append(stack, dep)
 						}
 						continue
@@ -1168,13 +1177,13 @@ func (c *externalImportCache) computeDigestUncached(
 						stoppedByLocal = true
 						continue
 					}
-					if markVisited(dep.id) {
+					if markVisited(dep) {
 						stack = append(stack, dep)
 					}
 				}
 			} else {
 				for _, dep := range n.deps {
-					if markVisited(dep.id) {
+					if markVisited(dep) {
 						stack = append(stack, dep)
 					}
 				}
@@ -1204,8 +1213,36 @@ func (c *externalImportCache) computeDigestUncached(
 		queued[m] = true
 		queue = append(queue, m)
 	}
+
+	// Queue uncached seeds into wave 0 before expanding cached seeds so wave-0 seed
+	// errors precede wave-1 errors from previously hidden dependencies of cached seeds.
+	var cachedSeedsBuf [64]*externalModuleNode
+	cachedSeeds := cachedSeedsBuf[:0]
 	for _, s := range seedModules {
-		enqueue(s)
+		if s == "" {
+			continue
+		}
+		if localMods[s] {
+			stoppedByLocal = true
+			continue
+		}
+		if n := c.mods[s]; n != nil {
+			cachedSeeds = append(cachedSeeds, n)
+			continue
+		}
+		if !queued[s] {
+			if queued == nil {
+				queued = make(map[string]bool)
+			}
+			queued[s] = true
+			queue = append(queue, s)
+		}
+	}
+	if len(queue) == 0 {
+		for _, n := range cachedSeeds {
+			visitCached(n)
+		}
+		cachedSeeds = nil
 	}
 
 	recordEdges := func(status uint8, searchDirIdx int, imports []string, fallbackFull bool) {
@@ -1233,6 +1270,10 @@ func (c *externalImportCache) computeDigestUncached(
 	for len(queue) > 0 {
 		wave := queue
 		queue = nil
+		for _, n := range cachedSeeds {
+			visitCached(n)
+		}
+		cachedSeeds = nil
 		var waveLocs []pendingModule
 		var prefetchPaths []string
 		for _, mod := range wave {
@@ -1273,7 +1314,7 @@ func (c *externalImportCache) computeDigestUncached(
 			grown := make([]uint64, totalWords)
 			copy(grown, visited)
 			visited = grown
-		} else {
+		} else if len(visited) < totalWords {
 			oldLen := len(visited)
 			visited = visited[:totalWords]
 			clear(visited[oldLen:])
@@ -1281,7 +1322,6 @@ func (c *externalImportCache) computeDigestUncached(
 		c.visitBits = visited
 
 		nodeSlab := make([]externalModuleNode, len(pending))
-		newNodes := make([]*externalModuleNode, len(pending))
 		for i, pm := range pending {
 			var partSums []Hash256
 			var recMaxMTime time.Time
@@ -1309,19 +1349,35 @@ func (c *externalImportCache) computeDigestUncached(
 				fallbackFull: pm.fallbackFull,
 			}
 			c.mods[pm.mod] = n
-			newNodes[i] = n
+			c.ordered = append(c.ordered, n)
 			visited[id>>6] |= uint64(1) << (uint(id) & 63)
-			visitedCount++
+			visitedNodes = append(visitedNodes, n)
 		}
-		c.insertOrderedNodes(newNodes)
 	}
 
 	var maxMTime time.Time
 	h := sha256.New()
 	fsutil.WriteFramed(h, []byte("LFEXTMOD1"))
 	fsutil.WriteFramed(h, tc.Digest[:])
-	fsutil.WriteUint64(h, uint64(visitedCount))
-	if visitedCount > 0 {
+	fsutil.WriteUint64(h, uint64(len(visitedNodes)))
+	if len(visitedNodes) == 1 {
+		n := visitedNodes[0]
+		if n.status == 2 && n.maxMTime.After(maxMTime) {
+			maxMTime = n.maxMTime
+		}
+		_, _ = h.Write(n.frame)
+	} else if len(visitedNodes)*8 < len(c.ordered) {
+		slices.SortFunc(visitedNodes, func(a, b *externalModuleNode) int {
+			return strings.Compare(a.name, b.name)
+		})
+		for _, n := range visitedNodes {
+			if n.status == 2 && n.maxMTime.After(maxMTime) {
+				maxMTime = n.maxMTime
+			}
+			_, _ = h.Write(n.frame)
+		}
+	} else if len(visitedNodes) > 0 {
+		c.ensureOrderedSorted()
 		for _, n := range c.ordered {
 			if visited[n.id>>6]&(uint64(1)<<(uint(n.id)&63)) == 0 {
 				continue

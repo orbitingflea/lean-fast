@@ -169,13 +169,21 @@ func assertExternalCacheInvariants(t *testing.T, c *externalImportCache) {
 	if len(c.ordered) != len(c.mods) {
 		t.Fatalf("len(c.ordered)=%d != len(c.mods)=%d", len(c.ordered), len(c.mods))
 	}
+	if c.orderedSorted < 0 || c.orderedSorted > len(c.ordered) {
+		t.Fatalf("orderedSorted=%d out of range [0,%d]", c.orderedSorted, len(c.ordered))
+	}
+	for i, w := range c.visitBits {
+		if w != 0 {
+			t.Fatalf("c.visitBits[%d] = 0x%x after call, want 0", i, w)
+		}
+	}
 	seenIDs := make([]bool, len(c.mods))
 	for i, n := range c.ordered {
 		if n == nil {
 			t.Fatalf("c.ordered[%d] is nil", i)
 		}
-		if i > 0 && c.ordered[i-1].name >= n.name {
-			t.Fatalf("c.ordered not strictly sorted at %d: %q >= %q", i, c.ordered[i-1].name, n.name)
+		if i > 0 && i < c.orderedSorted && c.ordered[i-1].name >= n.name {
+			t.Fatalf("c.ordered prefix not strictly sorted at %d: %q >= %q", i, c.ordered[i-1].name, n.name)
 		}
 		if n.id < 0 || n.id >= len(c.mods) {
 			t.Fatalf("node %q id=%d out of range [0,%d)", n.name, n.id, len(c.mods))
@@ -605,6 +613,115 @@ func TestExternalImportBitmapErrorLeavesCacheCleanAndDeterministic(t *testing.T)
 		t.Fatalf("noCache touched persistent cache: hits=%d misses=%d stores=%d",
 			poison.digestHits, poison.digestMisses, poison.digestStores)
 	}
+
+	// Wave-0 seed error must precede a wave-1 error from a previously hidden dep of a cached seed.
+	writeSyntheticOlean(t, filepath.Join(pkgLib, "CachedRoot.olean"), []string{"HiddenBad"})
+	writeSyntheticOlean(t, filepath.Join(pkgLib, "HiddenBad.olean"), nil)
+	hiddenBadSrv := filepath.Join(pkgLib, "HiddenBad.olean.server")
+	writeTBFile(t, hiddenBadSrv, "hidden-bad-srv")
+	writeSyntheticOlean(t, filepath.Join(pkgLib, "LaterSeed.olean"), nil)
+	laterSeedSrv := filepath.Join(pkgLib, "LaterSeed.olean.server")
+	writeTBFile(t, laterSeedSrv, "later-seed-srv")
+	if err := os.Chmod(hiddenBadSrv, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(laterSeedSrv, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(hiddenBadSrv, 0o644)
+		_ = os.Chmod(laterSeedSrv, 0o644)
+	})
+	cWave := newExternalImportCache(tc, pkgDirs, nil, nil, false)
+	if _, _, err := cWave.computeDigestWithMTime(tc, []string{"CachedRoot"}, map[string]bool{"HiddenBad": true}); err != nil {
+		t.Fatalf("prime CachedRoot with HiddenBad shadowed: %v", err)
+	}
+	for iter := 0; iter < 5; iter++ {
+		_, _, err := cWave.computeDigestWithMTime(tc, []string{"CachedRoot", "LaterSeed"}, nil)
+		if err == nil || !strings.Contains(err.Error(), laterSeedSrv) {
+			t.Fatalf("iter %d: got err=%v, want wave-0 seed error %q before wave-1 %q", iter, err, laterSeedSrv, hiddenBadSrv)
+		}
+		assertExternalCacheInvariants(t, cWave)
+	}
+}
+
+func TestExternalImportBitmapSparseIndependentModulesAvoidFullScan(t *testing.T) {
+	tcID := mockTestToolchain(t)
+	ctx := context.Background()
+	proj := t.TempDir()
+	writeTBFile(t, filepath.Join(proj, "lean-toolchain"), tcID+"\n")
+	tc, err := toolchain.Resolve(ctx, proj, toolchain.ResolveOptions{})
+	if err != nil {
+		t.Fatalf("toolchain.Resolve: %v", err)
+	}
+
+	pkgLib := filepath.Join(t.TempDir(), "dep", ".lake", "build", "lib", "lean")
+	const nMods = 128
+	allSeeds := make([]string, nMods)
+	for i := 0; i < nMods; i++ {
+		mod := fmt.Sprintf("Indep.M%03d", i)
+		allSeeds[i] = mod
+		writeSyntheticOlean(t, filepath.Join(pkgLib, "Indep", fmt.Sprintf("M%03d.olean", i)), nil)
+	}
+	// Also add a few tiny 3-node independent chains to exercise the sparse sort path (1 < V, V*8 < M).
+	for i := 0; i < 4; i++ {
+		c0 := fmt.Sprintf("Tiny.C%d_0", i)
+		c1 := fmt.Sprintf("Tiny.C%d_1", i)
+		writeSyntheticOlean(t, filepath.Join(pkgLib, "Tiny", fmt.Sprintf("C%d_0.olean", i)), nil)
+		writeSyntheticOlean(t, filepath.Join(pkgLib, "Tiny", fmt.Sprintf("C%d_1.olean", i)), []string{c0})
+		writeSyntheticOlean(t, filepath.Join(pkgLib, "Tiny", fmt.Sprintf("C%d_2.olean", i)), []string{c1})
+	}
+	pkgDirs := []ReadOnlySearchDir{ReadOnlySearchDir(pkgLib)}
+
+	c := newExternalImportCache(tc, pkgDirs, nil, nil, false)
+	// Query each independent module one by one: sparse path must never sort all of c.ordered.
+	for i := 0; i < nMods; i++ {
+		gotD, gotMT, err := c.computeDigestWithMTime(tc, []string{allSeeds[i]}, nil)
+		if err != nil {
+			t.Fatalf("indep %d: %v", i, err)
+		}
+		if i%16 == 0 || i == nMods-1 {
+			wantD, wantMT := referenceComputeExternalDigestAndMTime(t, tc, pkgDirs, []string{allSeeds[i]}, nil)
+			if gotD != wantD || !gotMT.Equal(wantMT) {
+				t.Fatalf("indep %d got (%s, %v), want (%s, %v)", i, gotD.Hex(), gotMT, wantD.Hex(), wantMT)
+			}
+		}
+		assertExternalCacheInvariants(t, c)
+	}
+	if c.orderedSorted != 0 {
+		t.Fatalf("expected sparse single-module queries to avoid sorting c.ordered, got orderedSorted=%d", c.orderedSorted)
+	}
+
+	// Sparse multi-node closures (3 nodes out of >128) must also skip sorting c.ordered and match reference.
+	for i := 0; i < 4; i++ {
+		seed := fmt.Sprintf("Tiny.C%d_2", i)
+		gotD, gotMT, err := c.computeDigestWithMTime(tc, []string{seed}, nil)
+		if err != nil {
+			t.Fatalf("tiny %d: %v", i, err)
+		}
+		wantD, wantMT := referenceComputeExternalDigestAndMTime(t, tc, pkgDirs, []string{seed}, nil)
+		if gotD != wantD || !gotMT.Equal(wantMT) {
+			t.Fatalf("tiny %d got (%s, %v), want (%s, %v)", i, gotD.Hex(), gotMT, wantD.Hex(), wantMT)
+		}
+		assertExternalCacheInvariants(t, c)
+	}
+	if c.orderedSorted != 0 {
+		t.Fatalf("expected sparse 3-node queries to keep orderedSorted=0, got %d", c.orderedSorted)
+	}
+
+	// Now run a dense query covering all independent modules; c.ordered should sort once and match reference.
+	gotDense, gotDenseMT, err := c.computeDigestWithMTime(tc, allSeeds, nil)
+	if err != nil {
+		t.Fatalf("dense query: %v", err)
+	}
+	wantDense, wantDenseMT := referenceComputeExternalDigestAndMTime(t, tc, pkgDirs, allSeeds, nil)
+	if gotDense != wantDense || !gotDenseMT.Equal(wantDenseMT) {
+		t.Fatalf("dense got (%s, %v), want (%s, %v)", gotDense.Hex(), gotDenseMT, wantDense.Hex(), wantDenseMT)
+	}
+	if c.orderedSorted != len(c.ordered) {
+		t.Fatalf("dense query should sort c.ordered (%d != %d)", c.orderedSorted, len(c.ordered))
+	}
+	assertExternalCacheInvariants(t, c)
 }
 
 func TestExternalImportBitmapRealMathlibDifferential(t *testing.T) {
@@ -660,21 +777,38 @@ func TestExternalImportBitmapRealMathlibDifferential(t *testing.T) {
 		assertExternalCacheInvariants(t, c)
 	}
 
-	// Also verify shadowing a real Mathlib dependency on the populated cache.
-	shadowLocal := map[string]bool{"Mathlib.Data.Nat.Basic": true}
+	// Also verify shadowing an actual resolved dependency of Mathlib.Data.Real.Basic when present in the donor.
+	realNode := c.mods["Mathlib.Data.Real.Basic"]
+	if realNode == nil || realNode.status != 2 || len(realNode.imports) == 0 {
+		t.Skip("donor does not include Mathlib.Data.Real.Basic with decoded imports")
+	}
+	shadowTarget := ""
+	for _, imp := range realNode.imports {
+		if imp != "" && imp != "Init" && imp != "Mathlib.Data.Real.Basic" {
+			if dep := c.mods[imp]; dep != nil && dep.status == 2 {
+				shadowTarget = imp
+				break
+			}
+		}
+	}
+	if shadowTarget == "" {
+		t.Skip("no external dependency found under Mathlib.Data.Real.Basic to shadow")
+	}
+	shadowLocal := map[string]bool{shadowTarget: true}
 	gotShadow, gotShadowMT, err := c.computeDigestWithMTime(tc, []string{"Init", "Mathlib.Data.Real.Basic"}, shadowLocal)
 	if err != nil {
-		t.Fatalf("shadowed Mathlib: %v", err)
+		t.Fatalf("shadowed Mathlib (%s): %v", shadowTarget, err)
 	}
 	wantShadow, wantShadowMT := referenceComputeExternalDigestAndMTime(t, tc, pkgDirs, []string{"Init", "Mathlib.Data.Real.Basic"}, shadowLocal)
 	if gotShadow != wantShadow || !gotShadowMT.Equal(wantShadowMT) {
-		t.Fatalf("shadowed Mathlib got (%s, %v), want (%s, %v)", gotShadow.Hex(), gotShadowMT, wantShadow.Hex(), wantShadowMT)
+		t.Fatalf("shadowed Mathlib (%s) got (%s, %v), want (%s, %v)", shadowTarget, gotShadow.Hex(), gotShadowMT, wantShadow.Hex(), wantShadowMT)
 	}
-	if gotShadow == func() Hash256 {
-		d, _, _ := c.computeDigestWithMTime(tc, []string{"Init", "Mathlib.Data.Real.Basic"}, nil)
-		return d
-	}() {
-		t.Fatalf("expected shadowed Mathlib digest to differ from unshadowed digest")
+	unshadowed, _, err := c.computeDigestWithMTime(tc, []string{"Init", "Mathlib.Data.Real.Basic"}, nil)
+	if err != nil {
+		t.Fatalf("unshadowed Mathlib: %v", err)
+	}
+	if gotShadow == unshadowed {
+		t.Fatalf("expected shadowing %s to change Mathlib.Data.Real.Basic digest", shadowTarget)
 	}
 	assertExternalCacheInvariants(t, c)
 }
