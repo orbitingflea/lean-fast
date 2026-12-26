@@ -1077,8 +1077,11 @@ func TestScopeUnitValidationAndScopedBusEnv(t *testing.T) {
 		"DBUS_SESSION_BUS_ADDRESS": "",
 		"FOO":                      "bar",
 	}
-	child := buildChildEnv(ctlEnv, extra)
+	child := buildChildEnv(ctlEnv, extra, "/cache")
 	scopeEnv, setEnv := buildScopedBusEnv(child, ctlEnv)
+	if v, _ := lookupEnv(scopeEnv, ExecCacheEnvVar); v != "/cache" {
+		t.Fatalf("scopeEnv %s = %q, want /cache", ExecCacheEnvVar, v)
+	}
 	if v, ok := lookupEnv(scopeEnv, "XDG_RUNTIME_DIR"); !ok || v != "/run/user/1" {
 		t.Fatalf("scopeEnv XDG_RUNTIME_DIR = %q (%v), want /run/user/1", v, ok)
 	}
@@ -1090,7 +1093,7 @@ func TestScopeUnitValidationAndScopedBusEnv(t *testing.T) {
 	}
 
 	customBase := []string{"PATH=/usr/bin", "XDG_RUNTIME_DIR=/custom/base", "DBUS_SESSION_BUS_ADDRESS="}
-	baseChild := buildChildEnv(customBase, nil)
+	baseChild := buildChildEnv(customBase, nil, "")
 	_, baseSetEnv := buildScopedBusEnv(baseChild, ctlEnv)
 	if len(baseSetEnv) != 2 || baseSetEnv[0] != "XDG_RUNTIME_DIR=/custom/base" || baseSetEnv[1] != "DBUS_SESSION_BUS_ADDRESS=" {
 		t.Fatalf("baseSetEnv = %v, want baseEnv overrides forwarded", baseSetEnv)

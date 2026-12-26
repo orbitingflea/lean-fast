@@ -30,7 +30,8 @@ const (
 	// SentinelEnvVar is exported into every subprocess launched by Run so nested
 	// calls fail immediately with abstract.ErrRecursiveExec instead of
 	// deadlocking on the exclusive lock.
-	SentinelEnvVar = "LEAN_FAST_IN_EXEC"
+	SentinelEnvVar  = "LEAN_FAST_IN_EXEC"
+	ExecCacheEnvVar = "LEAN_FAST_EXEC_CACHE_DIR"
 
 	// defaultMaxCaptureBytes caps buffered Stdout and Stderr per stream when
 	// CaptureOutput is true so runaway output cannot exhaust caller RAM.
@@ -260,7 +261,7 @@ func Run(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest, opt
 		effectiveMaxRam = o.defaultMaxRamMiB
 	}
 
-	childEnv := buildChildEnv(o.baseEnv, req.ExtraEnv)
+	childEnv := buildChildEnv(o.baseEnv, req.ExtraEnv, cfg.CacheDir)
 	mergedPath, _ := lookupEnv(childEnv, "PATH")
 
 	resolvedCmd, code, err := resolveExecutable(req.Command, workDir, mergedPath)
@@ -713,13 +714,14 @@ func lookupEnv(env []string, key string) (string, bool) {
 	return val, found
 }
 
-func buildChildEnv(baseEnv []string, extra map[string]string) []string {
+func buildChildEnv(baseEnv []string, extra map[string]string, cacheDir abstract.DirPath) []string {
 	kv := envSliceToMap(baseEnv)
 	for k, v := range extra {
 		kv[k] = v
 	}
 	// Force recursion sentinel after ExtraEnv so callers cannot strip it.
 	kv[SentinelEnvVar] = "1"
+	kv[ExecCacheEnvVar] = string(cacheDir)
 	return formatSortedEnv(kv)
 }
 

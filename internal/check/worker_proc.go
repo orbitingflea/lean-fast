@@ -24,6 +24,7 @@ import (
 const (
 	gracefulExitWait = 300 * time.Millisecond
 	controlWriteWait = 100 * time.Millisecond
+	pipeDrainWait    = 100 * time.Millisecond
 	stderrTailLimit  = 16 * 1024
 )
 
@@ -257,7 +258,7 @@ func workerCommand(spec workerRunSpec, binPath string, proofRPC bool, stderr io.
 		}
 	}
 	cmd.Env = cmdEnv
-	cmd.Stdout = io.Discard
+	cmd.WaitDelay = pipeDrainWait
 	cmd.Stderr = stderr
 	return cmd
 }

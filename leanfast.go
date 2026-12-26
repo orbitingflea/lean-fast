@@ -47,6 +47,9 @@ func runCheck(ctx context.Context, cfg abstract.Config, req abstract.CheckReques
 	if ctx == nil {
 		return abstract.CheckResult{Failure: invalidInput("context must not be nil")}
 	}
+	if fail := rejectExecCache(cfg.CacheDir); fail != nil {
+		return abstract.CheckResult{Failure: fail}
+	}
 	return check.Check(ctx, cfg, req)
 }
 
@@ -62,13 +65,14 @@ func runExec(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest)
 	if fail != nil {
 		return abstract.ExecResult{ExitCode: 2, Failure: fail}
 	}
+	cfg.CacheDir = abstract.DirPath(cacheDir)
 	limits, err := tickets.LoadHostLimits(cacheDir)
 	if err != nil {
 		return abstract.ExecResult{ExitCode: 2, Failure: classifyTicketsError(err)}
 	}
 
 	if mg := memgate.Discover(ctx, os.Environ()); mg != nil {
-		return runExecMemgate(ctx, cfg, req, cacheDir, mg)
+		return runExecMemgate(ctx, cfg, req, mg)
 	}
 
 	// Pass the caller ctx (not runner's inner queue-timeout ctx) to
@@ -95,7 +99,7 @@ func runExec(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest)
 // max_total_ram_mib. MaxRamMiB == 0 defaults to memgated's current max claim.
 // The lock holds both a memgated claim and the exclusive cache ticket and
 // releases the claim first after the scope is reaped (see acquireExecMemgate).
-func runExecMemgate(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest, cacheDir string, mg *memgate.Client) abstract.ExecResult {
+func runExecMemgate(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest, mg *memgate.Client) abstract.ExecResult {
 	if req.MaxRamMiB == 0 {
 		st, err := mg.Status(ctx)
 		if err != nil {
@@ -117,7 +121,7 @@ func runExecMemgate(ctx context.Context, cfg abstract.Config, req abstract.ExecR
 
 	var claimedUnit string
 	lockFn := func(context.Context, runner.LockInfo) (runner.ReleaseFunc, error) {
-		unit, release, f := acquireExecMemgate(ctx, cacheDir, cfg.MaxQueueWait, mg, claimBytes, name)
+		unit, release, f := acquireExecMemgate(ctx, string(cfg.CacheDir), cfg.MaxQueueWait, mg, claimBytes, name)
 		if f != nil {
 			return nil, &runner.FailureError{Failure: *f}
 		}
@@ -400,6 +404,9 @@ func runClean(ctx context.Context, cfg abstract.Config, req abstract.CleanReques
 		return abstract.CleanResult{}
 	}
 
+	if fail := rejectExecCache(abstract.DirPath(cacheDir)); fail != nil {
+		return abstract.CleanResult{Failure: fail}
+	}
 	lease, acqFail := acquireCacheExclusive(ctx, cacheDir, cfg.MaxQueueWait)
 	if acqFail != nil {
 		return abstract.CleanResult{Failure: acqFail}
@@ -476,8 +483,33 @@ func validateConfig(ctx context.Context, cfg abstract.Config, extra func() *abst
 	return nil
 }
 
+func inExec() bool {
+	v := strings.TrimSpace(os.Getenv(runner.SentinelEnvVar))
+	return v != "" && v != "0"
+}
+
+func rejectExecCache(raw abstract.DirPath) *abstract.Failure {
+	locked := os.Getenv(runner.ExecCacheEnvVar)
+	if locked == "" || !inExec() {
+		return nil
+	}
+	requested, err := fsutil.ResolveCacheDir(string(raw))
+	if err != nil {
+		return nil
+	}
+	parent, err := os.Stat(locked)
+	if err != nil {
+		return nil
+	}
+	dir, err := os.Stat(requested)
+	if err != nil || !os.SameFile(parent, dir) {
+		return nil
+	}
+	return &abstract.Failure{Kind: abstract.ErrRecursiveExec, Message: "parent exec holds the exclusive lock on this cache directory"}
+}
+
 func rejectNestedExec() *abstract.Failure {
-	if v := strings.TrimSpace(os.Getenv(runner.SentinelEnvVar)); v != "" && v != "0" {
+	if inExec() {
 		return &abstract.Failure{
 			Kind:    abstract.ErrRecursiveExec,
 			Message: fmt.Sprintf("recursive exec rejected: %s is already set", runner.SentinelEnvVar),
