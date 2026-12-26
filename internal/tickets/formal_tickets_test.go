@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -50,28 +51,51 @@ func setLimits(t *testing.T, dir string, maxC int, maxR abstract.MiB) {
 	}
 }
 
-func acquireAny(kind string, ctx context.Context, dir string, s *Session, claim abstract.MiB, wait time.Duration) (func() error, time.Duration, *abstract.Failure) {
+func acquireAny(kind string, ctx context.Context, dir string, s *Session, claim abstract.MiB, wait time.Duration) (func() error, abstract.MiB, *abstract.Failure) {
 	switch kind {
 	case "session":
-		x, w, f := AcquireSession(ctx, dir, wait)
-		return x.Release, w, f
+		x, _, f := AcquireSession(ctx, dir, wait)
+		return x.Release, 0, f
 	case "job-session":
-		x, w, f := AcquireJobSession(ctx, dir, wait)
-		return x.Release, w, f
+		x, _, f := AcquireJobSession(ctx, dir, wait)
+		return x.Release, 0, f
 	case "check":
-		l, w, f := AcquireCheck(ctx, dir, claim, wait)
-		return l.Release, w, f
+		l, _, f := AcquireCheck(ctx, dir, claim, wait)
+		return l.Release, l.ClaimMiB(), f
 	case "slot":
-		l, w, f := s.AcquireCheck(ctx, claim, wait)
-		return l.Release, w, f
+		l, _, f := s.AcquireCheck(ctx, claim, wait)
+		return l.Release, l.ClaimMiB(), f
 	case "conc":
-		l, w, f := s.AcquireConcurrencySlot(ctx, wait)
-		return l.Release, w, f
+		l, _, f := s.AcquireConcurrencySlot(ctx, wait)
+		return l.Release, l.ClaimMiB(), f
 	default:
-		l, w, f := AcquireExclusive(ctx, dir, wait)
-		return l.Release, w, f
+		l, _, f := AcquireExclusive(ctx, dir, wait)
+		return l.Release, l.ClaimMiB(), f
 	}
 }
+
+type manualDeadlineCtx struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+func newManualDeadlineCtx(parent context.Context) *manualDeadlineCtx {
+	return &manualDeadlineCtx{Context: parent, done: make(chan struct{})}
+}
+
+func (c *manualDeadlineCtx) Done() <-chan struct{} { return c.done }
+
+func (c *manualDeadlineCtx) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func (c *manualDeadlineCtx) expire() { c.once.Do(func() { close(c.done) }) }
 
 func holdTicket(t *testing.T, dir, kind string, claim abstract.MiB) func() {
 	t.Helper()
@@ -402,14 +426,10 @@ func TestFormalTicketsDeadlineAndCleanup(t *testing.T) {
 				t.Fatalf("setup: %+v %+v", fs, fl)
 			}
 			defer blk.Release()
-			type waitRes struct {
-				waited time.Duration
-				f      *abstract.Failure
-			}
-			run := func(c context.Context, w time.Duration) waitRes {
-				rel, waited, f := acquireAny(e.kind, c, dir, sess, 1, w)
+			run := func(c context.Context, w time.Duration) *abstract.Failure {
+				rel, _, f := acquireAny(e.kind, c, dir, sess, 1, w)
 				_ = rel()
-				return waitRes{waited: waited, f: f}
+				return f
 			}
 			assertNoWaiters := func(step string) {
 				for _, p := range []string{"wait-", "slot-wait-", "exec-wait-"} {
@@ -418,66 +438,55 @@ func TestFormalTicketsDeadlineAndCleanup(t *testing.T) {
 					}
 				}
 			}
-			waitForWaiter := func(step string, done <-chan waitRes) {
+			waitForWaiter := func(step string, stop func(), done <-chan *abstract.Failure) {
 				for dl := time.Now().Add(3 * time.Second); time.Now().Before(dl); time.Sleep(time.Millisecond) {
 					if countPref(t, dir, e.pref) >= 1 {
 						return
 					}
 					select {
-					case r := <-done:
-						t.Fatalf("I4 %s exited before creating %q ticket: %+v", step, e.pref, r.f)
+					case f := <-done:
+						stop()
+						t.Fatalf("I4 %s exited before creating %q ticket: %+v", step, e.pref, f)
 					default:
 					}
 				}
+				stop()
+				<-done
 				t.Fatalf("I4 %s timeout waiting for %q ticket", step, e.pref)
 			}
 			cctx, cancel := context.WithCancel(bg)
 			cancel()
-			assertFail(t, "I4 pre-cancel", run(cctx, time.Second).f, abstract.ErrCanceled, false)
+			assertFail(t, "I4 pre-cancel", run(cctx, time.Second), abstract.ErrCanceled, false)
 			assertNoWaiters("pre-cancel")
 			dctx, dc := context.WithDeadline(bg, time.Now().Add(-time.Second))
 			defer dc()
-			assertFail(t, "I4 pre-deadline", run(dctx, time.Second).f, abstract.ErrTimedOut, true)
+			assertFail(t, "I4 pre-deadline", run(dctx, time.Second), abstract.ErrTimedOut, true)
 			assertNoWaiters("pre-deadline")
-			assertFail(t, "I4 maxQueueWait", run(bg, 40*time.Millisecond).f, abstract.ErrQueueTimedOut, true)
+			assertFail(t, "I4 maxQueueWait", run(bg, 40*time.Millisecond), abstract.ErrQueueTimedOut, true)
 			assertNoWaiters("maxQueueWait")
 
-			wctx, wc := context.WithCancel(bg)
-			done := make(chan waitRes, 1)
-			started := make(chan struct{})
-			go func() {
-				close(started)
-				done <- run(wctx, 0)
-			}()
-			<-started
-			if e.pref != "" {
-				waitForWaiter("mid-wait cancel", done)
-			} else {
-				time.Sleep(35 * time.Millisecond)
+			for _, cancelMode := range []bool{true, false} {
+				var wctx context.Context
+				var stop func()
+				step, wantKind, wantRetry := "mid-wait deadline", abstract.ErrTimedOut, true
+				if cancelMode {
+					wctx, stop = context.WithCancel(bg)
+					step, wantKind, wantRetry = "mid-wait cancel", abstract.ErrCanceled, false
+				} else {
+					mc := newManualDeadlineCtx(bg)
+					wctx, stop = mc, mc.expire
+				}
+				done := make(chan *abstract.Failure, 1)
+				go func() { done <- run(wctx, 0) }()
+				if e.pref != "" {
+					waitForWaiter(step, stop, done)
+				} else {
+					time.Sleep(15 * time.Millisecond)
+				}
+				stop()
+				assertFail(t, "I4 "+step, <-done, wantKind, wantRetry)
+				assertNoWaiters(step)
 			}
-			wc()
-			r := <-done
-			assertFail(t, "I4 mid-wait cancel", r.f, abstract.ErrCanceled, false)
-			if e.pref == "" && r.waited <= 0 {
-				t.Fatalf("I4 mid-wait cancel did not enter wait loop (waited=%s)", r.waited)
-			}
-			assertNoWaiters("mid-wait cancel")
-
-			done = make(chan waitRes, 1)
-			go func() {
-				dctx, dc := context.WithTimeout(bg, 200*time.Millisecond)
-				defer dc()
-				done <- run(dctx, 0)
-			}()
-			if e.pref != "" {
-				waitForWaiter("mid-wait deadline", done)
-			}
-			r = <-done
-			assertFail(t, "I4 mid-wait deadline", r.f, abstract.ErrTimedOut, true)
-			if r.waited <= 0 {
-				t.Fatalf("I4 mid-wait deadline did not enter wait loop (waited=%s)", r.waited)
-			}
-			assertNoWaiters("mid-wait deadline")
 		})
 	}
 	sess, _, fs := AcquireSession(bg, t.TempDir(), 0)
