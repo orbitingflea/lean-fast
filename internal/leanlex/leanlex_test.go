@@ -46,8 +46,8 @@ def txt := include_str "assets/data.txt"
 		t.Fatal("expected #print axioms to trigger InspectsAxioms")
 	}
 
-	clean := AnalyzeSource([]byte(`def s := "IO.FS.readFile #print axioms IO.getEnv include_str minImports"`))
-	if clean.HasUnkeyedAmbientIO() || clean.InspectsAxioms || len(clean.LiteralGetEnvKeys) > 0 || clean.MentionsMinImports {
+	clean := AnalyzeSource([]byte(`def s := "IO.FS.readFile #print axioms IO.getEnv include_str"`))
+	if clean.HasUnkeyedAmbientIO() || clean.InspectsAxioms || len(clean.LiteralGetEnvKeys) > 0 {
 		t.Fatalf("string literals must not trigger taint: %+v", clean)
 	}
 

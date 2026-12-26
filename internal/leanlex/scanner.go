@@ -330,20 +330,66 @@ func SlashPathToModule(slashNoExt string) string {
 	return FormatModuleSegments(strings.Split(slashNoExt, "/"))
 }
 
+func isIdentRune(r rune) bool {
+	return r == '_' || r == '\'' || r == '!' || r == '?' || unicode.IsLetter(r) || unicode.IsNumber(r) ||
+		(0x2100 <= r && r <= 0x214f)
+}
+
 func prevContinuesIdent(s string, i int) bool {
-	if i <= 0 {
-		return false
-	}
-	if b := s[i-1]; b < utf8.RuneSelf {
-		return isIdentContinueByte(b) || b == '\'' || b == '!' || b == '?' || b == '`'
-	}
 	r, _ := utf8.DecodeLastRuneInString(s[:i])
-	return unicode.IsLetter(r) || unicode.IsNumber(r)
+	return r == '.' || isIdentRune(r)
+}
+
+func nextContinuesIdent(s string, i int) bool {
+	r, _ := utf8.DecodeRuneInString(s[i:])
+	return r == '.' || isIdentRune(r)
+}
+
+func hasWordAt(s string, p int, kw string) bool {
+	return strings.HasPrefix(s[p:], kw) && !nextContinuesIdent(s, p+len(kw))
+}
+
+func identEnd(s string, pos int, qualified bool) int {
+	for i, r := range s[pos:] {
+		if !isIdentRune(r) && !(qualified && r == '.') {
+			return pos + i
+		}
+	}
+	return len(s)
+}
+
+func readBareIdentEnd(s string, p int) int {
+	if p >= len(s) || (s[p] >= '0' && s[p] <= '9') {
+		return p
+	}
+	return identEnd(s, p, false)
+}
+
+func readBareIdent(s string, p int) string { return s[p:readBareIdentEnd(s, p)] }
+
+func readQualIdent(s string, p int) string {
+	return strings.TrimRight(s[p:identEnd(s, p, true)], ".")
+}
+
+func readUnwrappedIdent(s string, p int) string {
+	var b strings.Builder
+	for p < len(s) {
+		if end, ok := ScanGuillemetEnd(s, p); ok {
+			b.WriteString(strings.TrimSuffix(s[p+len("«"):end], "»"))
+			p = end
+		} else if end := identEnd(s, p, true); end > p {
+			b.WriteString(s[p:end])
+			p = end
+		} else {
+			break
+		}
+	}
+	return strings.TrimRight(b.String(), ".")
 }
 
 // ScanCharLiteralEnd reports the end byte offset of a Lean character literal starting at s[i].
 func ScanCharLiteralEnd(s string, i int) (int, bool) {
-	if i < 0 || i >= len(s) || s[i] != '\'' || (i > 0 && isIdentContinueByte(s[i-1])) {
+	if i < 0 || i >= len(s) || s[i] != '\'' || prevContinuesIdent(s, i) {
 		return 0, false
 	}
 	if i+2 < len(s) && s[i+1] == '\\' {
@@ -366,7 +412,7 @@ func ScanCharLiteralEnd(s string, i int) (int, bool) {
 
 // ScanRawStringEnd scans a Lean raw string literal (`r"..."` or `r#"..."#`) starting at s[i].
 func ScanRawStringEnd(s string, i int) (openQuote, closeQuote, end int, ok bool) {
-	if i < 0 || i >= len(s) || s[i] != 'r' || prevContinuesIdent(s, i) {
+	if i < 0 || i >= len(s) || s[i] != 'r' || prevContinuesIdent(s, i) || (i > 0 && s[i-1] == '`') {
 		return 0, 0, 0, false
 	}
 	j := i + 1
@@ -586,9 +632,4 @@ func ParseLeanStringAt(s string, start int) (string, int, bool) {
 		i++
 	}
 	return "", 0, false
-}
-
-// isIdentContinueByte reports whether b continues an ASCII identifier or qualified Lean name.
-func isIdentContinueByte(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.'
 }
