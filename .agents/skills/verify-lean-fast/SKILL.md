@@ -37,7 +37,7 @@ Normal `go test ./...` omits these files because they carry `//go:build formal`.
 ## Properties verified
 
 1. **I1 — Ticket mutual exclusion and session admission (`TestFormalTicketsAdmissionAndQuotas`):**
-   - *Promise:* An exclusive lease is granted iff no session, check, exclusive lease, or exclusive waiter is active; no session or check is granted while an exclusive lease is active; `AcquireSession` and standalone `AcquireCheck` wait behind `exec-wait`, while `AcquireJobSession` and in-session slots proceed past `exec-wait` so active sessions drain without deadlocking.
+   - *Promise:* An exclusive lease is granted iff no session, check, or exclusive lease is active and no older exclusive waiter is ahead of the caller; no session or check is granted while an exclusive lease is active; `AcquireSession` and standalone `AcquireCheck` wait behind `exec-wait`, while `AcquireJobSession` and in-session slots proceed past `exec-wait` so active sessions drain without deadlocking.
    - *Harm if broken:* Exclusive cache mutations race with active checks, or active check sessions deadlock behind queued exclusive runs.
 
 2. **I2 — Concurrency and RAM quotas (`TestFormalTicketsAdmissionAndQuotas`):**
@@ -76,4 +76,4 @@ Normal `go test ./...` omits these files because they carry `//go:build formal`.
 1. **Read the counterexample:** each failure names the invariant (`I1`–`I6`) and exact state, waiter order, numeric tuple, or path.
 2. **Classify:** fix product code for real bugs against `docs/architecture.md` / `abstract/leanfast.go` (never weaken invariants); update both oracle and skill for intentional contract changes; update only the test harness for signature/internal drift.
 3. **Prove it fails:** plant a small scratch break in the changed product code, confirm `TestFormal` catches the right invariant, then revert and confirm a clean pass.
-4. **Advance the sync commit** only after checks match the new code and pass. Use `/maintain-formal-verification-skill` after changes that skipped rechecking.
+4. **Advance the sync commit** only after checks match the new code and pass. If available, run `/maintain-formal-verification-skill` after changes that skipped rechecking.
