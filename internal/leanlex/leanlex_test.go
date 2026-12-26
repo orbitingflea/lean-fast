@@ -365,6 +365,81 @@ end Core
 		{"guillemet_comment_marker", "def «x/-» := 1\n#eval IO.FS.readFile \"secret.txt\"\n", func(a SourceAnalysis) bool {
 			return a.HasEvalOrRunCmd && a.HasUnkeyedAmbientIO() && a.ExecutesAmbientIO()
 		}},
+		{"module_linter_bare", "initialize addModuleLinter myModLinter\n", func(a SourceAnalysis) bool {
+			return a.HasImpureInit && a.HasOpaqueInit && a.ExecutesAmbientIO() && a.NeedsDirectNoCache()
+		}},
+		{"module_linter_qualified", "initialize Lean.Elab.Command.addModuleLinter myModLinter\n", func(a SourceAnalysis) bool {
+			return a.HasImpureInit && a.HasOpaqueInit && a.ExecutesAmbientIO() && a.NeedsDirectNoCache()
+		}},
+		{"module_linter_short_qual", "initialize Command.addModuleLinter myModLinter\n", func(a SourceAnalysis) bool {
+			return a.HasImpureInit && a.HasOpaqueInit && a.ExecutesAmbientIO() && a.NeedsDirectNoCache()
+		}},
+		{"open_root_io_getenv", "open _root_.IO in def e k := getEnv k\n", func(a SourceAnalysis) bool {
+			return a.DynamicIOGetEnv && a.HasUnkeyedAmbientIO()
+		}},
+		{"open_root_io_current_dir", "open _root_.IO in def d := currentDir\n", func(a SourceAnalysis) bool {
+			return a.HasUnkeyedAmbientIO()
+		}},
+		{"open_root_io_fs", "open _root_.IO.FS in def r := readFile \"a\"\n", func(a SourceAnalysis) bool {
+			return a.HasUnkeyedAmbientIO()
+		}},
+		{"open_root_io_process", "open _root_.IO.Process in def p := getCurrentDir\n", func(a SourceAnalysis) bool {
+			return a.HasUnkeyedAmbientIO()
+		}},
+		{"open_root_system_filepath", "open _root_.System.FilePath in def d := readDir \".\"\n", func(a SourceAnalysis) bool {
+			return a.HasUnkeyedAmbientIO()
+		}},
+		{"open_io_fs_handle", "open IO.FS.Handle in def h := mk \"a\" .read\n", func(a SourceAnalysis) bool {
+			return a.HasUnkeyedAmbientIO()
+		}},
+		{"open_root_io_fs_handle", "open _root_.IO.FS.Handle in def h := mk \"a\" .read\n", func(a SourceAnalysis) bool {
+			return a.HasUnkeyedAmbientIO()
+		}},
+		{"open_io_then_fs_handle", "open IO in open FS.Handle in def h := mk \"a\" .read\n", func(a SourceAnalysis) bool {
+			return a.HasUnkeyedAmbientIO()
+		}},
+		{"open_io_fs_then_handle", "open IO.FS in open Handle in def h := mk \"a\" .read\n", func(a SourceAnalysis) bool {
+			return a.HasUnkeyedAmbientIO()
+		}},
+		{"open_io_prim", "open IO.Prim in def e := getEnv \"K\"\n", func(a SourceAnalysis) bool {
+			return a.HasUnkeyedAmbientIO()
+		}},
+		{"open_root_io_prim", "open _root_.IO.Prim in def t := monoMsNow\n", func(a SourceAnalysis) bool {
+			return a.HasUnkeyedAmbientIO()
+		}},
+		{"io_prim_getenv", "def e := IO.Prim.getEnv \"K\"\n", func(a SourceAnalysis) bool {
+			return a.HasUnkeyedAmbientIO()
+		}},
+		{"io_prim_handle_mk", "def h := IO.Prim.Handle.mk \"a\" .read\n", func(a SourceAnalysis) bool {
+			return a.HasUnkeyedAmbientIO()
+		}},
+		{"io_prim_readdir", "def d := IO.Prim.readDir \".\"\n", func(a SourceAnalysis) bool {
+			return a.HasUnkeyedAmbientIO()
+		}},
+		{"io_prim_realpath", "def p := IO.Prim.realPath \".\"\n", func(a SourceAnalysis) bool {
+			return a.HasUnkeyedAmbientIO()
+		}},
+		{"io_prim_random", "def r := IO.Prim.getRandomBytes 8\n", func(a SourceAnalysis) bool {
+			return a.HasUnkeyedAmbientIO()
+		}},
+		{"io_prim_monoms", "def t := IO.Prim.monoMsNow\n", func(a SourceAnalysis) bool {
+			return a.HasUnkeyedAmbientIO()
+		}},
+		{"filepath_symlink_metadata_dot", "elab \"checkInput\" : command => do\n  let info ← (\"input.txt\" : System.FilePath).symlinkMetadata\n  if info.byteSize > 0 then throwError \"Expected empty input\"\n", func(a SourceAnalysis) bool {
+			return a.HasRelativeIO && a.HasUnkeyedAmbientIO() && a.ExecutesAmbientIO() && a.NeedsDirectNoCache()
+		}},
+		{"filepath_symlink_metadata_qual", "def m := System.FilePath.symlinkMetadata \".\"\n", func(a SourceAnalysis) bool {
+			return a.HasUnkeyedAmbientIO()
+		}},
+		{"open_filepath_symlink_metadata", "open _root_.System.FilePath in def m := symlinkMetadata \".\"\n", func(a SourceAnalysis) bool {
+			return a.HasUnkeyedAmbientIO()
+		}},
+		{"io_process_force_exit", "def x := IO.Process.forceExit 1\n", func(a SourceAnalysis) bool {
+			return a.HasUnkeyedAmbientIO()
+		}},
+		{"open_root_io_fs_pure_no_false_positive", "open _root_.IO.FS\ndef fmtPath (p : System.FilePath) (currentDir : String) : String := p.toString ++ currentDir\n", func(a SourceAnalysis) bool {
+			return !a.HasUnkeyedAmbientIO()
+		}},
 	} {
 		a := AnalyzeSource([]byte(tc.src))
 		if !tc.want(a) {
