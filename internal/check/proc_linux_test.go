@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/orbitingflea/lean-fast/internal/procutil"
 )
 
 func isPIDAlive(pid int) bool {
@@ -392,7 +394,7 @@ func TestProcLinuxHelperProcess(t *testing.T) {
 func spawnProcLinuxHelper(t *testing.T, threads, children int, comm string) (pid, pgid int, cleanup func()) {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestProcLinuxHelperProcess$")
-	configureChildProc(cmd)
+	procutil.ConfigureChildProc(cmd)
 	cmd.Env = append(os.Environ(),
 		"LEAN_FAST_PROC_HELPER=1",
 		fmt.Sprintf("LEAN_FAST_PROC_HELPER_THREADS=%d", threads),
@@ -513,7 +515,7 @@ func TestProcLinuxLiveParityAndBadConditions(t *testing.T) {
 
 func TestWaitWorkerAndSweepStopsWatchdogBeforeReap(t *testing.T) {
 	cmd := exec.Command("sh", "-c", "sleep 0.05")
-	configureChildProc(cmd)
+	procutil.ConfigureChildProc(cmd)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -527,7 +529,7 @@ func TestWaitWorkerAndSweepStopsWatchdogBeforeReap(t *testing.T) {
 		v, _ := readProcStatusAnonBytes(p)
 		return v
 	}, killPGID, monExited)
-	waitWorkerAndSweep(cmd, pid, pid, func() {
+	_ = procutil.WaitAndSweep(cmd, pid, pid, func() {
 		_, err := os.Stat(fmt.Sprintf("/proc/%d/stat", pid))
 		statExistedBeforeReap = err == nil
 		close(monExited)

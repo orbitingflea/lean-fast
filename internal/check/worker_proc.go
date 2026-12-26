@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/orbitingflea/lean-fast/internal/procutil"
 	"github.com/orbitingflea/lean-fast/internal/store"
 	"github.com/orbitingflea/lean-fast/internal/toolchain"
 	"github.com/orbitingflea/lean-fast/internal/worker"
@@ -212,12 +213,12 @@ func startWorkerProc(ctx, runCtx context.Context, spec workerRunSpec, binPath st
 	p.stdinW = stdinW
 
 	p.pid = cmd.Process.Pid
-	p.pgid = p.pid
+	p.pgid = procutil.ChildPGID(p.pid)
 	p.procDone = make(chan struct{})
 	p.monExited = make(chan struct{})
 	p.mon = startMemWatchdog(p.pid, p.pgid, spec.LimitAnonBytes, spec.SampleInterval, spec.MemSampleFn, killPGID, p.monExited)
 	go func() {
-		waitWorkerAndSweep(cmd, p.pid, p.pgid, func() {
+		_ = procutil.WaitAndSweep(cmd, p.pid, p.pgid, func() {
 			close(p.monExited)
 			_, _ = p.mon.stop(false)
 		})
@@ -249,7 +250,7 @@ func workerCommand(spec workerRunSpec, binPath string, proofRPC bool, stderr io.
 		cmdBin, args, cmdEnv = spec.WrapCommand(cmdBin, args, cmdEnv)
 	}
 	cmd := exec.Command(cmdBin, args...)
-	configureChildProc(cmd)
+	procutil.ConfigureChildProc(cmd)
 	if spec.ProjectRoot != "" {
 		if info, sErr := os.Stat(spec.ProjectRoot); sErr == nil && info.IsDir() {
 			cmd.Dir = spec.ProjectRoot

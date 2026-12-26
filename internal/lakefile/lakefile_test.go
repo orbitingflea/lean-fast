@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -39,18 +40,137 @@ func TestNormalizeAndWeakOptionNames(t *testing.T) {
 	}
 }
 
-func TestHashEvalLakeEnvIncludesNonPrefixedKeys(t *testing.T) {
-	h1 := hashEvalLakeEnv(map[string]string{
-		"PATH":            "/usr/bin",
-		"CUSTOM_LAKE_VAR": "alpha",
-	})
-	h2 := hashEvalLakeEnv(map[string]string{
-		"PATH":            "/usr/bin",
-		"CUSTOM_LAKE_VAR": "beta",
-	})
-	if h1 == h2 {
-		t.Fatalf("expected non-LAKE_/ELAN_/LEAN_ clientEnv key change to invalidate eval cache hash")
+func TestEvalViaLeanSkipsUntrackedMemoizationAndZeroExitTrackError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell wrapper test")
 	}
+
+	t.Run("re-evaluates when external config changes", func(t *testing.T) {
+		proj := t.TempDir()
+		lakePath := filepath.Join(proj, "lakefile.lean")
+		if err := os.WriteFile(lakePath, []byte("import Lake\n-- dynamic fixture\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runs := 0
+		hooks := &EvalHooks{
+			WrapCommand: func(bin string, args, env []string) (string, []string, []string) {
+				runs++
+				return "/bin/sh", []string{"-c", `printf 'LF_LAKEVAL_JSON={"pkg_name":"%s"}\n' "$(cat config.txt)"`}, env
+			},
+		}
+		for i, want := range []string{"First", "Second"} {
+			if err := os.WriteFile(filepath.Join(proj, "config.txt"), []byte(want), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := evalViaLean(context.Background(), toolchain.Toolchain{}, proj, lakePath, nil, hooks)
+			if err != nil {
+				t.Fatalf("eval %d (%s): %v", i, want, err)
+			}
+			if cfg.PkgName != want || runs != i+1 {
+				t.Fatalf("eval %d: PkgName=%q runs=%d, want (%q, %d)", i, cfg.PkgName, runs, want, i+1)
+			}
+		}
+	})
+
+	t.Run("propagates TrackProcess error on exit 0 without poisoning", func(t *testing.T) {
+		proj := t.TempDir()
+		lakePath := filepath.Join(proj, "lakefile.lean")
+		if err := os.WriteFile(lakePath, []byte("import Lake\n-- dynamic fixture\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wantErr := errors.New("lakefile evaluation exceeded RAM limit")
+		runs := 0
+		failNext := true
+		hooks := &EvalHooks{
+			WrapCommand: func(bin string, args, env []string) (string, []string, []string) {
+				runs++
+				return "/bin/sh", []string{"-c", `printf 'LF_LAKEVAL_JSON={"pkg_name":"dyn"}\n'`}, env
+			},
+			TrackProcess: func(pid, pgid int, dispFile string) func() error {
+				if pid <= 0 || pgid != pid {
+					t.Errorf("expected pgid==pid>0 on Unix, got pid=%d pgid=%d", pid, pgid)
+				}
+				return func() error {
+					if failNext {
+						return wantErr
+					}
+					return nil
+				}
+			},
+		}
+		if _, err := evalViaLean(context.Background(), toolchain.Toolchain{}, proj, lakePath, nil, hooks); !errors.Is(err, wantErr) {
+			t.Fatalf("first eval err=%v, want %v", err, wantErr)
+		}
+		failNext = false
+		cfg, err := evalViaLean(context.Background(), toolchain.Toolchain{}, proj, lakePath, nil, hooks)
+		if err != nil {
+			t.Fatalf("second eval failed: %v", err)
+		}
+		if cfg.PkgName != "dyn" || runs != 2 {
+			t.Fatalf("second eval got PkgName=%q runs=%d, want (dyn, 2)", cfg.PkgName, runs)
+		}
+	})
+
+	t.Run("sanitizes host environment for nil and non-nil clientEnv", func(t *testing.T) {
+		proj := t.TempDir()
+		lakePath := filepath.Join(proj, "lakefile.lean")
+		if err := os.WriteFile(lakePath, []byte("import Lake\n-- env fixture\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", "/tmp/host-leaked-home")
+		t.Setenv("CC", "/tmp/host-leaked-cc")
+		t.Setenv("HOST_ONLY_VAR", "host-leaked-val")
+		t.Setenv("MY_SECRET_TOKEN", "host-secret")
+		t.Setenv("LEAN_PATH", "/evil/lean-path")
+		t.Setenv("LEAN_FAST_INTERNAL", "internal-val")
+
+		captureEnv := func(clientEnv map[string]string) map[string]string {
+			t.Helper()
+			var gotEnv []string
+			hooks := &EvalHooks{
+				WrapCommand: func(bin string, args, env []string) (string, []string, []string) {
+					gotEnv = append([]string(nil), env...)
+					return "/bin/sh", []string{"-c", `printf 'LF_LAKEVAL_JSON={"pkg_name":"envtest"}\n'`}, env
+				},
+			}
+			if _, err := evalViaLean(context.Background(), toolchain.Toolchain{}, proj, lakePath, clientEnv, hooks); err != nil {
+				t.Fatalf("evalViaLean: %v", err)
+			}
+			m := make(map[string]string, len(gotEnv))
+			for _, kv := range gotEnv {
+				if k, v, ok := strings.Cut(kv, "="); ok {
+					m[k] = v
+				}
+			}
+			return m
+		}
+
+		// Non-nil clientEnv: must not inherit host HOME/CC/unrelated/secret/unsafe vars.
+		withClient := captureEnv(map[string]string{
+			"PATH":       "/usr/bin:/bin",
+			"CLIENT_VAR": "ok",
+			"LEAN_PATH":  "/evil/client-lean-path",
+		})
+		if withClient["CLIENT_VAR"] != "ok" || withClient["PATH"] != "/usr/bin:/bin" {
+			t.Fatalf("expected clientEnv keys preserved, got %v", withClient)
+		}
+		for _, forbidden := range []string{"HOME", "CC", "HOST_ONLY_VAR", "MY_SECRET_TOKEN", "LEAN_PATH", "LEAN_FAST_INTERNAL"} {
+			if _, exists := withClient[forbidden]; exists {
+				t.Fatalf("expected %q omitted when clientEnv != nil, got %v", forbidden, withClient)
+			}
+		}
+
+		// Nil clientEnv: must sanitize host env, dropping unrelated/secret/unsafe vars.
+		withNil := captureEnv(nil)
+		if withNil["PATH"] == "" || withNil["HOME"] != "/tmp/host-leaked-home" {
+			t.Fatalf("expected allowlisted host env preserved when clientEnv == nil, got %v", withNil)
+		}
+		for _, forbidden := range []string{"HOST_ONLY_VAR", "MY_SECRET_TOKEN", "LEAN_PATH", "LEAN_FAST_INTERNAL"} {
+			if _, exists := withNil[forbidden]; exists {
+				t.Fatalf("expected %q stripped when clientEnv == nil, got %v", forbidden, withNil)
+			}
+		}
+	})
 }
 
 func TestLakefileExtractLeanArgsRuntimeFlags(t *testing.T) {
@@ -211,15 +331,16 @@ func TestLakefileExtractLeanArgsRuntimeFlags(t *testing.T) {
 		}
 		fakeTC := toolchain.Toolchain{Sysroot: toolchain.SysrootDir(fakeSysroot)}
 		wantKillErr := errors.New("killed by memory monitor")
-		var errAcquired, errReleased, errTrackedPID int
+		var errAcquired, errReleased, errTrackedPID, errTrackedPGID int
 		_, err = Load(context.Background(), fakeTC, proj, lakePath, "lean", LoadOptions{
 			EvalHooks: &EvalHooks{
 				AcquireSlot: func(context.Context) (func(), error) {
 					errAcquired++
 					return func() { errReleased++ }, nil
 				},
-				TrackProcess: func(pid int, dispFile string) func() error {
+				TrackProcess: func(pid, pgid int, dispFile string) func() error {
 					errTrackedPID = pid
+					errTrackedPGID = pgid
 					return func() error { return wantKillErr }
 				},
 			},
@@ -227,9 +348,9 @@ func TestLakefileExtractLeanArgsRuntimeFlags(t *testing.T) {
 		if !errors.Is(err, wantKillErr) {
 			t.Fatalf("expected TrackProcess finish error %v, got %v", wantKillErr, err)
 		}
-		if errAcquired != 1 || errReleased != 1 || errTrackedPID <= 0 {
-			t.Fatalf("expected AcquireSlot/release/TrackProcess on failed eval, got acquired=%d released=%d pid=%d",
-				errAcquired, errReleased, errTrackedPID)
+		if errAcquired != 1 || errReleased != 1 || errTrackedPID <= 0 || (runtime.GOOS != "windows" && errTrackedPGID != errTrackedPID) {
+			t.Fatalf("expected AcquireSlot/release/TrackProcess on failed eval, got acquired=%d released=%d pid=%d pgid=%d",
+				errAcquired, errReleased, errTrackedPID, errTrackedPGID)
 		}
 
 		// WrapCommand runs after AcquireSlot and its command replaces lean's.
@@ -249,7 +370,7 @@ func TestLakefileExtractLeanArgsRuntimeFlags(t *testing.T) {
 					script := `printf '%s' "$0" > "` + marker + `"; exec "$0" "$@"`
 					return "/bin/sh", append([]string{"-c", script, bin}, args...), env
 				},
-				TrackProcess: func(int, string) func() error {
+				TrackProcess: func(int, int, string) func() error {
 					wrapOrder = append(wrapOrder, "track")
 					return func() error { return nil }
 				},
@@ -318,9 +439,12 @@ lean_exe DemoExe where
 				acquired++
 				return func() { released++ }, nil
 			},
-			TrackProcess: func(pid int, dispFile string) func() error {
+			TrackProcess: func(pid, pgid int, dispFile string) func() error {
 				trackedPID = pid
 				trackedFile = dispFile
+				if runtime.GOOS != "windows" && pgid != pid {
+					t.Errorf("live eval pgid=%d, want pid=%d", pgid, pid)
+				}
 				return func() error {
 					finished = true
 					return nil
@@ -442,14 +566,14 @@ lean_exe DemoExe where
 		if _, statErr := os.Stat(filepath.Join(liveProj, ".lake")); !os.IsNotExist(statErr) {
 			t.Fatalf("lakefile eval must not create .lake in project root, statErr=%v", statErr)
 		}
-		cfgCached, err := Load(context.Background(), tc, liveProj, liveLake, "lean", LoadOptions{
+		cfgSecond, err := Load(context.Background(), tc, liveProj, liveLake, "lean", LoadOptions{
 			EvalHooks: hooks,
 		})
 		if err != nil {
-			t.Fatalf("cached live eval Load failed: %v", err)
+			t.Fatalf("second live eval Load failed: %v", err)
 		}
-		if acquired != 1 || !reflect.DeepEqual(cfgCached, cfg) {
-			t.Fatalf("unexpected cached eval result: acquired=%d got=%+v want=%+v", acquired, cfgCached, cfg)
+		if acquired != 2 || !reflect.DeepEqual(cfgSecond, cfg) {
+			t.Fatalf("unexpected second live eval result: acquired=%d got=%+v want=%+v", acquired, cfgSecond, cfg)
 		}
 	})
 }
@@ -589,7 +713,7 @@ lean_exe myexe where
 					hookCalls++
 					return nil, errors.New("unexpected evalViaLean subprocess spawned for declarative lakefile.lean")
 				},
-				TrackProcess: func(int, string) func() error {
+				TrackProcess: func(int, int, string) func() error {
 					hookCalls++
 					return func() error { return errors.New("unexpected subprocess tracked") }
 				},

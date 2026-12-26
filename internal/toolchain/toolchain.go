@@ -560,11 +560,7 @@ func resolveViaElanCLI(ctx context.Context, rawID string, clientEnv map[string]s
 	}
 	args = append(args, "lean")
 	cmd := exec.CommandContext(ctx, elanBin, args...)
-	if clientEnv != nil {
-		cmd.Env = StripUnsafeToolchainEnv(nil, clientEnv)
-	} else {
-		cmd.Env = StripUnsafeToolchainEnv(nil, SanitizeClientEnv(os.Environ(), nil, nil))
-	}
+	cmd.Env = StripUnsafeToolchainEnv(os.Environ(), clientEnv)
 	out, err := cmd.Output()
 	if err != nil {
 		return "", "", fmt.Errorf("elan which lean: %w", err)

@@ -187,6 +187,10 @@ The module forms a clean acyclic dependency graph rooted at
   wrapper (`flock_unix.go` / `flock_other.go`), strict SHA-256 content hashing
   with bounded in-memory digest cache, optional persistent `FileDigestCache`
   (`HashOptions`), and `StrictFileStamp` keys.
+- `internal/procutil` -- Cross-platform child process-group setup
+  (`Setpgid`, Linux `Pdeathsig`), group kill, and pre-reap wait-and-sweep
+  (`waitid(WNOWAIT)` + `SIGKILL` on `-pgid` on Linux) shared by one-shot
+  workers and dynamic `lakefile.lean` evaluation.
 
 ## On-disk cache layout
 

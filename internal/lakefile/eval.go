@@ -3,20 +3,17 @@ package lakefile
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
 	"sync"
+	"time"
 
-	"github.com/orbitingflea/lean-fast/internal/fsutil"
-	"github.com/orbitingflea/lean-fast/internal/leanlex"
+	"github.com/orbitingflea/lean-fast/internal/procutil"
 	"github.com/orbitingflea/lean-fast/internal/toolchain"
 )
 
@@ -54,18 +51,6 @@ type evalLibJSON struct {
 	WeakArgs             []string      `json:"weak_args"`
 	MoreArgs             []string      `json:"more_args"`
 	LeanOptions          []evalOptJSON `json:"lean_options"`
-}
-
-type evalCacheKey struct {
-	fileHash string
-	depsHash string
-	tcDigest fsutil.Hash256
-	envHash  fsutil.Hash256
-}
-
-var evalCache struct {
-	mu sync.Mutex
-	m  map[evalCacheKey]evalResultJSON
 }
 
 const lakeEvalScript = `
@@ -156,23 +141,8 @@ private def lfGlobStr : Glob → String
 `
 
 func evalViaLean(ctx context.Context, tc toolchain.Toolchain, projRoot, lakePath string, clientEnv map[string]string, hooks *EvalHooks) (Config, error) {
-	data, err := os.ReadFile(lakePath)
-	if err != nil {
+	if _, err := os.Stat(lakePath); err != nil {
 		return Config{}, err
-	}
-	fSum := sha256.Sum256(data)
-	depsHash := hashLakeHelperImports(projRoot, data)
-	key := evalCacheKey{
-		fileHash: hex.EncodeToString(fSum[:]),
-		depsHash: depsHash,
-		tcDigest: tc.Digest,
-		envHash:  hashEvalLakeEnv(clientEnv),
-	}
-	evalCache.mu.Lock()
-	cached, ok := evalCache.m[key]
-	evalCache.mu.Unlock()
-	if ok {
-		return buildConfigFromEval(projRoot, cached)
 	}
 
 	tmpDir, err := os.MkdirTemp("", "lean-fast-lakeeval-*")
@@ -235,19 +205,38 @@ func evalViaLean(ctx context.Context, tc toolchain.Toolchain, projRoot, lakePath
 	var outBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &outBuf
-	setEvalProcAttrs(cmd)
+	cmd.WaitDelay = 2 * time.Second
+	procutil.ConfigureChildProc(cmd)
+	var cancelMu sync.Mutex
+	reaped := false
+	cmd.Cancel = func() error {
+		cancelMu.Lock()
+		defer cancelMu.Unlock()
+		if reaped {
+			return os.ErrProcessDone
+		}
+		return procutil.KillGroup(cmd.Process)
+	}
 	if startErr := cmd.Start(); startErr != nil {
 		return Config{}, fmt.Errorf("evaluate %s via Lake: %w", lakePath, startErr)
 	}
+	pid := cmd.Process.Pid
+	pgid := procutil.ChildPGID(pid)
 	var finish func() error
-	if hooks != nil && hooks.TrackProcess != nil && cmd.Process != nil {
-		finish = hooks.TrackProcess(cmd.Process.Pid, lakePath)
+	if hooks != nil && hooks.TrackProcess != nil {
+		finish = hooks.TrackProcess(pid, pgid, lakePath)
 	}
-	runErr := cmd.Wait()
-	if finish != nil {
-		if kErr := finish(); kErr != nil && runErr != nil {
-			return Config{}, kErr
+	var trackErr error
+	runErr := procutil.WaitAndSweep(cmd, pid, pgid, func() {
+		cancelMu.Lock()
+		reaped = true
+		cancelMu.Unlock()
+		if finish != nil {
+			trackErr = finish()
 		}
+	})
+	if trackErr != nil {
+		return Config{}, trackErr
 	}
 
 	const marker = "LF_LAKEVAL_JSON="
@@ -270,81 +259,7 @@ func evalViaLean(ctx context.Context, tc toolchain.Toolchain, projRoot, lakePath
 	if err := json.Unmarshal([]byte(rawJSON), &evalRes); err != nil {
 		return Config{}, fmt.Errorf("decode evaluated %s: %w", lakePath, err)
 	}
-	cfg, err := buildConfigFromEval(projRoot, evalRes)
-	if err != nil {
-		return Config{}, err
-	}
-
-	evalCache.mu.Lock()
-	if evalCache.m == nil {
-		evalCache.m = make(map[evalCacheKey]evalResultJSON)
-	}
-	evalCache.m[key] = evalRes
-	evalCache.mu.Unlock()
-	return cfg, nil
-}
-
-// hashLakeHelperImports hashes any local helper `.lean` files transitively imported by lakefile.lean
-// inside projRoot so edits to local lakefile support modules invalidate evalCache.
-func hashLakeHelperImports(projRoot string, lakeData []byte) string {
-	contents := make(map[string][]byte)
-	var files []string
-	var scanImports func(src []byte)
-	scanImports = func(src []byte) {
-		hdr, err := leanlex.ScanHeader(src)
-		if err != nil {
-			return
-		}
-		for _, imp := range hdr.Imports {
-			if imp.Module == "Init" || imp.Module == "Lake" || strings.HasPrefix(imp.Module, "Lake.") || strings.HasPrefix(imp.Module, "Lean.") {
-				continue
-			}
-			segs := leanlex.SplitModuleSegments(imp.Module)
-			if len(segs) == 0 {
-				continue
-			}
-			cand := filepath.Join(append([]string{projRoot}, segs...)...) + ".lean"
-			if _, seen := contents[cand]; seen {
-				continue
-			}
-			data, rErr := os.ReadFile(cand)
-			if rErr != nil {
-				continue
-			}
-			contents[cand] = data
-			files = append(files, cand)
-			scanImports(data)
-		}
-	}
-	scanImports(lakeData)
-	if len(files) == 0 {
-		return ""
-	}
-	sort.Strings(files)
-	h := sha256.New()
-	for _, f := range files {
-		rel, _ := filepath.Rel(projRoot, f)
-		fsutil.WriteFramed(h, []byte(filepath.ToSlash(rel)))
-		sum := sha256.Sum256(contents[f])
-		fsutil.WriteFramed(h, sum[:])
-	}
-	return hex.EncodeToString(h.Sum(nil))
-}
-
-func hashEvalLakeEnv(clientEnv map[string]string) fsutil.Hash256 {
-	h := sha256.New()
-	keys := make([]string, 0, len(clientEnv))
-	for k := range clientEnv {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		fsutil.WriteFramed(h, []byte(k))
-		fsutil.WriteFramed(h, []byte(clientEnv[k]))
-	}
-	var out fsutil.Hash256
-	copy(out[:], h.Sum(nil))
-	return out
+	return buildConfigFromEval(projRoot, evalRes)
 }
 
 func buildConfigFromEval(projRoot string, evalRes evalResultJSON) (Config, error) {

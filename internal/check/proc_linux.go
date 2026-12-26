@@ -7,23 +7,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
 )
-
-func configureChildProc(cmd *exec.Cmd) {
-	if cmd == nil {
-		return
-	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setpgid:   true,
-		Pdeathsig: syscall.SIGKILL,
-	}
-}
 
 // killPGID terminates a child process group when pgid > 0 (falling back to pid
 // if the group does not exist, e.g. for a non-group-leader subprocess). When
@@ -43,50 +32,6 @@ func killPGID(pgid, pid int) error {
 		return killProcessTree(pid)
 	}
 	return nil
-}
-
-// waitWorkerAndSweep waits for the worker leader (cmd) to exit and ensures any
-// surviving grandchildren remaining in its process group (-pgid) are killed.
-// Using waitid(P_PID, pid, ..., WEXITED|WNOWAIT) holds the leader as an
-// unreaped zombie until the -pgid SIGKILL and beforeReap callback complete,
-// eliminating PID/PGID reuse hazards, post-reap watchdog races, and cmd.Wait
-// pipe-drain hangs from leaked descendants holding inherited descriptors.
-func waitWorkerAndSweep(cmd *exec.Cmd, pid, pgid int, beforeReap func()) {
-	if cmd == nil {
-		return
-	}
-	waited := false
-	if pid > 0 && pgid > 0 && pgid != syscall.Getpgrp() {
-		const pPID = 1
-		var siginfo [16]uint64 // 128 bytes: sizeof(siginfo_t) on Linux.
-		flags := uintptr(syscall.WEXITED | syscall.WNOWAIT)
-		for {
-			_, _, errno := syscall.Syscall6(
-				syscall.SYS_WAITID,
-				pPID,
-				uintptr(pid),
-				uintptr(unsafe.Pointer(&siginfo[0])),
-				flags,
-				0,
-				0,
-			)
-			if errno == syscall.EINTR {
-				continue
-			}
-			waited = errno == 0
-			break
-		}
-		if waited {
-			_ = syscall.Kill(-pgid, syscall.SIGKILL)
-			if beforeReap != nil {
-				beforeReap()
-			}
-		}
-	}
-	_ = cmd.Wait()
-	if !waited && beforeReap != nil {
-		beforeReap()
-	}
 }
 
 func killProcessTree(rootPID int) error {

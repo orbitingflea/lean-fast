@@ -653,8 +653,7 @@ func (r *checkRun) planWave(ctx context.Context, wave int, targets []string) (*w
 		DigestCache:       digCache,
 		OleanImportsCache: olCache,
 	})
-	// Check lakefile memory limit unconditionally: internal/lakefile only
-	// propagates TrackProcess errors when the subprocess exited non-zero.
+	// Prefer the structured failure recorded by lakefile admission or RAM hooks.
 	if ef := r.evalErr.get(); ef != nil {
 		return nil, ef
 	}
@@ -836,13 +835,11 @@ func (r *checkRun) lakefileEvalHooks() *lakefile.EvalHooks {
 			}
 			return r.evalWrap(bin, args, env)
 		},
-		TrackProcess: func(pid int, dispFile string) func() error {
-			// internal/lakefile/eval.go launches lean without Setpgid, so pass
-			// pgid=0 to avoid targeting the caller's process group or a missing -pid group.
-			mon := startMemWatchdog(pid, 0, r.limitAnonBytes, r.opts.sampleInterval, r.opts.memSampleFn, killPGID, nil)
+		TrackProcess: func(pid, pgid int, dispFile string) func() error {
+			exited := make(chan struct{})
+			mon := startMemWatchdog(pid, pgid, r.limitAnonBytes, r.opts.sampleInterval, r.opts.memSampleFn, killPGID, exited)
 			return func() error {
-				// eval.go invokes finish() after cmd.Wait() has already reaped pid,
-				// so skip the post-exit final sample to avoid sampling a recycled PID.
+				close(exited)
 				peak, killed := mon.stop(false)
 				if killed || (r.limitAnonBytes > 0 && peak > r.limitAnonBytes) {
 					f := makeFailure(

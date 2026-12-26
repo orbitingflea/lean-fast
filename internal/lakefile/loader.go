@@ -83,9 +83,11 @@ type ManifestInfo struct {
 // EvalHooks supplies optional slot-admission, command-wrapping, and
 // process-tracking hooks for `evalViaLean`, invoked serially on one goroutine
 // as AcquireSlot -> WrapCommand -> TrackProcess -> finish -> release.
+// On Linux, finish runs after the child exits and its process group is swept,
+// before the leader PID is reaped.
 type EvalHooks struct {
 	AcquireSlot  func(ctx context.Context) (release func(), err error)
-	TrackProcess func(pid int, dispFile string) (finish func() error)
+	TrackProcess func(pid, pgid int, dispFile string) (finish func() error)
 	// WrapCommand optionally rewrites the lean command line and environment
 	// before launch; the wrapper must exec bin in place to preserve the tracked PID.
 	WrapCommand func(bin string, args, env []string) (string, []string, []string)

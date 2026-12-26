@@ -2324,8 +2324,8 @@ exit 0
 			if err := os.MkdirAll(filepath.Join(projDir, "Dyn"), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			// Unique comment busts internal/lakefile's in-process evalCache across runs.
-			lakeContent := fmt.Sprintf("import Lake\nopen Lake DSL\n-- unique:%s:%d\nmeta if true then\npackage dyn\n", name, time.Now().UnixNano())
+			// Dynamic lakefile.lean uses meta if so Load runs evalViaLean.
+			lakeContent := fmt.Sprintf("import Lake\nopen Lake DSL\n-- case:%s\nmeta if true then\npackage dyn\n", name)
 			_ = os.WriteFile(filepath.Join(projDir, "lean-toolchain"), []byte(tcID+"\n"), 0o644)
 			_ = os.WriteFile(filepath.Join(projDir, "lakefile.lean"), []byte(lakeContent), 0o644)
 			_ = os.WriteFile(filepath.Join(projDir, "Dyn", "A.lean"), []byte("def a := 1\n"), 0o644)
@@ -2349,12 +2349,12 @@ exit 0
 				withWorkerBinary(bin),
 				withSampleInterval(5*time.Millisecond),
 				withMemSampleFn(func(pid, pgid int) int64 {
-					if pgid != 0 {
-						t.Errorf("expected pgid=0 for non-leader lakefile eval watchdog, got %d", pgid)
+					if runtime.GOOS != "windows" && pgid != pid {
+						t.Errorf("expected pgid=%d for lakefile eval process-group leader, got %d", pid, pgid)
 					}
 					if !sleepChild && !spiked.Load() {
 						// Let the short shell stub emit LF_LAKEVAL_JSON and exit 0 into a zombie
-						// before reporting the RAM spike so PlanCheck returns pErr == nil.
+						// before reporting the RAM spike.
 						time.Sleep(100 * time.Millisecond)
 					}
 					spiked.Store(true)
@@ -2366,10 +2366,34 @@ exit 0
 				t.Fatalf("expected EvalHooks.TrackProcess memSampleFn to run")
 			}
 			if sleepChild && elapsed > 5*time.Second {
-				t.Fatalf("hanging non-leader lakefile eval was not killed promptly (took %s)", elapsed)
+				t.Fatalf("hanging lakefile eval was not killed promptly (took %s)", elapsed)
 			}
 			if res.Passed || res.Failure == nil || res.Failure.Kind != abstract.ErrFileRamExceeded {
 				t.Fatalf("expected ErrFileRamExceeded for over-limit dynamic lakefile eval, got passed=%v failure=%+v", res.Passed, res.Failure)
+			}
+
+			// A subsequent Check on the exact same lakefile.lean must not reuse a
+			// poisoned cached eval from the over-RAM exit-0 run.
+			if !sleepChild {
+				var secondSampled atomic.Bool
+				res2 := Check(
+					context.Background(),
+					abstract.Config{ProjectDir: abstract.DirPath(projDir), CacheDir: abstract.DirPath(cacheDir)},
+					abstract.CheckRequest{Targets: []abstract.FilePath{"Dyn/A.lean"}, MaxRamPerFileMiB: 64, SkipReverseDeps: true},
+					WithBaseEnv(baseEnv),
+					withWorkerBinary(bin),
+					withSampleInterval(5*time.Millisecond),
+					withMemSampleFn(func(pid, pgid int) int64 {
+						secondSampled.Store(true)
+						return 1 * mibBytes
+					}),
+				)
+				if !secondSampled.Load() {
+					t.Fatalf("expected second Check to re-evaluate dynamic lakefile rather than hitting a poisoned cache")
+				}
+				if !res2.Passed || res2.Failure != nil {
+					t.Fatalf("expected second Check under RAM limit to pass, got passed=%v failure=%+v", res2.Passed, res2.Failure)
+				}
 			}
 		})
 	}

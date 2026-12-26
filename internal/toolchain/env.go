@@ -46,21 +46,6 @@ var defaultAllowedClientEnvKeys = map[string]bool{
 	"XDG_DATA_HOME":       true,
 }
 
-var daemonResetEnvKeys = map[string]bool{
-	"ELAN_HOME":           true,
-	"ELAN_TOOLCHAIN":      true,
-	"LAKE_ARTIFACT_CACHE": true,
-	"LAKE_CACHE_DIR":      true,
-	"LAKE_HOME":           true,
-	"LAKE_NO_CACHE":       true,
-	"LAKE_PKG_URL_MAP":    true,
-	"LEAN_AR":             true,
-	"LEAN_BACKTRACE":      true,
-	"LEAN_CC":             true,
-	"LEAN_GITHASH":        true,
-	"LEAN_NUM_THREADS":    true,
-}
-
 var secretEnvKeyFragments = []string{
 	"ACCESS_KEY",
 	"API_KEY",
@@ -159,38 +144,25 @@ func lookPathInEnv(file string, clientEnv map[string]string) (string, bool) {
 	return "", false
 }
 
-// StripUnsafeToolchainEnv builds a child process environment overriding toolchain/lake/elan keys
-// from clientEnv and stripping internal lean-fast variables and unsafe overrides (`LEAN_PATH`, etc.).
-// When clientEnv is non-nil, unrelated variables and secrets in baseEnv are excluded rather than
-// leaked to child processes.
+// StripUnsafeToolchainEnv builds a child process environment from clientEnv when
+// non-nil, or from baseEnv sanitized via SanitizeClientEnv when clientEnv is nil,
+// stripping internal lean-fast variables and unsafe overrides (`LEAN_PATH`, etc.).
 func StripUnsafeToolchainEnv(baseEnv []string, clientEnv map[string]string) []string {
-	merged := make(map[string]string, len(baseEnv)+len(clientEnv))
-	for _, kv := range baseEnv {
-		k, v, ok := strings.Cut(kv, "=")
-		if !ok || k == "" || isUnsafeToolchainEnvKey(k) || isSecretEnvKey(k) {
-			continue
-		}
-		if clientEnv != nil {
-			if !defaultAllowedClientEnvKeys[k] || daemonResetEnvKeys[k] {
-				continue
-			}
-		}
-		merged[k] = v
+	src := clientEnv
+	if src == nil {
+		src = SanitizeClientEnv(baseEnv, nil, nil)
 	}
-	for k, v := range clientEnv {
+	keys := make([]string, 0, len(src))
+	for k := range src {
 		if k == "" || isUnsafeToolchainEnvKey(k) {
 			continue
 		}
-		merged[k] = v
-	}
-	keys := make([]string, 0, len(merged))
-	for k := range merged {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	out := make([]string, 0, len(keys))
 	for _, k := range keys {
-		out = append(out, k+"="+merged[k])
+		out = append(out, k+"="+src[k])
 	}
 	return out
 }

@@ -55,7 +55,7 @@ func runWorkerCheckWithProofCache(
 	defer outR.Close()
 
 	cmd := exec.CommandContext(ctx, binPath, "--sysroot", tc.Sysroot.String(), "--out-fd", "3", "--proof-cache-rpc")
-	cmd.Env = toolchain.StripUnsafeToolchainEnv(nil, toolchain.SanitizeClientEnv(os.Environ(), nil, nil))
+	cmd.Env = toolchain.StripUnsafeToolchainEnv(os.Environ(), nil)
 	cmd.ExtraFiles = []*os.File{outW}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -445,7 +445,7 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		defer outR.Close()
 
 		cmd := exec.CommandContext(ctx, binPath, "--sysroot", tc.Sysroot.String(), "--out-fd", "3")
-		cmd.Env = toolchain.StripUnsafeToolchainEnv(nil, toolchain.SanitizeClientEnv(os.Environ(), nil, nil))
+		cmd.Env = toolchain.StripUnsafeToolchainEnv(os.Environ(), nil)
 		cmd.ExtraFiles = []*os.File{outW}
 		stdin, err := cmd.StdinPipe()
 		if err != nil {

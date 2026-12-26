@@ -13,35 +13,49 @@ import (
 func TestStripUnsafeToolchainEnvFiltersBaseVarsAndSecrets(t *testing.T) {
 	baseEnv := []string{
 		"PATH=/usr/bin",
-		"HOME=/tmp/daemon-home",
-		"ELAN_TOOLCHAIN=daemon-stale-tc",
+		"HOME=/tmp/host-home",
+		"CC=/tmp/host-cc",
+		"ELAN_TOOLCHAIN=host-stale-tc",
 		"LEAN_PATH=/evil/path",
-		"DAEMON_ONLY_VAR=leaked",
+		"LEAN_FAST_DONOR=/tmp/donor",
+		"HOST_ONLY_VAR=leaked",
 		"MY_SECRET_TOKEN=topsecret",
 	}
 	clientEnv := map[string]string{
 		"ELAN_TOOLCHAIN": "client-tc",
 		"CLIENT_KEY":     "client-val",
+		"LEAN_PATH":      "/evil/client-path",
 	}
 
-	got := StripUnsafeToolchainEnv(baseEnv, clientEnv)
-	envMap := make(map[string]string, len(got))
-	for _, kv := range got {
-		k, v, ok := strings.Cut(kv, "=")
-		if ok {
-			envMap[k] = v
+	toMap := func(kvs []string) map[string]string {
+		m := make(map[string]string, len(kvs))
+		for _, kv := range kvs {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				m[k] = v
+			}
+		}
+		return m
+	}
+
+	// Non-nil clientEnv is authoritative and must not inherit baseEnv keys.
+	envWithClient := toMap(StripUnsafeToolchainEnv(baseEnv, clientEnv))
+	if envWithClient["ELAN_TOOLCHAIN"] != "client-tc" || envWithClient["CLIENT_KEY"] != "client-val" {
+		t.Fatalf("expected clientEnv entries preserved, got %v", envWithClient)
+	}
+	for _, forbidden := range []string{"PATH", "HOME", "CC", "LEAN_PATH", "LEAN_FAST_DONOR", "HOST_ONLY_VAR", "MY_SECRET_TOKEN"} {
+		if _, exists := envWithClient[forbidden]; exists {
+			t.Fatalf("expected %q omitted when clientEnv != nil, got %v", forbidden, envWithClient)
 		}
 	}
 
-	if envMap["PATH"] != "/usr/bin" || envMap["HOME"] != "/tmp/daemon-home" {
-		t.Fatalf("expected allowlisted base env vars preserved, got %v", envMap)
+	// Nil clientEnv sanitizes baseEnv via allowlist and strips unsafe/secret keys.
+	envFromBase := toMap(StripUnsafeToolchainEnv(baseEnv, nil))
+	if envFromBase["PATH"] != "/usr/bin" || envFromBase["HOME"] != "/tmp/host-home" || envFromBase["ELAN_TOOLCHAIN"] != "host-stale-tc" {
+		t.Fatalf("expected allowlisted baseEnv vars preserved when clientEnv == nil, got %v", envFromBase)
 	}
-	if envMap["ELAN_TOOLCHAIN"] != "client-tc" || envMap["CLIENT_KEY"] != "client-val" {
-		t.Fatalf("expected clientEnv entries preserved, got %v", envMap)
-	}
-	for _, forbidden := range []string{"LEAN_PATH", "DAEMON_ONLY_VAR", "MY_SECRET_TOKEN"} {
-		if _, exists := envMap[forbidden]; exists {
-			t.Fatalf("expected %q to be stripped when clientEnv != nil, got %v", forbidden, envMap)
+	for _, forbidden := range []string{"LEAN_PATH", "LEAN_FAST_DONOR", "HOST_ONLY_VAR", "MY_SECRET_TOKEN"} {
+		if _, exists := envFromBase[forbidden]; exists {
+			t.Fatalf("expected %q stripped when clientEnv == nil, got %v", forbidden, envFromBase)
 		}
 	}
 }
