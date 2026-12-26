@@ -247,6 +247,7 @@ func putStrictContentCacheWithCap(k StrictFileStamp, sum Hash256, maxEntries int
 const (
 	strictHashParallelThreshold = 32
 	strictHashMaxWorkers        = 16
+	strictHashBufSize           = 128 * 1024
 )
 
 // FileToHash identifies a regular file and its pre-stat metadata for batch content hashing.
@@ -255,7 +256,7 @@ type FileToHash struct {
 	Info fs.FileInfo
 }
 
-func hashAndCacheFile(path string, info fs.FileInfo, opts HashOptions) (Hash256, error) {
+func hashAndCacheFile(path string, info fs.FileInfo, buf []byte, opts HashOptions) (Hash256, error) {
 	var sum Hash256
 	target := info
 	if target == nil || target.Mode()&fs.ModeSymlink != 0 {
@@ -281,7 +282,8 @@ func hashAndCacheFile(path string, info fs.FileInfo, opts HashOptions) (Hash256,
 		return sum, fmt.Errorf("%s is not a regular file", path)
 	}
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	// Hide (*os.File).WriteTo so CopyBuffer uses the worker's buffer.
+	if _, err := io.CopyBuffer(h, struct{ io.Reader }{f}, buf); err != nil {
 		return sum, err
 	}
 	h.Sum(sum[:0])
@@ -314,7 +316,7 @@ func hashAndCacheFile(path string, info fs.FileInfo, opts HashOptions) (Hash256,
 
 // StrictHashFile computes the SHA-256 digest of path directly from file contents.
 func StrictHashFile(path string) (Hash256, error) {
-	return hashAndCacheFile(path, nil, HashOptions{NoCache: true})
+	return hashAndCacheFile(path, nil, nil, HashOptions{NoCache: true})
 }
 
 // StrictHashFilesWithOptions hashes files by content in index order, reusing in-memory and
@@ -345,9 +347,10 @@ func strictHashUncached(
 	}
 	workers = min(workers, len(uncached))
 	if workers <= 1 {
+		buf := make([]byte, strictHashBufSize)
 		for _, idx := range uncached {
 			path, info := at(idx)
-			sum, err := hashAndCacheFile(path, info, opts)
+			sum, err := hashAndCacheFile(path, info, buf, opts)
 			if err != nil {
 				return fmt.Errorf("strict hash %s: %w", path, err)
 			}
@@ -362,6 +365,7 @@ func strictHashUncached(
 	for worker := 0; worker < workers; worker++ {
 		go func() {
 			defer wg.Done()
+			buf := make([]byte, strictHashBufSize)
 			for {
 				pos := int(next.Add(1) - 1)
 				if pos >= len(uncached) {
@@ -369,7 +373,7 @@ func strictHashUncached(
 				}
 				idx := uncached[pos]
 				path, info := at(idx)
-				sum, err := hashAndCacheFile(path, info, opts)
+				sum, err := hashAndCacheFile(path, info, buf, opts)
 				if err != nil {
 					errs[pos] = fmt.Errorf("strict hash %s: %w", path, err)
 					continue
@@ -458,7 +462,7 @@ func StrictHashFileWithOptions(path string, info fs.FileInfo, opts HashOptions) 
 			}
 		}
 	}
-	return hashAndCacheFile(path, info, opts)
+	return hashAndCacheFile(path, info, nil, opts)
 }
 
 // WriteFileHashWithOptions writes a framed SHA-256 content hash to w.

@@ -655,6 +655,43 @@ func TestWriteFramedAndFramedSHA256Parity(t *testing.T) {
 	}
 }
 
+func TestStrictHashFilesReusesBuffers(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "file")
+	data := bytes.Repeat([]byte{'a'}, (128<<10)+1)
+	data[len(data)-1] = 'b'
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts := HashOptions{NoCache: true}
+	files := make([]FileToHash, 256)
+	for i := range files {
+		files[i].Path = path
+	}
+
+	// Even 16 workers with 128 KiB each need only 8 KiB per file in this batch.
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	sums, err := StrictHashFilesWithOptions(files, opts)
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perFile := (after.TotalAlloc - before.TotalAlloc) / uint64(len(files)); perFile >= 16<<10 {
+		t.Fatalf("allocated %d bytes per file with reusable buffers", perFile)
+	}
+	want := sha256.Sum256(data)
+	for i, sum := range sums {
+		if sum != want {
+			t.Fatalf("file %d: got %x, want %x", i, sum, want)
+		}
+	}
+	files[0].Path = dir
+	if _, err := StrictHashFilesWithOptions(files[:1], opts); err == nil {
+		t.Fatal("expected an error hashing a directory")
+	}
+}
+
 func TestStrictHashFilesWithOptionsSerialVsParallelAndErrors(t *testing.T) {
 	resetStrictContentCacheForTest(t)
 
