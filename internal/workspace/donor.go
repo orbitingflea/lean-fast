@@ -456,7 +456,7 @@ func computePkgSearchTreeHashAndMTime(d string, hashOpts fsutil.HashOptions) (Ha
 	if !hashOpts.NoCache && hashOpts.Cache != nil && len(entries) > 0 {
 		hashOpts.Cache.PrefetchDir(realRoot)
 	}
-	if err := fsutil.WriteTreeFileHashesWithOptions(h, entries, true, hashOpts); err != nil {
+	if err := fsutil.WriteTreeFileHashesWithOptions(h, entries, hashOpts); err != nil {
 		return Hash256{}, time.Time{}, err
 	}
 	if withParentNatLibs {
@@ -524,7 +524,7 @@ func hashNativeLibsInDir(h io.Writer, dir string, hashOpts fsutil.HashOptions) (
 	}
 	for _, lf := range libs {
 		fsutil.WriteFramed(h, []byte("natlib:"+lf.name))
-		if err := fsutil.WriteStatStampOrContentWithOptions(h, lf.path, lf.info, true, hashOpts); err != nil {
+		if err := fsutil.WriteFileHashWithOptions(h, lf.path, lf.info, hashOpts); err != nil {
 			return time.Time{}, err
 		}
 	}

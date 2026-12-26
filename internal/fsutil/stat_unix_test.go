@@ -4,6 +4,8 @@ package fsutil
 
 import (
 	"math"
+	"os"
+	"path/filepath"
 	"syscall"
 	"testing"
 )
@@ -30,5 +32,46 @@ func TestStatInodeUnixBlocks(t *testing.T) {
 	}
 	if got := StatInode(fakeInfo{size: 10, sys: (*syscall.Stat_t)(nil)}); got != (InodeMeta{Nlink: 1, AllocBytes: 10}) {
 		t.Errorf("nil *Stat_t: StatInode = %+v", got)
+	}
+}
+
+func TestHashRejectsSpecialFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "device")
+	if err := os.Symlink(os.DevNull, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CollectDirTree(dir, nil); err == nil {
+		t.Error("collected a symlink to a device")
+	}
+	if _, err := StrictHashFile(path); err == nil {
+		t.Error("hashed a symlink to a device")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StrictHashFilesWithOptions([]FileToHash{{Path: path, Info: info}}, HashOptions{}); err == nil {
+		t.Error("batch hashed a device")
+	}
+}
+
+func TestHashRejectsReplacedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "entry")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StrictHashFileWithOptions(path, info, HashOptions{NoCache: true}); err == nil {
+		t.Fatal("hashed a FIFO after a regular file was replaced")
 	}
 }

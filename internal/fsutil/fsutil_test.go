@@ -36,7 +36,7 @@ func TestStrictHashSameSizeSameMtimeAndTreeErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	var b1, b2 bytes.Buffer
-	if err := WriteTreeFileHashesWithOptions(&b1, entries1, true, HashOptions{}); err != nil {
+	if err := WriteTreeFileHashesWithOptions(&b1, entries1, HashOptions{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -67,7 +67,7 @@ func TestStrictHashSameSizeSameMtimeAndTreeErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := WriteTreeFileHashesWithOptions(&b2, entries2, true, HashOptions{}); err != nil {
+	if err := WriteTreeFileHashesWithOptions(&b2, entries2, HashOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if bytes.Equal(b1.Bytes(), b2.Bytes()) {
@@ -353,14 +353,14 @@ func TestFileDigestCacheEquivalenceBypassAndTOCTOU(t *testing.T) {
 
 	// Ground truth uncached digest framing (NoCache: true, nil cache).
 	var golden bytes.Buffer
-	if err := WriteTreeFileHashesWithOptions(&golden, entries, true, HashOptions{NoCache: true}); err != nil {
+	if err := WriteTreeFileHashesWithOptions(&golden, entries, HashOptions{NoCache: true}); err != nil {
 		t.Fatal(err)
 	}
 
 	// Cold run populates persistent cache (80 misses, 80 stores).
 	cache := newMemDigestCache()
 	var cold bytes.Buffer
-	if err := WriteTreeFileHashesWithOptions(&cold, entries, true, HashOptions{Cache: cache}); err != nil {
+	if err := WriteTreeFileHashesWithOptions(&cold, entries, HashOptions{Cache: cache}); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(cold.Bytes(), golden.Bytes()) {
@@ -378,7 +378,7 @@ func TestFileDigestCacheEquivalenceBypassAndTOCTOU(t *testing.T) {
 
 	cache.hits, cache.misses, cache.stores = 0, 0, 0
 	var warm bytes.Buffer
-	if err := WriteTreeFileHashesWithOptions(&warm, entries, true, HashOptions{Cache: cache}); err != nil {
+	if err := WriteTreeFileHashesWithOptions(&warm, entries, HashOptions{Cache: cache}); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(warm.Bytes(), golden.Bytes()) {
@@ -414,7 +414,7 @@ func TestFileDigestCacheEquivalenceBypassAndTOCTOU(t *testing.T) {
 		t.Fatalf("NoCache returned cached poison %x instead of live %x", bypassSum, realSum)
 	}
 	var bypassBuf bytes.Buffer
-	if err := WriteTreeFileHashesWithOptions(&bypassBuf, entries, true, HashOptions{Cache: cache, NoCache: true}); err != nil {
+	if err := WriteTreeFileHashesWithOptions(&bypassBuf, entries, HashOptions{Cache: cache, NoCache: true}); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(bypassBuf.Bytes(), golden.Bytes()) {
@@ -606,7 +606,7 @@ func TestWriteFramedAndFramedSHA256Parity(t *testing.T) {
 		}
 	}
 
-	// Verify FramedSHA256 matches raw sha256 + WriteFramed/WriteStatStamp across buffer flushes.
+	// Verify FramedSHA256 matches raw sha256 + WriteFramed/WriteUint64 across buffer flushes.
 	ref := sha256.New()
 	fw := AcquireFramedSHA256()
 	defer fw.Release()
@@ -644,7 +644,8 @@ func TestWriteFramedAndFramedSHA256Parity(t *testing.T) {
 		WriteFramed(ref, []byte(strconv.Itoa(iv)))
 		fw.WriteFramedInt(iv)
 	}
-	WriteStatStamp(ref, st)
+	WriteUint64(ref, uint64(st.Size()))
+	WriteUint64(ref, uint64(st.ModTime().UnixNano()))
 	fw.WriteStatStamp(st)
 
 	wantHex := hex.EncodeToString(ref.Sum(nil))

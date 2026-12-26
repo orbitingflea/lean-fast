@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 )
 
 // Hash256 is a fixed 32-byte SHA-256 digest used across CAS, toolchain, and external asset keys.
@@ -47,15 +48,6 @@ func WriteFramed(w io.Writer, b []byte) {
 		n = copy(bp[:], b)
 		_, _ = w.Write(bp[:n])
 	}
-	frameScratchPool.Put(bp)
-}
-
-// WriteStatStamp appends size and nanosecond mtime metadata to w.
-func WriteStatStamp(w io.Writer, st fs.FileInfo) {
-	bp := frameScratchPool.Get().(*[512]byte)
-	binary.BigEndian.PutUint64(bp[0:8], uint64(st.Size()))
-	binary.BigEndian.PutUint64(bp[8:16], uint64(st.ModTime().UnixNano()))
-	_, _ = w.Write(bp[:16])
 	frameScratchPool.Put(bp)
 }
 
@@ -252,35 +244,9 @@ func putStrictContentCacheWithCap(k StrictFileStamp, sum Hash256, maxEntries int
 	strictContentMu.Unlock()
 }
 
-func sha256FileWithBuf(path string, buf []byte) (Hash256, error) {
-	sum, _, _, err := sha256FileWithBufAndStat(path, buf)
-	return sum, err
-}
-
-func sha256FileWithBufAndStat(path string, buf []byte) (Hash256, StrictFileStamp, bool, error) {
-	var zero Hash256
-	f, err := os.Open(path)
-	if err != nil {
-		return zero, StrictFileStamp{}, false, err
-	}
-	defer func() { _ = f.Close() }()
-	h := sha256.New()
-	if _, err := io.CopyBuffer(h, f, buf); err != nil {
-		return zero, StrictFileStamp{}, false, err
-	}
-	copy(zero[:], h.Sum(nil))
-	fdInfo, fdErr := f.Stat()
-	if fdErr != nil {
-		return zero, StrictFileStamp{}, false, nil
-	}
-	fdKey, ok := StrictStampFromStat(fdInfo)
-	return zero, fdKey, ok, nil
-}
-
 const (
 	strictHashParallelThreshold = 32
 	strictHashMaxWorkers        = 16
-	strictHashBufSize           = 128 * 1024
 )
 
 // FileToHash identifies a regular file and its pre-stat metadata for batch content hashing.
@@ -289,32 +255,58 @@ type FileToHash struct {
 	Info fs.FileInfo
 }
 
-// hashAndCacheFile hashes path from disk and memoizes sum in both the in-memory
-// cache and opts.Cache only if the opened descriptor stat and post-read os.Stat
-// both match the pre-read stamp k (TOCTOU-safe against concurrent modifications).
-func hashAndCacheFile(path string, info fs.FileInfo, buf []byte, opts HashOptions) (Hash256, error) {
-	if buf == nil {
-		buf = make([]byte, strictHashBufSize)
+func hashAndCacheFile(path string, info fs.FileInfo, opts HashOptions) (Hash256, error) {
+	var sum Hash256
+	target := info
+	if target == nil || target.Mode()&fs.ModeSymlink != 0 {
+		var err error
+		target, err = os.Stat(path)
+		if err != nil {
+			return sum, err
+		}
 	}
-	if opts.NoCache {
-		return sha256FileWithBuf(path, buf)
+	if !target.Mode().IsRegular() {
+		return sum, fmt.Errorf("%s is not a regular file", path)
 	}
-	k, ok := StrictStampFromStat(info)
-	if !ok {
-		return sha256FileWithBuf(path, buf)
-	}
-	sum, fdKey, fdOK, err := sha256FileWithBufAndStat(path, buf)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return sum, err
 	}
-	if fdOK && fdKey == k {
-		if postInfo, sErr := os.Stat(path); sErr == nil {
-			if postKey, postOK := StrictStampFromStat(postInfo); postOK && postKey == k {
-				putStrictContentCache(k, sum)
-				if opts.Cache != nil {
-					opts.Cache.StoreDigest(filepath.Clean(path), k, sum)
-				}
-			}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil {
+		return sum, err
+	}
+	if !opened.Mode().IsRegular() {
+		return sum, fmt.Errorf("%s is not a regular file", path)
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return sum, err
+	}
+	h.Sum(sum[:0])
+	if opts.NoCache {
+		return sum, nil
+	}
+	key, ok := StrictStampFromStat(info)
+	if !ok {
+		return sum, nil
+	}
+	fdInfo, err := f.Stat()
+	if err != nil {
+		return sum, nil
+	}
+	if fdKey, ok := StrictStampFromStat(fdInfo); !ok || fdKey != key {
+		return sum, nil
+	}
+	postInfo, err := os.Stat(path)
+	if err != nil {
+		return sum, nil
+	}
+	if postKey, ok := StrictStampFromStat(postInfo); ok && postKey == key {
+		putStrictContentCache(key, sum)
+		if opts.Cache != nil {
+			opts.Cache.StoreDigest(filepath.Clean(path), key, sum)
 		}
 	}
 	return sum, nil
@@ -322,7 +314,7 @@ func hashAndCacheFile(path string, info fs.FileInfo, buf []byte, opts HashOption
 
 // StrictHashFile computes the SHA-256 digest of path directly from file contents.
 func StrictHashFile(path string) (Hash256, error) {
-	return sha256FileWithBuf(path, make([]byte, strictHashBufSize))
+	return hashAndCacheFile(path, nil, HashOptions{NoCache: true})
 }
 
 // StrictHashFilesWithOptions hashes files by content in index order, reusing in-memory and
@@ -353,10 +345,9 @@ func strictHashUncached(
 	}
 	workers = min(workers, len(uncached))
 	if workers <= 1 {
-		buf := make([]byte, strictHashBufSize)
 		for _, idx := range uncached {
 			path, info := at(idx)
-			sum, err := hashAndCacheFile(path, info, buf, opts)
+			sum, err := hashAndCacheFile(path, info, opts)
 			if err != nil {
 				return fmt.Errorf("strict hash %s: %w", path, err)
 			}
@@ -371,7 +362,6 @@ func strictHashUncached(
 	for worker := 0; worker < workers; worker++ {
 		go func() {
 			defer wg.Done()
-			buf := make([]byte, strictHashBufSize)
 			for {
 				pos := int(next.Add(1) - 1)
 				if pos >= len(uncached) {
@@ -379,7 +369,7 @@ func strictHashUncached(
 				}
 				idx := uncached[pos]
 				path, info := at(idx)
-				sum, err := hashAndCacheFile(path, info, buf, opts)
+				sum, err := hashAndCacheFile(path, info, opts)
 				if err != nil {
 					errs[pos] = fmt.Errorf("strict hash %s: %w", path, err)
 					continue
@@ -468,17 +458,11 @@ func StrictHashFileWithOptions(path string, info fs.FileInfo, opts HashOptions) 
 			}
 		}
 	}
-	return hashAndCacheFile(path, info, nil, opts)
+	return hashAndCacheFile(path, info, opts)
 }
 
-// WriteStatStampOrContentWithOptions writes either a SHA-256 content hash (when strict is true,
-// using opts for persistent digest caching or cache bypass) or a stat stamp to w. Under strict
-// mode, read errors fail loudly rather than falling back to stat metadata.
-func WriteStatStampOrContentWithOptions(w io.Writer, path string, info fs.FileInfo, strict bool, opts HashOptions) error {
-	if !strict {
-		WriteStatStamp(w, info)
-		return nil
-	}
+// WriteFileHashWithOptions writes a framed SHA-256 content hash to w.
+func WriteFileHashWithOptions(w io.Writer, path string, info fs.FileInfo, opts HashOptions) error {
 	sum, err := StrictHashFileWithOptions(path, info, opts)
 	if err != nil {
 		return fmt.Errorf("strict hash %s: %w", path, err)
@@ -591,6 +575,9 @@ func CollectDirTree(root string, skip func(rel string, d fs.DirEntry) (bool, err
 		if infos[i].IsDir() {
 			continue
 		}
+		if !infos[i].Mode().IsRegular() {
+			return nil, fmt.Errorf("%s is not a regular file", c.path)
+		}
 		entries = append(entries, TreeFileEntry{
 			Rel:  c.rel,
 			Path: c.path,
@@ -601,19 +588,9 @@ func CollectDirTree(root string, skip func(rel string, d fs.DirEntry) (bool, err
 	return entries, nil
 }
 
-// WriteTreeFileHashesWithOptions deterministically hashes entries into w, computing strict
-// SHA-256 content hashes in parallel when strict is true (using opts for persistent digest
-// caching or cache bypass) and failing on any read error.
-func WriteTreeFileHashesWithOptions(w io.Writer, entries []TreeFileEntry, strict bool, opts HashOptions) error {
+// WriteTreeFileHashesWithOptions writes relative paths and content hashes in entry order.
+func WriteTreeFileHashesWithOptions(w io.Writer, entries []TreeFileEntry, opts HashOptions) error {
 	WriteUint64(w, uint64(len(entries)))
-	if !strict {
-		for _, e := range entries {
-			WriteFramed(w, []byte(e.Rel))
-			WriteStatStamp(w, e.Info)
-		}
-		return nil
-	}
-
 	WriteFramed(w, []byte("LF_STRICT_TREE_V1"))
 	results, err := strictHashBatch(len(entries), func(i int) (string, fs.FileInfo) {
 		return entries[i].Path, entries[i].Info

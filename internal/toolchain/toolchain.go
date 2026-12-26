@@ -30,11 +30,10 @@ type ToolchainDigestSummaryCache interface {
 
 // Toolchain describes a verified Lean toolchain sysroot and content/stat digest.
 type Toolchain struct {
-	RawID      string         `json:"raw_id"`
-	Sanitized  string         `json:"sanitized"`
-	Sysroot    SysrootDir     `json:"sysroot"`
-	Digest     fsutil.Hash256 `json:"-"`
-	SourceFile string         `json:"source_file,omitempty"`
+	RawID     string         `json:"raw_id"`
+	Sanitized string         `json:"sanitized"`
+	Sysroot   SysrootDir     `json:"sysroot"`
+	Digest    fsutil.Hash256 `json:"-"`
 }
 
 // ResolveOptions configures toolchain lookup.
@@ -56,7 +55,7 @@ func SanitizeToolchainID(raw string) string {
 
 // Resolve locates and hashes the Lean toolchain for startPath without invoking `lake`.
 func Resolve(ctx context.Context, startPath string, opts ResolveOptions) (Toolchain, error) {
-	rawID, srcFile, err := findLeanToolchainID(startPath, opts.FallbackDirs)
+	rawID, err := findLeanToolchainID(startPath, opts.FallbackDirs)
 	if err != nil {
 		return Toolchain{}, err
 	}
@@ -75,7 +74,7 @@ func Resolve(ctx context.Context, startPath string, opts ResolveOptions) (Toolch
 		if fbErr != nil {
 			return Toolchain{}, fmt.Errorf("no lean-toolchain file found from %q and elan fallback failed: %w", startPath, fbErr)
 		}
-		return finalizeToolchain(fbID, SanitizeToolchainID(fbID), sysroot, "", hashOpts, opts.ReuseToolchain)
+		return finalizeToolchain(fbID, SanitizeToolchainID(fbID), sysroot, hashOpts, opts.ReuseToolchain)
 	}
 
 	sanitized := SanitizeToolchainID(rawID)
@@ -83,7 +82,7 @@ func Resolve(ctx context.Context, startPath string, opts ResolveOptions) (Toolch
 	if err == nil && elanHome != "" {
 		cand := filepath.Join(elanHome, "toolchains", sanitized)
 		if info, statErr := os.Stat(cand); statErr == nil && info.IsDir() {
-			return finalizeToolchain(rawID, sanitized, cand, srcFile, hashOpts, opts.ReuseToolchain)
+			return finalizeToolchain(rawID, sanitized, cand, hashOpts, opts.ReuseToolchain)
 		}
 	}
 
@@ -91,10 +90,10 @@ func Resolve(ctx context.Context, startPath string, opts ResolveOptions) (Toolch
 	if fbErr != nil {
 		return Toolchain{}, fmt.Errorf("lean toolchain %q (dir %q) not installed under elan: %w", rawID, sanitized, fbErr)
 	}
-	return finalizeToolchain(rawID, sanitized, sysroot, srcFile, hashOpts, opts.ReuseToolchain)
+	return finalizeToolchain(rawID, sanitized, sysroot, hashOpts, opts.ReuseToolchain)
 }
 
-func finalizeToolchain(rawID, sanitized, rawSysroot, srcFile string, hashOpts fsutil.HashOptions, reuse *Toolchain) (Toolchain, error) {
+func finalizeToolchain(rawID, sanitized, rawSysroot string, hashOpts fsutil.HashOptions, reuse *Toolchain) (Toolchain, error) {
 	realSys, evalErr := filepath.EvalSymlinks(rawSysroot)
 	if evalErr != nil {
 		realSys = filepath.Clean(rawSysroot)
@@ -102,11 +101,10 @@ func finalizeToolchain(rawID, sanitized, rawSysroot, srcFile string, hashOpts fs
 	sys := SysrootDir(realSys)
 	if evalErr == nil && !hashOpts.NoCache && canReuseToolchainDigest(rawID, realSys, reuse) {
 		return Toolchain{
-			RawID:      rawID,
-			Sanitized:  sanitized,
-			Sysroot:    sys,
-			Digest:     reuse.Digest,
-			SourceFile: srcFile,
+			RawID:     rawID,
+			Sanitized: sanitized,
+			Sysroot:   sys,
+			Digest:    reuse.Digest,
 		}, nil
 	}
 	digest, err := computeToolchainDigest(rawID, realSys, sys, hashOpts)
@@ -114,11 +112,10 @@ func finalizeToolchain(rawID, sanitized, rawSysroot, srcFile string, hashOpts fs
 		return Toolchain{}, err
 	}
 	return Toolchain{
-		RawID:      rawID,
-		Sanitized:  sanitized,
-		Sysroot:    sys,
-		Digest:     digest,
-		SourceFile: srcFile,
+		RawID:     rawID,
+		Sanitized: sanitized,
+		Sysroot:   sys,
+		Digest:    digest,
 	}, nil
 }
 
@@ -133,16 +130,14 @@ func canReuseToolchainDigest(rawID, realSys string, reuse *Toolchain) bool {
 func computeToolchainDigest(rawID, realSys string, sys SysrootDir, hashOpts fsutil.HashOptions) (fsutil.Hash256, error) {
 	libLeanDir := string(sys.LibLeanDir())
 
-	if err := verifyExecutable(sys.BinLean()); err != nil {
+	leanBin, leancBin := sys.BinLean(), sys.BinLeanc()
+	leanInfo, err := verifyExecutable(leanBin)
+	if err != nil {
 		return fsutil.Hash256{}, fmt.Errorf("toolchain %q missing lean binary: %w", rawID, err)
 	}
-	if err := verifyExecutable(sys.BinLeanc()); err != nil {
+	leancInfo, err := verifyExecutable(leancBin)
+	if err != nil {
 		return fsutil.Hash256{}, fmt.Errorf("toolchain %q missing leanc binary: %w", rawID, err)
-	}
-	leanBin := sys.BinLean()
-	leanInfo, err := os.Stat(leanBin)
-	if err != nil || leanInfo.IsDir() {
-		return fsutil.Hash256{}, fmt.Errorf("toolchain %q missing %s", rawID, leanBin)
 	}
 	initOlean := filepath.Join(libLeanDir, "Init.olean")
 	initInfo, err := os.Stat(initOlean)
@@ -171,23 +166,14 @@ func computeToolchainDigest(rawID, realSys string, sys SysrootDir, hashOpts fsut
 		return fsutil.Hash256{}, fmt.Errorf("walk toolchain lib dir %s: %w", libLeanDir, err)
 	}
 
-	var extraBins []namedToolchainFile
-	for _, binPath := range []string{sys.BinLeanc(), sys.binLake()} {
-		st, sErr := os.Stat(binPath)
-		if sErr != nil {
-			if os.IsNotExist(sErr) {
-				continue
-			}
-			return fsutil.Hash256{}, fmt.Errorf("stat toolchain binary %s: %w", binPath, sErr)
+	extraBins := []namedToolchainFile{{name: filepath.Base(leancBin), path: leancBin, info: leancInfo}}
+	lakeBin := sys.binLake()
+	if st, err := os.Stat(lakeBin); err == nil {
+		if !st.IsDir() {
+			extraBins = append(extraBins, namedToolchainFile{name: filepath.Base(lakeBin), path: lakeBin, info: st})
 		}
-		if st.IsDir() {
-			continue
-		}
-		extraBins = append(extraBins, namedToolchainFile{
-			name: filepath.Base(binPath),
-			path: binPath,
-			info: st,
-		})
+	} else if !os.IsNotExist(err) {
+		return fsutil.Hash256{}, fmt.Errorf("stat toolchain binary %s: %w", lakeBin, err)
 	}
 
 	var shlib *namedToolchainFile
@@ -232,26 +218,26 @@ func computeToolchainDigest(rawID, realSys string, sys SysrootDir, hashOpts fsut
 	fsutil.WriteFramed(h, []byte("LFTC3_STRICT"))
 	fsutil.WriteFramed(h, []byte(rawID))
 	fsutil.WriteFramed(h, []byte(realSys))
-	if err := fsutil.WriteStatStampOrContentWithOptions(h, leanFile.path, leanFile.info, true, hashOpts); err != nil {
+	if err := fsutil.WriteFileHashWithOptions(h, leanFile.path, leanFile.info, hashOpts); err != nil {
 		return fsutil.Hash256{}, fmt.Errorf("hash lean binary: %w", err)
 	}
 	for _, b := range extraBins {
 		fsutil.WriteFramed(h, []byte(b.name))
-		if err := fsutil.WriteStatStampOrContentWithOptions(h, b.path, b.info, true, hashOpts); err != nil {
+		if err := fsutil.WriteFileHashWithOptions(h, b.path, b.info, hashOpts); err != nil {
 			return fsutil.Hash256{}, fmt.Errorf("hash toolchain binary %s: %w", b.path, err)
 		}
 	}
-	if err := fsutil.WriteStatStampOrContentWithOptions(h, initFile.path, initFile.info, true, hashOpts); err != nil {
+	if err := fsutil.WriteFileHashWithOptions(h, initFile.path, initFile.info, hashOpts); err != nil {
 		return fsutil.Hash256{}, fmt.Errorf("hash Init.olean: %w", err)
 	}
 	if shlib != nil {
 		fsutil.WriteFramed(h, []byte(shlib.name))
-		if err := fsutil.WriteStatStampOrContentWithOptions(h, shlib.path, shlib.info, true, hashOpts); err != nil {
+		if err := fsutil.WriteFileHashWithOptions(h, shlib.path, shlib.info, hashOpts); err != nil {
 			return fsutil.Hash256{}, fmt.Errorf("hash shared library %s: %w", shlib.path, err)
 		}
 	}
 
-	if err := fsutil.WriteTreeFileHashesWithOptions(h, sysEntries, true, hashOpts); err != nil {
+	if err := fsutil.WriteTreeFileHashesWithOptions(h, sysEntries, hashOpts); err != nil {
 		return fsutil.Hash256{}, fmt.Errorf("hash toolchain sysroot %s: %w", libLeanDir, err)
 	}
 
@@ -462,21 +448,21 @@ func toolchainFilesUnchanged(
 	return !changed.Load()
 }
 
-func verifyExecutable(p string) error {
+func verifyExecutable(p string) (fs.FileInfo, error) {
 	st, err := os.Stat(p)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if st.IsDir() {
-		return fmt.Errorf("%s is a directory", p)
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", p)
 	}
 	if runtime.GOOS != "windows" && st.Mode()&0o111 == 0 {
-		return fmt.Errorf("%s is not executable", p)
+		return nil, fmt.Errorf("%s is not executable", p)
 	}
-	return nil
+	return st, nil
 }
 
-func findLeanToolchainID(startPath string, fallbackDirs []string) (string, string, error) {
+func findLeanToolchainID(startPath string, fallbackDirs []string) (string, error) {
 	roots := make([]string, 0, 1+len(fallbackDirs))
 	if strings.TrimSpace(startPath) != "" {
 		roots = append(roots, startPath)
@@ -496,9 +482,9 @@ func findLeanToolchainID(startPath string, fallbackDirs []string) (string, strin
 			if data, readErr := os.ReadFile(tcFile); readErr == nil {
 				id := fsutil.FirstNonEmptyLine(data)
 				if id == "" {
-					return "", tcFile, fmt.Errorf("empty lean-toolchain file at %s", tcFile)
+					return "", fmt.Errorf("empty lean-toolchain file at %s", tcFile)
 				}
-				return id, tcFile, nil
+				return id, nil
 			}
 			parent := filepath.Dir(dir)
 			if parent == dir {
@@ -507,7 +493,7 @@ func findLeanToolchainID(startPath string, fallbackDirs []string) (string, strin
 			dir = parent
 		}
 	}
-	return "", "", nil
+	return "", nil
 }
 
 func resolveElanHome(clientEnv map[string]string) (string, error) {
