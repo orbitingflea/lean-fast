@@ -2,11 +2,13 @@ package check
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -797,6 +799,291 @@ func TestExportResolvedArtifactsGenerationConsistency(t *testing.T) {
 	if f == nil || f.Kind != abstract.ErrCanceled || v != "old" || w != "old" || hasTmp(outDir) {
 		t.Fatalf("mid-staging cancel: f=%+v v=%q w=%q hasTmp=%v", f, v, w, hasTmp(outDir))
 	}
+}
+
+func TestExportResolvedArtifactsHardLinkFallback(t *testing.T) {
+	ctx := context.Background()
+	writePart := func(dir, rel, body string) string {
+		p := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	hasTmp := func(dir string) bool {
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range ents {
+			if isExportTempFilename(e.Name()) {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, tc := range []struct {
+		name    string
+		linkErr error
+	}{
+		{name: "eopnotsupp", linkErr: syscall.EOPNOTSUPP},
+		{name: "eperm", linkErr: syscall.EPERM},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origLink := exportLinkFile
+			origRename := exportRenameFile
+			t.Cleanup(func() {
+				exportLinkFile = origLink
+				exportRenameFile = origRename
+			})
+			exportLinkFile = func(string, string) error { return tc.linkErr }
+
+			srcV1, srcV2, outDir := t.TempDir(), t.TempDir(), t.TempDir()
+			v1Olean := writePart(srcV1, "Pkg/Mod.olean", "olean-v1")
+			v1Server := writePart(srcV1, "Pkg/Mod.olean.server", "server-v1")
+			v1IR := writePart(srcV1, "Pkg/Mod.ir", "ir-v1")
+			resolvedV1 := map[string]workspace.ResolvedModuleArtifact{
+				"Pkg.Mod": {
+					Module:        "Pkg.Mod",
+					BaseOleanPath: v1Olean,
+					OleanParts:    []string{v1Olean, v1Server},
+					IRParts:       []string{v1IR},
+					Unstubbed:     true,
+				},
+			}
+			if f := exportResolvedArtifacts(ctx, outDir, resolvedV1, false); f != nil {
+				t.Fatalf("initial export failed: %+v", f)
+			}
+
+			v2Olean := writePart(srcV2, "Pkg/Mod.olean", "olean-v2")
+			v2Priv := writePart(srcV2, "Pkg/Mod.olean.private", "priv-v2")
+			resolvedV2 := map[string]workspace.ResolvedModuleArtifact{
+				"Pkg.Mod": {
+					Module:        "Pkg.Mod",
+					BaseOleanPath: v2Olean,
+					OleanParts:    []string{v2Olean, v2Priv},
+					Unstubbed:     true,
+				},
+			}
+			if f := exportResolvedArtifacts(ctx, outDir, resolvedV2, false); f != nil {
+				t.Fatalf("update export without hard links failed: %+v", f)
+			}
+			if got, err := os.ReadFile(filepath.Join(outDir, "Pkg", "Mod.olean")); err != nil || string(got) != "olean-v2" {
+				t.Fatalf("updated Mod.olean = %q, err=%v", string(got), err)
+			}
+			if got, err := os.ReadFile(filepath.Join(outDir, "Pkg", "Mod.olean.private")); err != nil || string(got) != "priv-v2" {
+				t.Fatalf("updated Mod.olean.private = %q, err=%v", string(got), err)
+			}
+			for _, gone := range []string{"Mod.olean.server", "Mod.ir"} {
+				if _, err := os.Stat(filepath.Join(outDir, "Pkg", gone)); !os.IsNotExist(err) {
+					t.Fatalf("expected stale companion %s to be removed, stat err=%v", gone, err)
+				}
+			}
+			if hasTmp(filepath.Join(outDir, "Pkg")) {
+				t.Fatalf("leftover temp or backup files after fallback update")
+			}
+
+			srcV3 := t.TempDir()
+			v3Olean := writePart(srcV3, "Pkg/Mod.olean", "olean-v3")
+			v3Server := writePart(srcV3, "Pkg/Mod.olean.server", "server-v3")
+			resolvedV3 := map[string]workspace.ResolvedModuleArtifact{
+				"Pkg.Mod": {
+					Module:        "Pkg.Mod",
+					BaseOleanPath: v3Olean,
+					OleanParts:    []string{v3Olean, v3Server},
+					Unstubbed:     true,
+				},
+			}
+			failTarget := filepath.Join(outDir, "Pkg", "Mod.olean.server")
+			exportRenameFile = func(oldpath, newpath string) error {
+				if newpath == failTarget {
+					return errors.New("simulated commit rename failure")
+				}
+				return origRename(oldpath, newpath)
+			}
+			f := exportResolvedArtifacts(ctx, outDir, resolvedV3, false)
+			if f == nil || !strings.Contains(f.Message, "simulated commit rename failure") {
+				t.Fatalf("expected commit failure, got %+v", f)
+			}
+			if strings.Contains(f.Message, "rollback errors") {
+				t.Fatalf("unexpected rollback error: %+v", f)
+			}
+			if got, err := os.ReadFile(filepath.Join(outDir, "Pkg", "Mod.olean")); err != nil || string(got) != "olean-v2" {
+				t.Fatalf("rollback must restore Mod.olean to olean-v2, got %q err=%v", string(got), err)
+			}
+			if got, err := os.ReadFile(filepath.Join(outDir, "Pkg", "Mod.olean.private")); err != nil || string(got) != "priv-v2" {
+				t.Fatalf("rollback must preserve Mod.olean.private, got %q err=%v", string(got), err)
+			}
+			if _, err := os.Stat(failTarget); !os.IsNotExist(err) {
+				t.Fatalf("failed target %s must not exist, stat err=%v", failTarget, err)
+			}
+			if hasTmp(filepath.Join(outDir, "Pkg")) {
+				t.Fatalf("leftover temp or backup files after fallback rollback")
+			}
+		})
+	}
+}
+
+func TestExportResolvedArtifactsRollbackReportsNewFileRemoveError(t *testing.T) {
+	ctx := context.Background()
+	writePart := func(dir, rel, body string) string {
+		p := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	origRename := exportRenameFile
+	origRemove := exportRemoveFile
+	t.Cleanup(func() {
+		exportRenameFile = origRename
+		exportRemoveFile = origRemove
+	})
+
+	srcDir, outDir := t.TempDir(), t.TempDir()
+	dstOlean := writePart(outDir, "Pkg/Mod.olean", "old-olean")
+	dstIR := writePart(outDir, "Pkg/Mod.ir", "old-ir")
+
+	srcOlean := writePart(srcDir, "Pkg/Mod.olean", "new-olean")
+	srcServer := writePart(srcDir, "Pkg/Mod.olean.server", "new-server")
+	srcPriv := writePart(srcDir, "Pkg/Mod.olean.private", "new-priv")
+
+	newServerDst := filepath.Join(outDir, "Pkg", "Mod.olean.server")
+	newPrivDst := filepath.Join(outDir, "Pkg", "Mod.olean.private")
+
+	exportRenameFile = func(oldpath, newpath string) error {
+		if newpath == newPrivDst {
+			return errors.New("simulated third rename failure")
+		}
+		return origRename(oldpath, newpath)
+	}
+	exportRemoveFile = func(name string) error {
+		if name == newServerDst {
+			return errors.New("simulated rollback remove failure")
+		}
+		return origRemove(name)
+	}
+
+	f := exportResolvedArtifacts(ctx, outDir, map[string]workspace.ResolvedModuleArtifact{
+		"Pkg.Mod": {
+			Module:        "Pkg.Mod",
+			BaseOleanPath: srcOlean,
+			OleanParts:    []string{srcOlean, srcServer, srcPriv},
+			Unstubbed:     true,
+		},
+	}, false)
+	if f == nil {
+		t.Fatalf("expected export failure")
+	}
+	if !strings.Contains(f.Message, "rollback errors:") ||
+		!strings.Contains(f.Message, newServerDst) ||
+		!strings.Contains(f.Message, "simulated rollback remove failure") {
+		t.Fatalf("expected rollback remove error to be reported, got: %s", f.Message)
+	}
+	if got, err := os.ReadFile(dstOlean); err != nil || string(got) != "old-olean" {
+		t.Fatalf("existing Mod.olean must still be restored during partial rollback failure, got %q err=%v", string(got), err)
+	}
+	if got, err := os.ReadFile(dstIR); err != nil || string(got) != "old-ir" {
+		t.Fatalf("stale companion Mod.ir must still remain intact, got %q err=%v", string(got), err)
+	}
+	if got, err := os.ReadFile(newServerDst); err != nil || string(got) != "new-server" {
+		t.Fatalf("expected unremoved newly committed file to remain on disk in simulated remove failure, got %q err=%v", string(got), err)
+	}
+
+	t.Run("stale_remove_failure_reports_new_file_rollback_error", func(t *testing.T) {
+		srcDir, outDir := t.TempDir(), t.TempDir()
+		dstOlean := writePart(outDir, "Pkg/Mod.olean", "old-olean")
+		dstIR := writePart(outDir, "Pkg/Mod.ir", "old-ir")
+		dstIRSig := writePart(outDir, "Pkg/Mod.ir.sig", "old-irsig")
+
+		srcOlean := writePart(srcDir, "Pkg/Mod.olean", "new-olean")
+		srcServer := writePart(srcDir, "Pkg/Mod.olean.server", "new-server")
+		newServerDst := filepath.Join(outDir, "Pkg", "Mod.olean.server")
+
+		exportRenameFile = origRename
+		exportRemoveFile = func(name string) error {
+			switch name {
+			case dstIRSig:
+				return errors.New("simulated stale remove failure")
+			case newServerDst:
+				return errors.New("simulated rollback remove failure")
+			default:
+				return origRemove(name)
+			}
+		}
+
+		f := exportResolvedArtifacts(ctx, outDir, map[string]workspace.ResolvedModuleArtifact{
+			"Pkg.Mod": {
+				Module:        "Pkg.Mod",
+				BaseOleanPath: srcOlean,
+				OleanParts:    []string{srcOlean, srcServer},
+				Unstubbed:     true,
+			},
+		}, false)
+		if f == nil {
+			t.Fatalf("expected export failure")
+		}
+		if !strings.Contains(f.Message, "simulated stale remove failure") ||
+			!strings.Contains(f.Message, "rollback errors:") ||
+			!strings.Contains(f.Message, newServerDst) ||
+			!strings.Contains(f.Message, "simulated rollback remove failure") {
+			t.Fatalf("expected stale remove and rollback remove errors, got: %s", f.Message)
+		}
+		if got, err := os.ReadFile(dstOlean); err != nil || string(got) != "old-olean" {
+			t.Fatalf("Mod.olean not restored: %q err=%v", string(got), err)
+		}
+		if got, err := os.ReadFile(dstIR); err != nil || string(got) != "old-ir" {
+			t.Fatalf("previously removed stale Mod.ir not restored: %q err=%v", string(got), err)
+		}
+		if got, err := os.ReadFile(dstIRSig); err != nil || string(got) != "old-irsig" {
+			t.Fatalf("Mod.ir.sig not intact: %q err=%v", string(got), err)
+		}
+	})
+
+	t.Run("missing_new_file_during_rollback_is_not_reported_as_error", func(t *testing.T) {
+		srcDir, outDir := t.TempDir(), t.TempDir()
+		dstOlean := writePart(outDir, "Pkg/Mod.olean", "old-olean")
+		srcOlean := writePart(srcDir, "Pkg/Mod.olean", "new-olean")
+		srcServer := writePart(srcDir, "Pkg/Mod.olean.server", "new-server")
+		srcPriv := writePart(srcDir, "Pkg/Mod.olean.private", "new-priv")
+		newServerDst := filepath.Join(outDir, "Pkg", "Mod.olean.server")
+		newPrivDst := filepath.Join(outDir, "Pkg", "Mod.olean.private")
+
+		exportRenameFile = func(oldpath, newpath string) error {
+			if newpath == newPrivDst {
+				_ = origRemove(newServerDst)
+				return errors.New("simulated third rename failure")
+			}
+			return origRename(oldpath, newpath)
+		}
+		exportRemoveFile = origRemove
+
+		f := exportResolvedArtifacts(ctx, outDir, map[string]workspace.ResolvedModuleArtifact{
+			"Pkg.Mod": {
+				Module:        "Pkg.Mod",
+				BaseOleanPath: srcOlean,
+				OleanParts:    []string{srcOlean, srcServer, srcPriv},
+				Unstubbed:     true,
+			},
+		}, false)
+		if f == nil || !strings.Contains(f.Message, "simulated third rename failure") {
+			t.Fatalf("expected rename failure, got %+v", f)
+		}
+		if strings.Contains(f.Message, "rollback errors") {
+			t.Fatalf("unexpected rollback error for already-absent new file: %s", f.Message)
+		}
+		if got, err := os.ReadFile(dstOlean); err != nil || string(got) != "old-olean" {
+			t.Fatalf("Mod.olean not restored: %q err=%v", string(got), err)
+		}
+	})
 }
 
 func TestDonorSilentSorryMustElaborateUnit(t *testing.T) {

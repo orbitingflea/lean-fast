@@ -16,7 +16,12 @@ import (
 	"github.com/orbitingflea/lean-fast/internal/workspace"
 )
 
-var exportTmpSeq atomic.Uint64
+var (
+	exportTmpSeq     atomic.Uint64
+	exportLinkFile   = os.Link
+	exportRenameFile = os.Rename
+	exportRemoveFile = os.Remove
+)
 
 var allExportArtifactSuffixes = []string{
 	".olean",
@@ -249,27 +254,14 @@ func exportResolvedArtifacts(
 				continue
 			}
 			stale := p.dstStem + suffix
-			lfi, lErr := os.Lstat(stale)
+			_, ok, lErr := statExistingRegularFile(stale)
 			if lErr != nil {
-				if errors.Is(lErr, os.ErrNotExist) {
-					continue
-				}
 				cleanupTemps()
 				return makeFailure(abstract.ErrOther, false, "inspect stale companion %q for %s: %v", stale, p.mod, lErr)
 			}
-			if lfi.Mode()&os.ModeSymlink != 0 {
-				cleanupTemps()
-				return makeFailure(abstract.ErrOther, false, "refusing to leave symlinked companion %q for %s", stale, p.mod)
+			if ok {
+				stales = append(stales, stale)
 			}
-			if lfi.IsDir() {
-				cleanupTemps()
-				return makeFailure(abstract.ErrOther, false, "companion artifact path %q for %s is a directory", stale, p.mod)
-			}
-			if !lfi.Mode().IsRegular() {
-				cleanupTemps()
-				return makeFailure(abstract.ErrOther, false, "companion artifact path %q for %s is not a regular file", stale, p.mod)
-			}
-			stales = append(stales, stale)
 		}
 		if f := failureFromContext(ctx); f != nil {
 			cleanupTemps()
@@ -277,10 +269,8 @@ func exportResolvedArtifacts(
 		}
 		backup := func(dst string) (bool, error) {
 			bak := filepath.Join(filepath.Dir(dst), fmt.Sprintf(".%s.bak.tmp.%d.%d", filepath.Base(dst), os.Getpid(), exportTmpSeq.Add(1)))
-			if err := os.Link(dst, bak); err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					return false, nil
-				}
+			ok, err := backupExportFile(dst, bak)
+			if err != nil || !ok {
 				return false, err
 			}
 			baks[dst] = bak
@@ -302,11 +292,15 @@ func exportResolvedArtifacts(
 				return makeFailure(abstract.ErrOther, false, "backup %q for %s: %v", stale, p.mod, err)
 			}
 		}
+		if f := failureFromContext(ctx); f != nil {
+			cleanupTemps()
+			return f
+		}
 		rollback := func(committed, removed int) string {
 			var errs []string
 			restore := func(dst string) {
 				if bak := baks[dst]; bak != "" {
-					if rErr := os.Rename(bak, dst); rErr != nil {
+					if rErr := exportRenameFile(bak, dst); rErr != nil {
 						errs = append(errs, fmt.Sprintf("restore %q from %q: %v", dst, bak, rErr))
 					}
 					delete(baks, dst)
@@ -318,15 +312,15 @@ func exportResolvedArtifacts(
 			for i := committed - 1; i >= 0; i-- {
 				if staged[i].existed {
 					restore(staged[i].part.dst)
-				} else {
-					_ = os.Remove(staged[i].part.dst)
+				} else if rmErr := exportRemoveFile(staged[i].part.dst); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					errs = append(errs, fmt.Sprintf("remove %q: %v", staged[i].part.dst, rmErr))
 				}
 			}
 			cleanupTemps()
 			return strings.Join(errs, "; ")
 		}
 		for i := range staged {
-			if err := os.Rename(staged[i].tmpPath, staged[i].part.dst); err != nil {
+			if err := exportRenameFile(staged[i].tmpPath, staged[i].part.dst); err != nil {
 				if rb := rollback(i, 0); rb != "" {
 					return makeFailure(abstract.ErrOther, false, "export %s (%s): %v (rollback errors: %s)", p.mod, staged[i].part.suffix, err, rb)
 				}
@@ -335,7 +329,7 @@ func exportResolvedArtifacts(
 			staged[i].tmpPath = ""
 		}
 		for i, stale := range stales {
-			if rmErr := os.Remove(stale); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			if rmErr := exportRemoveFile(stale); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 				if rb := rollback(len(staged), i); rb != "" {
 					return makeFailure(abstract.ErrOther, false, "remove stale companion %q for %s: %v (rollback errors: %s)", stale, p.mod, rmErr, rb)
 				}
@@ -377,21 +371,8 @@ func prevalidateExportDestination(
 		}
 		for _, suffix := range allExportArtifactSuffixes {
 			dstPath := p.dstStem + suffix
-			lfi, lErr := os.Lstat(dstPath)
-			if lErr != nil {
-				if errors.Is(lErr, os.ErrNotExist) {
-					continue
-				}
+			if _, _, lErr := statExistingRegularFile(dstPath); lErr != nil {
 				return fmt.Errorf("inspect destination %q for %s: %w", dstPath, p.mod, lErr)
-			}
-			if lfi.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("refusing symlinked artifact path %q for %s", dstPath, p.mod)
-			}
-			if lfi.IsDir() {
-				return fmt.Errorf("artifact path %q for %s is a directory", dstPath, p.mod)
-			}
-			if !lfi.Mode().IsRegular() {
-				return fmt.Errorf("artifact path %q for %s is not a regular file", dstPath, p.mod)
 			}
 		}
 	}
@@ -593,55 +574,86 @@ func mkdirAllNoSymlinks(rootDir, relSubDir string) error {
 	return nil
 }
 
-func stageExportFile(srcPath, dstPath string) (string, bool, error) {
-	existed := false
-	if lfi, err := os.Lstat(dstPath); err == nil {
-		if lfi.Mode()&os.ModeSymlink != 0 {
-			return "", false, fmt.Errorf("refusing to overwrite symlink %q", dstPath)
+func statExistingRegularFile(path string) (os.FileInfo, bool, error) {
+	lfi, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
 		}
-		if lfi.IsDir() {
-			return "", false, fmt.Errorf("destination %q is a directory", dstPath)
-		}
-		if !lfi.Mode().IsRegular() {
-			return "", false, fmt.Errorf("destination %q is not a regular file", dstPath)
-		}
-		existed = true
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", false, err
+		return nil, false, err
 	}
+	if lfi.Mode()&os.ModeSymlink != 0 {
+		return nil, false, fmt.Errorf("refusing symlinked path %q", path)
+	}
+	if lfi.IsDir() {
+		return nil, false, fmt.Errorf("path %q is a directory", path)
+	}
+	if !lfi.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("path %q is not a regular file", path)
+	}
+	return lfi, true, nil
+}
 
+func copyFileToNew(srcPath, dstPath string, perm os.FileMode) error {
 	src, err := os.Open(srcPath)
 	if err != nil {
-		return "", false, err
+		return err
 	}
 	defer func() {
 		_ = src.Close()
 	}()
 
-	seq := exportTmpSeq.Add(1)
-	tmpPath := filepath.Join(
-		filepath.Dir(dstPath),
-		fmt.Sprintf(".%s.tmp.%d.%d", filepath.Base(dstPath), os.Getpid(), seq),
-	)
-	dst, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
 	if err != nil {
-		return "", false, err
+		return err
 	}
-	cleanupTmp := true
+	cleanup := true
 	defer func() {
-		if cleanupTmp {
-			_ = os.Remove(tmpPath)
+		if cleanup {
+			_ = os.Remove(dstPath)
 		}
 	}()
 
 	if _, err := io.Copy(dst, src); err != nil {
 		_ = dst.Close()
-		return "", false, err
+		return err
 	}
 	if err := dst.Close(); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func backupExportFile(dst, bak string) (bool, error) {
+	if err := exportLinkFile(dst, bak); err == nil {
+		return true, nil
+	} else if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	lfi, ok, err := statExistingRegularFile(dst)
+	if err != nil || !ok {
+		return false, err
+	}
+	if err := copyFileToNew(dst, bak, lfi.Mode().Perm()|0o200); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func stageExportFile(srcPath, dstPath string) (string, bool, error) {
+	_, existed, err := statExistingRegularFile(dstPath)
+	if err != nil {
 		return "", false, err
 	}
-	cleanupTmp = false
+	seq := exportTmpSeq.Add(1)
+	tmpPath := filepath.Join(
+		filepath.Dir(dstPath),
+		fmt.Sprintf(".%s.tmp.%d.%d", filepath.Base(dstPath), os.Getpid(), seq),
+	)
+	if err := copyFileToNew(srcPath, tmpPath, 0o644); err != nil {
+		return "", false, err
+	}
 	return tmpPath, existed, nil
 }
 
