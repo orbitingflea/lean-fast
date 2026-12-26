@@ -868,12 +868,14 @@ func detectStaleBaselineChildren(
 
 // NextRippleTargets determines downstream modules needing verification because a wave altered an
 // export signature, altered an axiom digest, or modified an unbaselined cold target.
+// When buildRevDeps is nil, it falls back to buildWorkspaceReverseDeps only when a module needs rippling.
 func NextRippleTargets(
 	plan *CheckPlan,
 	preBaseline map[string]ModuleBaseline,
 	waveResolved map[string]ResolvedModuleArtifact,
 	revDepsPtr **WorkspaceReverseDeps,
 	alreadyPromoted map[string]bool,
+	buildRevDeps func(*ProjectLayout) (*WorkspaceReverseDeps, error),
 ) ([]string, []string, error) {
 	if len(waveResolved) == 0 {
 		return nil, nil, nil
@@ -967,14 +969,23 @@ func NextRippleTargets(
 		if idx != nil {
 			return idx, nil
 		}
-		rd := *revDepsPtr
+		var rd *WorkspaceReverseDeps
+		if revDepsPtr != nil {
+			rd = *revDepsPtr
+		}
 		if rd == nil {
+			build := buildRevDeps
+			if build == nil {
+				build = buildWorkspaceReverseDeps
+			}
 			var err error
-			rd, err = buildWorkspaceReverseDeps(plan.Layout)
+			rd, err = build(plan.Layout)
 			if err != nil {
 				return nil, err
 			}
-			*revDepsPtr = rd
+			if revDepsPtr != nil {
+				*revDepsPtr = rd
+			}
 		}
 		idx = rd.getAccessIndex()
 		n := len(idx.inHeaders)
