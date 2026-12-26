@@ -2918,8 +2918,126 @@ func TestPersistentStampCacheGoldenEquivalenceAndPoisonBypass(t *testing.T) {
 	if cachedTC.Digest != coldTC.Digest {
 		t.Fatalf("Toolchain.Digest mismatch: cached=%s cold=%s", cachedTC.Digest.Hex(), coldTC.Digest.Hex())
 	}
-	if wrote := sc.flush(ctx); wrote != 6 {
-		t.Fatalf("expected 6 persisted toolchain stamps, got %d", wrote)
+	if wrote := sc.flush(ctx); wrote != 7 {
+		t.Fatalf("expected 7 persisted toolchain stamps (6 files + 1 summary), got %d", wrote)
+	}
+
+	realSys, err := filepath.EvalSymlinks(sys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summaryKey := toolchainSummaryRowKey(realSys)
+	sumRows, err := st.LoadFileStamps(ctx, []string{summaryKey})
+	if err != nil || len(sumRows) != 1 {
+		t.Fatalf("LoadFileStamps(toolchain summary): len=%d err=%v", len(sumRows), err)
+	}
+	if _, ok := decodeLeanStampJSON(sumRows[summaryKey].ImportsJSON); ok {
+		t.Fatal("v:4 toolchain summary erroneously decoded as v:1 lean stamp")
+	}
+	if _, ok := decodeDigestStampJSON(sumRows[summaryKey].ImportsJSON); ok {
+		t.Fatal("v:4 toolchain summary erroneously decoded as v:2 digest stamp")
+	}
+	if _, ok := decodeRamHistoryJSON(sumRows[summaryKey].ImportsJSON); ok {
+		t.Fatal("v:4 toolchain summary erroneously decoded as v:3 ram history")
+	}
+	for _, bad := range []string{"", `{}`, `{"v":2,"stamp_sha256":"` + strings.Repeat("a", 64) + `"}`, `{"v":4}`, `{"v":4,"stamp_sha256":"short"}`, `{"v":4,"stamp_sha256":"` + strings.Repeat("z", 64) + `"}`} {
+		if _, ok := decodeToolchainSummaryJSON(bad); ok {
+			t.Fatalf("expected invalid summary payload %q to be rejected", bad)
+		}
+	}
+
+	scWarm := newPersistentStampCache(ctx, st)
+	warmTC, err := toolchain.Resolve(ctx, proj, toolchain.ResolveOptions{
+		ClientEnv:   env,
+		DigestCache: scWarm,
+	})
+	if err != nil {
+		t.Fatalf("warm toolchain.Resolve: %v", err)
+	}
+	if warmTC.Digest != coldTC.Digest {
+		t.Fatalf("warm Toolchain.Digest mismatch: got=%s want=%s", warmTC.Digest.Hex(), coldTC.Digest.Hex())
+	}
+	if wrote := scWarm.flush(ctx); wrote != 0 {
+		t.Fatalf("warm toolchain summary hit expected 0 writes, got %d", wrote)
+	}
+	if scWarm.digestHits != 1 || scWarm.digestMisses != 0 || len(scWarm.prefetchedDirs) != 0 {
+		t.Fatalf("warm summary hit should skip PrefetchDir and hit 1 summary row: hits=%d misses=%d prefetched=%v",
+			scWarm.digestHits, scWarm.digestMisses, scWarm.prefetchedDirs)
+	}
+
+	// Modifying a toolchain file (same-size overwrite with backdated mtime) must
+	// invalidate the summary row, bulk-load cached files, and update the single
+	// summary row in place.
+	coreOlean := filepath.Join(sys, "lib", "lean", "Init", "Core.olean")
+	fixed := time.Unix(1700000150, 123456000)
+	_ = os.Chtimes(coreOlean, fixed, fixed)
+	origCoreInfo, err := os.Stat(coreOlean)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origCoreStamp, _ := fsutil.StrictStampFromStat(origCoreInfo)
+	for range 50 {
+		if err := os.WriteFile(coreOlean, []byte("core-edit01"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(coreOlean, fixed, fixed)
+		if info, sErr := os.Stat(coreOlean); sErr == nil {
+			if st2, ok := fsutil.StrictStampFromStat(info); ok && st2 != origCoreStamp {
+				break
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	updatedColdTC, err := toolchain.Resolve(ctx, proj, toolchain.ResolveOptions{
+		ClientEnv:   env,
+		BypassCache: true,
+	})
+	if err != nil {
+		t.Fatalf("updated cold toolchain.Resolve: %v", err)
+	}
+	if updatedColdTC.Digest == coldTC.Digest {
+		t.Fatal("editing Core.olean must change toolchain digest")
+	}
+	scEdit := newPersistentStampCache(ctx, st)
+	updatedCachedTC, err := toolchain.Resolve(ctx, proj, toolchain.ResolveOptions{
+		ClientEnv:   env,
+		DigestCache: scEdit,
+	})
+	if err != nil {
+		t.Fatalf("updated cached toolchain.Resolve: %v", err)
+	}
+	if updatedCachedTC.Digest != updatedColdTC.Digest {
+		t.Fatalf("updated cached digest %s != cold %s", updatedCachedTC.Digest.Hex(), updatedColdTC.Digest.Hex())
+	}
+	if wrote := scEdit.flush(ctx); wrote != 2 {
+		t.Fatalf("expected 2 writes after 1 toolchain file edit (file + summary), got %d", wrote)
+	}
+	statsAfterEdit, err := store.StatsOffline(ctx, cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if statsAfterEdit.CachedFileStamps != 7 {
+		t.Fatalf("expected 7 total file_stamps (1 summary row overwritten in place), got %d", statsAfterEdit.CachedFileStamps)
+	}
+	poisonSum := sumRows[summaryKey]
+	poisonSum.SHA256 = bytes.Repeat([]byte{0xbb}, sha256.Size)
+	if updatedRows, err := st.LoadFileStamps(ctx, []string{summaryKey}); err == nil && len(updatedRows) == 1 {
+		poisonSum = updatedRows[summaryKey]
+		poisonSum.SHA256 = bytes.Repeat([]byte{0xbb}, sha256.Size)
+	}
+	if err := st.UpsertFileStamps(ctx, []store.FileStamp{poisonSum}); err != nil {
+		t.Fatal(err)
+	}
+	bypassTC, err := toolchain.Resolve(ctx, proj, toolchain.ResolveOptions{
+		ClientEnv:   env,
+		DigestCache: newPersistentStampCache(ctx, st),
+		BypassCache: true,
+	})
+	if err != nil {
+		t.Fatalf("bypass toolchain.Resolve: %v", err)
+	}
+	if bypassTC.Digest != updatedColdTC.Digest {
+		t.Fatalf("BypassCache used poisoned toolchain summary: got %s want %s", bypassTC.Digest.Hex(), updatedColdTC.Digest.Hex())
 	}
 
 	// Reload from SQLite with a fresh persistentStampCache on an external package tree.
@@ -3115,16 +3233,17 @@ func TestPersistentFileStampsCrossSubprocessReuse(t *testing.T) {
 	}
 
 	// Subprocess 2 (warm): brand-new process with empty in-memory maps MUST hit
-	// every toolchain binary, lib/lean file, external .olean digest+header, and .lean file.
+	// the single toolchain summary row (skipping per-file toolchain rows), the
+	// external .olean digest+header, and the .lean file with 0 writes.
 	r2 := runSub(false)
 	if !r2.Passed || !r2.ModuleCacheHit {
 		t.Fatalf("warm subprocess expected passed cache hit, got %+v", r2)
 	}
-	if r2.DigestHits != r1.DigestMisses || r2.DigestMisses != 0 ||
+	if r2.DigestHits != 2 || r2.DigestMisses != 0 ||
 		r2.OleanHits != 1 || r2.OleanMisses != 0 ||
 		r2.LeanHits != 1 || r2.LeanMisses != 0 ||
 		r2.Writes != 0 {
-		t.Fatalf("warm subprocess expected 100%% file_stamps hit & 0 writes (cold=%+v warm=%+v)", r1, r2)
+		t.Fatalf("warm subprocess expected 2 digest hits (toolchain summary + ext olean) & 0 writes (cold=%+v warm=%+v)", r1, r2)
 	}
 
 	// Subprocess 3: same-length rewrite of ExtPkg/Mod.olean with backdated mtime
@@ -3156,6 +3275,40 @@ func TestPersistentFileStampsCrossSubprocessReuse(t *testing.T) {
 	}
 	if r4.DigestMisses != 1 || r4.OleanMisses != 1 || r4.Writes != 1 {
 		t.Fatalf("expected exactly 1 updated row after inode rename, got %+v", r4)
+	}
+
+	// Subprocess 4b: same-length rewrite of toolchain Init.olean with backdated mtime
+	// MUST invalidate the toolchain summary and re-elaborate Demo.A, updating only the
+	// modified toolchain file and the single toolchain summary row (2 writes).
+	initOlean := filepath.Join(elanHome, "toolchains", "leanprover--lean4---v4.99.0-test", "lib", "lean", "Init.olean")
+	_ = os.Chtimes(initOlean, fixed, fixed)
+	origInitInfo, err := os.Stat(initOlean)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origInitStamp, _ := fsutil.StrictStampFromStat(origInitInfo)
+	for range 50 {
+		if err := os.WriteFile(initOlean, []byte("in2!"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(initOlean, fixed, fixed)
+		if info, sErr := os.Stat(initOlean); sErr == nil {
+			if st2, ok := fsutil.StrictStampFromStat(info); ok && st2 != origInitStamp {
+				break
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	r4b := runSub(false)
+	if !r4b.Passed || r4b.ModuleCacheHit {
+		t.Fatalf("toolchain file edit MUST invalidate summary and module cache: %+v", r4b)
+	}
+	if r4b.DigestMisses != 2 || r4b.Writes != 2 {
+		t.Fatalf("expected 2 digest misses (toolchain summary + Init.olean) and 2 writes, got %+v", r4b)
+	}
+	r4c := runSub(false)
+	if !r4c.Passed || !r4c.ModuleCacheHit || r4c.DigestHits != 2 || r4c.DigestMisses != 0 || r4c.Writes != 0 {
+		t.Fatalf("warm subprocess after toolchain edit expected summary hit & 0 writes, got %+v", r4c)
 	}
 
 	// Subprocess 5: BypassCache=true MUST ignore file_stamps (0 hits, 0 misses, 0 writes).

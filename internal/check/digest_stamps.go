@@ -3,10 +3,10 @@ package check
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,10 +14,49 @@ import (
 
 	"github.com/orbitingflea/lean-fast/internal/fsutil"
 	"github.com/orbitingflea/lean-fast/internal/store"
+	"github.com/orbitingflea/lean-fast/internal/toolchain"
 	"github.com/orbitingflea/lean-fast/internal/workspace"
 )
 
-const digestStampVersion = 2
+const (
+	digestStampVersion           = 2
+	toolchainSummaryStampVersion = 4
+	toolchainSummaryKeyPrefix    = "toolchain_summary:"
+)
+
+type toolchainSummaryPayload struct {
+	V           int    `json:"v"`
+	StampSHA256 string `json:"stamp_sha256"`
+}
+
+func toolchainSummaryRowKey(realSys string) string {
+	return toolchainSummaryKeyPrefix + filepath.Clean(realSys)
+}
+
+func encodeToolchainSummaryJSON(stampHash fsutil.Hash256) string {
+	return `{"v":4,"stamp_sha256":"` + stampHash.Hex() + `"}`
+}
+
+func decodeToolchainSummaryJSON(raw string) (fsutil.Hash256, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return fsutil.Hash256{}, false
+	}
+	var p toolchainSummaryPayload
+	if err := json.Unmarshal([]byte(trimmed), &p); err != nil {
+		return fsutil.Hash256{}, false
+	}
+	if p.V != toolchainSummaryStampVersion || len(p.StampSHA256) != sha256.Size*2 {
+		return fsutil.Hash256{}, false
+	}
+	b, err := hex.DecodeString(p.StampSHA256)
+	if err != nil || len(b) != sha256.Size {
+		return fsutil.Hash256{}, false
+	}
+	var sum fsutil.Hash256
+	copy(sum[:], b)
+	return sum, true
+}
 
 // digestStampPayload stores the extra StrictFileStamp fields (dev, full sec/nsec
 // mtime and ctime) plus optional decoded `.olean` v2 imports inside the existing
@@ -223,6 +262,12 @@ type cachedStampEntry struct {
 	dirty     bool
 }
 
+type cachedToolchainSummary struct {
+	stampHash fsutil.Hash256
+	digest    fsutil.Hash256
+	dirty     bool
+}
+
 // persistentStampCache adapts *store.Store's SQLite file_stamps table to both
 // fsutil.FileDigestCache and workspace.OleanImportsCache for a single Check
 // call. Rows are preloaded in batches and dirty misses are merged and flushed
@@ -236,6 +281,7 @@ type persistentStampCache struct {
 	prefetchedDirs []string
 	loaded         map[string]struct{}
 	entries        map[string]cachedStampEntry
+	summaryEntries map[string]cachedToolchainSummary
 
 	digestHits   int
 	digestMisses int
@@ -245,8 +291,9 @@ type persistentStampCache struct {
 }
 
 var (
-	_ fsutil.FileDigestCache      = (*persistentStampCache)(nil)
-	_ workspace.OleanImportsCache = (*persistentStampCache)(nil)
+	_ fsutil.FileDigestCache                = (*persistentStampCache)(nil)
+	_ workspace.OleanImportsCache           = (*persistentStampCache)(nil)
+	_ toolchain.ToolchainDigestSummaryCache = (*persistentStampCache)(nil)
 )
 
 func newPersistentStampCache(ctx context.Context, st *store.Store) *persistentStampCache {
@@ -257,10 +304,11 @@ func newPersistentStampCache(ctx context.Context, st *store.Store) *persistentSt
 		ctx = context.Background()
 	}
 	return &persistentStampCache{
-		ctx:     ctx,
-		store:   st,
-		loaded:  make(map[string]struct{}),
-		entries: make(map[string]cachedStampEntry),
+		ctx:            ctx,
+		store:          st,
+		loaded:         make(map[string]struct{}),
+		entries:        make(map[string]cachedStampEntry),
+		summaryEntries: make(map[string]cachedToolchainSummary),
 	}
 }
 
@@ -510,6 +558,74 @@ func (c *persistentStampCache) StoreOleanImports(path string, stamp fsutil.Stric
 	}
 }
 
+func (c *persistentStampCache) ensureSummaryLoaded(key string) {
+	if c == nil || c.store == nil || c.ctx.Err() != nil {
+		return
+	}
+	c.mu.Lock()
+	_, loaded := c.loaded[key]
+	c.mu.Unlock()
+	if loaded {
+		return
+	}
+	rows, err := c.store.LoadFileStamps(c.ctx, []string{key})
+	if err != nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.loaded[key] = struct{}{}
+	if cur, exists := c.summaryEntries[key]; exists && cur.dirty {
+		return
+	}
+	row, ok := rows[key]
+	if !ok || len(row.SHA256) != sha256.Size {
+		return
+	}
+	if stampHash, decOK := decodeToolchainSummaryJSON(row.ImportsJSON); decOK {
+		c.summaryEntries[key] = cachedToolchainSummary{
+			stampHash: stampHash,
+			digest:    fsutil.Hash256(row.SHA256),
+		}
+	}
+}
+
+func (c *persistentStampCache) LookupToolchainSummary(realSys string, stampHash fsutil.Hash256) (fsutil.Hash256, bool) {
+	if c == nil || realSys == "" || strings.ContainsRune(realSys, 0) {
+		return fsutil.Hash256{}, false
+	}
+	key := toolchainSummaryRowKey(realSys)
+	c.ensureSummaryLoaded(key)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry, ok := c.summaryEntries[key]; ok && entry.stampHash == stampHash {
+		c.digestHits++
+		return entry.digest, true
+	}
+	c.digestMisses++
+	return fsutil.Hash256{}, false
+}
+
+func (c *persistentStampCache) StoreToolchainSummary(realSys string, stampHash, digest fsutil.Hash256) {
+	if c == nil || realSys == "" || strings.ContainsRune(realSys, 0) {
+		return
+	}
+	key := toolchainSummaryRowKey(realSys)
+	c.ensureSummaryLoaded(key)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cur, exists := c.summaryEntries[key]; exists && cur.stampHash == stampHash && cur.digest == digest {
+		return
+	}
+	c.summaryEntries[key] = cachedToolchainSummary{
+		stampHash: stampHash,
+		digest:    digest,
+		dirty:     true,
+	}
+}
+
 // flush persists all newly created or merged v:2 entries inside one SQLite
 // IMMEDIATE transaction and enforces store.DefaultMaxFileStamps bounding.
 func (c *persistentStampCache) flush(ctx context.Context) int {
@@ -524,18 +640,26 @@ func (c *persistentStampCache) flush(ctx context.Context) int {
 		}
 		dirtyPaths = append(dirtyPaths, path)
 	}
-	if len(dirtyPaths) == 0 {
+	var dirtySummaryKeys []string
+	for key, entry := range c.summaryEntries {
+		if entry.dirty {
+			dirtySummaryKeys = append(dirtySummaryKeys, key)
+		}
+	}
+	if len(dirtyPaths) == 0 && len(dirtySummaryKeys) == 0 {
 		c.mu.Unlock()
 		return 0
 	}
 	// Primary-key order minimizes SQLite B-tree page splits during bulk upsert.
-	sort.Strings(dirtyPaths)
+	slices.Sort(dirtyPaths)
+	slices.Sort(dirtySummaryKeys)
 	type flushedSnap struct {
 		path  string
 		entry cachedStampEntry
 	}
 	snaps := make([]flushedSnap, 0, len(dirtyPaths))
-	batch := make([]store.FileStamp, 0, len(dirtyPaths))
+	summarySnaps := make(map[string]cachedToolchainSummary, len(dirtySummaryKeys))
+	batch := make([]store.FileStamp, 0, len(dirtyPaths)+len(dirtySummaryKeys))
 	for _, path := range dirtyPaths {
 		entry := c.entries[path]
 		rawJSON, ok := encodeDigestStampJSON(entry)
@@ -544,8 +668,7 @@ func (c *persistentStampCache) flush(ctx context.Context) int {
 		}
 		var sha []byte
 		if entry.hasDigest {
-			sha = make([]byte, sha256.Size)
-			copy(sha, entry.digest[:])
+			sha = append([]byte(nil), entry.digest[:]...)
 		} else {
 			sha = []byte{}
 		}
@@ -558,6 +681,15 @@ func (c *persistentStampCache) flush(ctx context.Context) int {
 			ImportsJSON: rawJSON,
 		})
 		snaps = append(snaps, flushedSnap{path: path, entry: entry})
+	}
+	for _, key := range dirtySummaryKeys {
+		entry := c.summaryEntries[key]
+		batch = append(batch, store.FileStamp{
+			Path:        key,
+			SHA256:      append([]byte(nil), entry.digest[:]...),
+			ImportsJSON: encodeToolchainSummaryJSON(entry.stampHash),
+		})
+		summarySnaps[key] = entry
 	}
 	c.mu.Unlock()
 
@@ -580,6 +712,13 @@ func (c *persistentStampCache) flush(ctx context.Context) int {
 			slices.Equal(cur.imports, s.entry.imports) {
 			cur.dirty = false
 			c.entries[s.path] = cur
+		}
+	}
+	for key, prev := range summarySnaps {
+		if cur, exists := c.summaryEntries[key]; exists && cur.dirty &&
+			cur.stampHash == prev.stampHash && cur.digest == prev.digest {
+			cur.dirty = false
+			c.summaryEntries[key] = cur
 		}
 	}
 	c.writes += len(batch)

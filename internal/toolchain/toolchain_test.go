@@ -265,3 +265,275 @@ func TestResolveDigestCacheEquivalenceAndBypass(t *testing.T) {
 		t.Fatal("same-size rewrite with backdated mtime must change toolchain digest")
 	}
 }
+
+type mockToolchainSummaryCache struct {
+	*mockToolchainCache
+	summaries     map[string]struct{ stamp, digest fsutil.Hash256 }
+	summaryHits   int
+	summaryMisses int
+	summaryStores int
+	onPrefetchDir func(dir string)
+}
+
+func newMockToolchainSummaryCache() *mockToolchainSummaryCache {
+	return &mockToolchainSummaryCache{
+		mockToolchainCache: newMockToolchainCache(),
+		summaries:          make(map[string]struct{ stamp, digest fsutil.Hash256 }),
+	}
+}
+
+func (m *mockToolchainSummaryCache) PrefetchDir(dir string) {
+	m.mockToolchainCache.PrefetchDir(dir)
+	if m.onPrefetchDir != nil {
+		fn := m.onPrefetchDir
+		m.onPrefetchDir = nil
+		fn(dir)
+	}
+}
+
+func (m *mockToolchainSummaryCache) LookupToolchainSummary(realSys string, stampHash fsutil.Hash256) (fsutil.Hash256, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if e, ok := m.summaries[filepath.Clean(realSys)]; ok && e.stamp == stampHash {
+		m.summaryHits++
+		return e.digest, true
+	}
+	m.summaryMisses++
+	return fsutil.Hash256{}, false
+}
+
+func (m *mockToolchainSummaryCache) StoreToolchainSummary(realSys string, stampHash, digest fsutil.Hash256) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.summaryStores++
+	m.summaries[filepath.Clean(realSys)] = struct{ stamp, digest fsutil.Hash256 }{stamp: stampHash, digest: digest}
+}
+
+func writeFileAdvancingStrictStamp(t *testing.T, path string, data []byte, fixed time.Time) {
+	t.Helper()
+	var prev fsutil.StrictFileStamp
+	havePrev := false
+	if info, err := os.Stat(path); err == nil {
+		prev, havePrev = fsutil.StrictStampFromStat(info)
+	}
+	for range 50 {
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if !fixed.IsZero() {
+			_ = os.Chtimes(path, fixed, fixed)
+		}
+		if !havePrev {
+			return
+		}
+		if info, err := os.Stat(path); err == nil {
+			if st, ok := fsutil.StrictStampFromStat(info); ok && st != prev {
+				return
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("failed to advance StrictFileStamp for %s", path)
+}
+
+func TestResolveToolchainSummaryCache(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("StrictFileStamp requires linux or darwin")
+	}
+	fakeElan := t.TempDir()
+	mockID := "leanprover/lean4:v4.36.0-summary"
+	sys := filepath.Join(fakeElan, "toolchains", SanitizeToolchainID(mockID))
+	for _, sub := range []string{"bin", filepath.Join("lib", "lean", "Init")} {
+		if err := os.MkdirAll(filepath.Join(sys, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, exe := range []string{"lean", "leanc", "lake"} {
+		if err := os.WriteFile(filepath.Join(sys, "bin", exe), []byte("#!/bin/sh\n# "+exe+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	initPath := filepath.Join(sys, "lib", "lean", "Init.olean")
+	corePath := filepath.Join(sys, "lib", "lean", "Init", "Core.olean")
+	shlibPath := filepath.Join(sys, "lib", "lean", "libleanshared.so")
+	if err := os.WriteFile(initPath, []byte("init-v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(corePath, []byte("core-v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(shlibPath, []byte("shlib-v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fixed := time.Unix(1700000200, 123456000)
+	_ = os.Chtimes(corePath, fixed, fixed)
+
+	proj := t.TempDir()
+	if err := os.WriteFile(filepath.Join(proj, "lean-toolchain"), []byte(mockID+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"ELAN_HOME": fakeElan}
+
+	raw1, err := Resolve(context.Background(), proj, ResolveOptions{ClientEnv: env, BypassCache: true})
+	if err != nil {
+		t.Fatalf("Resolve(raw1): %v", err)
+	}
+
+	cache := newMockToolchainSummaryCache()
+	coldTC, err := Resolve(context.Background(), proj, ResolveOptions{ClientEnv: env, DigestCache: cache})
+	if err != nil {
+		t.Fatalf("Resolve(cold): %v", err)
+	}
+	if coldTC.Digest != raw1.Digest {
+		t.Fatalf("cold digest %s != raw %s", coldTC.Digest.Hex(), raw1.Digest.Hex())
+	}
+	if cache.summaryMisses != 1 || cache.summaryHits != 0 || cache.summaryStores != 1 {
+		t.Fatalf("unexpected cold summary counters: hits=%d misses=%d stores=%d", cache.summaryHits, cache.summaryMisses, cache.summaryStores)
+	}
+	if len(cache.prefetchDirs) != 1 {
+		t.Fatalf("expected 1 bulk PrefetchDir on summary miss, got %d", len(cache.prefetchDirs))
+	}
+	if len(cache.summaries) != 1 {
+		t.Fatalf("expected 1 summary row, got %d", len(cache.summaries))
+	}
+
+	// Warm hit skips PrefetchDir and per-file lookups entirely.
+	prevHits, prevMisses, prevStores := cache.hits, cache.misses, cache.stores
+	warmTC, err := Resolve(context.Background(), proj, ResolveOptions{ClientEnv: env, DigestCache: cache})
+	if err != nil {
+		t.Fatalf("Resolve(warm): %v", err)
+	}
+	if warmTC.Digest != raw1.Digest {
+		t.Fatalf("warm digest %s != raw %s", warmTC.Digest.Hex(), raw1.Digest.Hex())
+	}
+	if cache.summaryHits != 1 || cache.summaryMisses != 1 || cache.summaryStores != 1 {
+		t.Fatalf("unexpected warm summary counters: hits=%d misses=%d stores=%d", cache.summaryHits, cache.summaryMisses, cache.summaryStores)
+	}
+	if len(cache.prefetchDirs) != 1 || cache.hits != prevHits || cache.misses != prevMisses || cache.stores != prevStores {
+		t.Fatalf("warm summary hit touched PrefetchDir or per-file cache unexpectedly")
+	}
+
+	// Same real sysroot under a different rawID must miss summary and overwrite the single row.
+	aliasID := "leanprover/lean4:v4.36.0-alias"
+	aliasLink := filepath.Join(fakeElan, "toolchains", SanitizeToolchainID(aliasID))
+	if err := os.Symlink(sys, aliasLink); err != nil {
+		t.Fatal(err)
+	}
+	aliasProj := t.TempDir()
+	if err := os.WriteFile(filepath.Join(aliasProj, "lean-toolchain"), []byte(aliasID+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rawAlias, err := Resolve(context.Background(), aliasProj, ResolveOptions{ClientEnv: env, BypassCache: true})
+	if err != nil {
+		t.Fatalf("Resolve(rawAlias): %v", err)
+	}
+	if rawAlias.Digest == raw1.Digest {
+		t.Fatal("different rawID must produce a different toolchain digest")
+	}
+	aliasTC, err := Resolve(context.Background(), aliasProj, ResolveOptions{ClientEnv: env, DigestCache: cache})
+	if err != nil {
+		t.Fatalf("Resolve(alias): %v", err)
+	}
+	if aliasTC.Digest != rawAlias.Digest {
+		t.Fatalf("alias digest %s != rawAlias %s", aliasTC.Digest.Hex(), rawAlias.Digest.Hex())
+	}
+	if len(cache.summaries) != 1 {
+		t.Fatalf("expected 1 summary row per sysroot after alias update, got %d", len(cache.summaries))
+	}
+	if len(cache.prefetchDirs) != 2 {
+		t.Fatalf("expected bulk PrefetchDir on alias summary miss, got %d", len(cache.prefetchDirs))
+	}
+
+	// Modifying bin/lake or a lib/lean file invalidates summary and updates the single row.
+	writeFileAdvancingStrictStamp(t, filepath.Join(sys, "bin", "lake"), []byte("#!/bin/sh\n# lake-v2\n"), time.Time{})
+	rawLake, err := Resolve(context.Background(), proj, ResolveOptions{ClientEnv: env, BypassCache: true})
+	if err != nil {
+		t.Fatalf("Resolve(rawLake): %v", err)
+	}
+	lakeTC, err := Resolve(context.Background(), proj, ResolveOptions{ClientEnv: env, DigestCache: cache})
+	if err != nil {
+		t.Fatalf("Resolve(lake): %v", err)
+	}
+	if lakeTC.Digest != rawLake.Digest || lakeTC.Digest == raw1.Digest {
+		t.Fatalf("bin/lake edit not reflected in cached digest: got %s want %s", lakeTC.Digest.Hex(), rawLake.Digest.Hex())
+	}
+	if len(cache.summaries) != 1 {
+		t.Fatalf("expected 1 summary row after bin/lake edit, got %d", len(cache.summaries))
+	}
+
+	// Same-size backdated edit to a lib/lean file must invalidate via ctime.
+	writeFileAdvancingStrictStamp(t, corePath, []byte("core-v2"), fixed)
+	rawCore, err := Resolve(context.Background(), proj, ResolveOptions{ClientEnv: env, BypassCache: true})
+	if err != nil {
+		t.Fatalf("Resolve(rawCore): %v", err)
+	}
+	coreTC, err := Resolve(context.Background(), proj, ResolveOptions{ClientEnv: env, DigestCache: cache})
+	if err != nil {
+		t.Fatalf("Resolve(core): %v", err)
+	}
+	if coreTC.Digest != rawCore.Digest || coreTC.Digest == lakeTC.Digest {
+		t.Fatalf("Core.olean same-size backdated edit not reflected: got %s want %s", coreTC.Digest.Hex(), rawCore.Digest.Hex())
+	}
+	if len(cache.summaries) != 1 {
+		t.Fatalf("expected 1 summary row after Core.olean edit, got %d", len(cache.summaries))
+	}
+
+	// Concurrent modification during hashing must NOT store a summary row.
+	raceCache := newMockToolchainSummaryCache()
+	raceCache.onPrefetchDir = func(string) {
+		writeFileAdvancingStrictStamp(t, corePath, []byte("core-v3"), fixed)
+	}
+	if _, err := Resolve(context.Background(), proj, ResolveOptions{ClientEnv: env, DigestCache: raceCache}); err != nil {
+		t.Fatalf("Resolve(race): %v", err)
+	}
+	if raceCache.summaryStores != 0 || len(raceCache.summaries) != 0 {
+		t.Fatalf("concurrent file change during hashing must not store summary, got stores=%d len=%d", raceCache.summaryStores, len(raceCache.summaries))
+	}
+
+	// After the mutation settles, the next Resolve stores the clean summary matching BypassCache.
+	rawSettled, err := Resolve(context.Background(), proj, ResolveOptions{ClientEnv: env, BypassCache: true})
+	if err != nil {
+		t.Fatalf("Resolve(rawSettled): %v", err)
+	}
+	settledTC, err := Resolve(context.Background(), proj, ResolveOptions{ClientEnv: env, DigestCache: raceCache})
+	if err != nil {
+		t.Fatalf("Resolve(settled): %v", err)
+	}
+	if settledTC.Digest != rawSettled.Digest {
+		t.Fatalf("settled digest %s != raw %s", settledTC.Digest.Hex(), rawSettled.Digest.Hex())
+	}
+	if raceCache.summaryStores != 1 {
+		t.Fatalf("expected 1 summary store after file settled, got %d", raceCache.summaryStores)
+	}
+
+	// BypassCache must ignore a poisoned summary entry and never call Lookup/Store/Prefetch.
+	realSys, err := filepath.EvalSymlinks(sys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raceCache.mu.Lock()
+	cur := raceCache.summaries[filepath.Clean(realSys)]
+	cur.digest = fsutil.Hash256{0xee}
+	raceCache.summaries[filepath.Clean(realSys)] = cur
+	raceCache.mu.Unlock()
+
+	beforeSumHits := raceCache.summaryHits
+	beforeSumMisses := raceCache.summaryMisses
+	beforeSumStores := raceCache.summaryStores
+	beforePrefetch := len(raceCache.prefetchDirs)
+	bypassTC, err := Resolve(context.Background(), proj, ResolveOptions{
+		ClientEnv:   env,
+		DigestCache: raceCache,
+		BypassCache: true,
+	})
+	if err != nil {
+		t.Fatalf("Resolve(bypass poisoned summary): %v", err)
+	}
+	if bypassTC.Digest != rawSettled.Digest {
+		t.Fatalf("BypassCache returned poisoned summary %s != %s", bypassTC.Digest.Hex(), rawSettled.Digest.Hex())
+	}
+	if raceCache.summaryHits != beforeSumHits || raceCache.summaryMisses != beforeSumMisses ||
+		raceCache.summaryStores != beforeSumStores || len(raceCache.prefetchDirs) != beforePrefetch {
+		t.Fatalf("BypassCache touched summary cache unexpectedly")
+	}
+}
