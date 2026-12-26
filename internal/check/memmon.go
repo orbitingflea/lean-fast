@@ -23,6 +23,9 @@ type memWatchdog struct {
 	stopCh   chan struct{}
 	doneCh   chan struct{}
 
+	sampleMu  sync.Mutex
+	finalized bool
+
 	peakBytes atomic.Int64
 	killed    atomic.Bool
 	killedAt  atomic.Int64
@@ -142,11 +145,10 @@ func (w *memWatchdog) recordPeak(bytes int64) {
 	}
 }
 
-// stop halts background polling, waits for the goroutine to exit, and returns
-// (peakAnonBytes, killedByLimit). When sampleFinal is true and the child has
-// not already been marked exited or killed, stop takes one final synchronous
-// sample before returning. Callers stopping after Wait() has reaped the child
-// must pass sampleFinal=false to avoid reading or killing a recycled PID.
+// stop halts background polling, waits for any in-flight poll or final sample
+// to finish, and returns (peakAnonBytes, killedByLimit). When sampleFinal is
+// true on the first stop before exit or kill, stop takes one final synchronous
+// sample before returning.
 func (w *memWatchdog) stop(sampleFinal bool) (int64, bool) {
 	if w == nil {
 		return 0, false
@@ -155,9 +157,14 @@ func (w *memWatchdog) stop(sampleFinal bool) (int64, bool) {
 		close(w.stopCh)
 	})
 	<-w.doneCh
-	if sampleFinal && !w.killed.Load() && !w.isExited() {
-		w.sampleOnce()
+	w.sampleMu.Lock()
+	if !w.finalized {
+		w.finalized = true
+		if sampleFinal && !w.killed.Load() && !w.isExited() {
+			w.sampleOnce()
+		}
 	}
+	w.sampleMu.Unlock()
 	peak := w.peakBytes.Load()
 	if ka := w.killedAt.Load(); ka > peak {
 		peak = ka
