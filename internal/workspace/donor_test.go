@@ -4,13 +4,19 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/orbitingflea/lean-fast/internal/fsutil"
+	"github.com/orbitingflea/lean-fast/internal/lakefile"
+	"github.com/orbitingflea/lean-fast/internal/toolchain"
 )
 
 func setupUnit2DonorAndWorktree(t *testing.T, tcID, lakefileToml, baseSrc, clientSrc string) (string, string, string) {
@@ -589,4 +595,383 @@ func TestCASKeyAndDonorHashUnsortedAxiomsAndPrivateDeps(t *testing.T) {
 	if exp1 == exp2 || auto1 == auto2 {
 		t.Fatal("expected PrivateExportHash change to invalidate donor export/auto hashes")
 	}
+}
+
+type countingDigestCache struct {
+	mu           sync.Mutex
+	prefetchDirs []string
+}
+
+func (c *countingDigestCache) PrefetchDir(dir string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.prefetchDirs = append(c.prefetchDirs, filepath.Clean(dir))
+}
+
+func (c *countingDigestCache) PrefetchPaths([]string) {}
+
+func (c *countingDigestCache) LookupDigest(string, fsutil.StrictFileStamp) (fsutil.Hash256, bool) {
+	return fsutil.Hash256{}, false
+}
+
+func (c *countingDigestCache) StoreDigest(string, fsutil.StrictFileStamp, fsutil.Hash256) {}
+
+func (c *countingDigestCache) prefetchCount(dir string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	want := filepath.Clean(dir)
+	n := 0
+	for _, d := range c.prefetchDirs {
+		if d == want {
+			n++
+		}
+	}
+	return n
+}
+
+func writeMockToolchainAt(t *testing.T, sysDir, initContent string) {
+	t.Helper()
+	for _, b := range []string{"lean", "leanc", "lake"} {
+		p := filepath.Join(sysDir, "bin", b)
+		mustWriteFile(t, p, "#!/bin/sh\nexit 0\n")
+		if err := os.Chmod(p, 0o755); err != nil {
+			t.Fatalf("chmod %s: %v", p, err)
+		}
+	}
+	mustWriteFile(t, filepath.Join(sysDir, "lib", "lean", "Init.olean"), initContent)
+}
+
+func saveTestCASArtifact(t *testing.T, cacheRoot string, layout *ProjectLayout, pm PlannedModule, resolved map[string]ResolvedModuleArtifact) {
+	t.Helper()
+	casKey := ComputeModuleCASKeyForModule(layout.Toolchain.Digest, layout.PackageName, pm, resolved)
+	casLib := ModuleCASOverlayLib(cacheRoot, casKey)
+	base := ModuleArtifactBase(string(casLib), pm.Module)
+	for _, ext := range []string{"", ".server", ".private"} {
+		mustWriteFile(t, base+ext, "cas-olean"+ext)
+	}
+	upExp := make(map[string]string, len(pm.LocalDeps))
+	for _, d := range pm.LocalDeps {
+		if r, ok := resolved[d]; ok {
+			upExp[d] = EffectiveUpstreamExportHash(&pm, d, r)
+		}
+	}
+	err := SaveFastModuleMeta(casLib, FastModuleMeta{
+		Module:               pm.Module,
+		IsModule:             pm.Header.IsModule,
+		HeaderPrelude:        pm.Header.Prelude,
+		DirectImports:        pm.Header.Imports,
+		HeaderRootStatus:     pm.HeaderRootStatus,
+		HeaderRootHash:       pm.HeaderRootHash,
+		WroteIR:              pm.NeedsRuntimeIR,
+		BackendCompiled:      true,
+		SourceHash:           pm.SourceHash.Hex(),
+		SemanticOptsHash:     pm.OptsHash.Hex(),
+		UpstreamExportHashes: upExp,
+		OleanExportHash:      "exp-" + pm.Module,
+		PrivateExportHash:    "exp-" + pm.Module,
+		ModuleAutomationHash: "auto-" + pm.Module,
+		AxiomDigest:          "ax-" + pm.Module,
+		OleanParts:           []string{base, base + ".server", base + ".private"},
+	})
+	if err != nil {
+		t.Fatalf("SaveFastModuleMeta(%s): %v", pm.Module, err)
+	}
+}
+
+func TestLazyDonorInitTriggersAndEvalFailureCaching(t *testing.T) {
+	tcID := mockTestToolchain(t)
+	ctx := context.Background()
+
+	origToml := "name = \"demo\"\n[[lean_lib]]\nname = \"Demo\"\n"
+	dynamicDonorLakefile := "import Lake\nopen Lake DSL\ndef dynamicName := \"demo\"\npackage dynamicName\nlean_lib Demo\n"
+	baseSrc := "module\npublic def baseVal : Nat := 1\n"
+	clientSrc := "module\npublic import Demo.Base\npublic def clientVal : Nat := baseVal\n"
+
+	cacheRoot, donor, wt := setupUnit2DonorAndWorktree(t, tcID, origToml, baseSrc, clientSrc)
+	mustWriteFile(t, filepath.Join(donor, "lakefile.lean"), dynamicDonorLakefile)
+	mustWriteFile(t, filepath.Join(donor, "Demo", "Leaf.lean"), "module\npublic def leafVal : Nat := 1\n")
+	mustWriteFile(t, filepath.Join(wt, "Demo", "Leaf.lean"), "module\npublic def leafVal : Nat := 2\n")
+	mustWriteFile(t, filepath.Join(donor, "Demo", "ModB.lean"), "module\npublic def modBVal : Nat := 10\n")
+	mustWriteFile(t, filepath.Join(wt, "Demo", "ModB.lean"), "module\npublic def modBVal : Nat := 10\n")
+	artTime := time.Now().Add(-5 * time.Second)
+	for _, p := range []struct {
+		path string
+		body string
+	}{
+		{filepath.Join(donor, ".lake", "build", "lib", "lean", "Demo", "ModB.olean"), "fake-modb-olean"},
+		{filepath.Join(donor, ".lake", "build", "lib", "lean", "Demo", "ModB.olean.server"), "fake-modb-server"},
+		{filepath.Join(donor, ".lake", "build", "lib", "lean", "Demo", "ModB.olean.private"), "fake-modb-private"},
+		{filepath.Join(donor, ".lake", "build", "lib", "lean", "Demo", "ModB.trace"), `{"schemaVersion":"2025-09-10","synthetic":false,"outputs":{"m":true},"log":[]}`},
+	} {
+		mustWriteFile(t, p.path, p.body)
+		_ = os.Chtimes(p.path, artTime, artTime)
+	}
+
+	evalErr := errors.New("simulated donor lakefile eval failure")
+	newCountingHooks := func(calls *int) *lakefile.EvalHooks {
+		return &lakefile.EvalHooks{
+			AcquireSlot: func(context.Context) (func(), error) {
+				*calls++
+				return nil, evalErr
+			},
+		}
+	}
+
+	t.Run("edited_file_skips_donor_init", func(t *testing.T) {
+		var evalCalls int
+		plan, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{
+			WorktreeDir: wt,
+			Targets:     []string{filepath.Join(wt, "Demo", "Leaf.lean")},
+			EvalHooks:   newCountingHooks(&evalCalls),
+		})
+		if err != nil {
+			t.Fatalf("PlanCheck edited file: %v", err)
+		}
+		if pm := planModuleByName(t, plan, "Demo.Leaf"); pm.InitialPlan != PlanElaborate {
+			t.Fatalf("expected PlanElaborate for edited Demo.Leaf, got %v", pm.InitialPlan)
+		}
+		if evalCalls != 0 {
+			t.Fatalf("expected 0 donor eval calls for edited file, got %d", evalCalls)
+		}
+	})
+
+	t.Run("eval_failure_runs_once_and_caches_disabled", func(t *testing.T) {
+		var evalCalls int
+		plan, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{
+			WorktreeDir: wt,
+			Targets: []string{
+				filepath.Join(wt, "Demo", "Base.lean"),
+				filepath.Join(wt, "Demo", "ModB.lean"),
+			},
+			EvalHooks: newCountingHooks(&evalCalls),
+		})
+		if err != nil {
+			t.Fatalf("PlanCheck eval failure: %v", err)
+		}
+		for _, mod := range []string{"Demo.Base", "Demo.ModB"} {
+			if pm := planModuleByName(t, plan, mod); pm.InitialPlan != PlanElaborate {
+				t.Fatalf("expected PlanElaborate for %s after donor eval failure, got %v", mod, pm.InitialPlan)
+			}
+		}
+		if evalCalls != 1 {
+			t.Fatalf("expected donor eval to run exactly once and retain Disabled result, got %d calls", evalCalls)
+		}
+	})
+
+	t.Run("cas_hit_and_non_donor_dep_skip_donor_init", func(t *testing.T) {
+		seedPlan, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{
+			WorktreeDir: wt,
+			Targets:     []string{filepath.Join(wt, "Demo", "Client.lean")},
+			NoCache:     true,
+		})
+		if err != nil {
+			t.Fatalf("seed PlanCheck: %v", err)
+		}
+		basePM := planModuleByName(t, seedPlan, "Demo.Base")
+		saveTestCASArtifact(t, cacheRoot, seedPlan.Layout, basePM, nil)
+
+		var evalCalls int
+		planNonDonorDep, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{
+			WorktreeDir: wt,
+			Targets:     []string{filepath.Join(wt, "Demo", "Client.lean")},
+			EvalHooks:   newCountingHooks(&evalCalls),
+		})
+		if err != nil {
+			t.Fatalf("PlanCheck non-donor dep: %v", err)
+		}
+		if pm := planModuleByName(t, planNonDonorDep, "Demo.Base"); pm.InitialPlan != PlanSkipOverlay {
+			t.Fatalf("expected Demo.Base PlanSkipOverlay, got %v", pm.InitialPlan)
+		}
+		if pm := planModuleByName(t, planNonDonorDep, "Demo.Client"); pm.InitialPlan != PlanElaborate {
+			t.Fatalf("expected Demo.Client PlanElaborate, got %v", pm.InitialPlan)
+		}
+		if evalCalls != 0 {
+			t.Fatalf("expected 0 donor eval calls when dep is CAS hit (allDepsDonor=false), got %d", evalCalls)
+		}
+
+		clientPM := planModuleByName(t, planNonDonorDep, "Demo.Client")
+		baseHit := planModuleByName(t, planNonDonorDep, "Demo.Base")
+		saveTestCASArtifact(t, cacheRoot, planNonDonorDep.Layout, clientPM, map[string]ResolvedModuleArtifact{
+			"Demo.Base": *baseHit.PreResolved,
+		})
+
+		evalCalls = 0
+		planAllCAS, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{
+			WorktreeDir: wt,
+			Targets:     []string{filepath.Join(wt, "Demo", "Client.lean")},
+			EvalHooks:   newCountingHooks(&evalCalls),
+		})
+		if err != nil {
+			t.Fatalf("PlanCheck all CAS hits: %v", err)
+		}
+		if pm := planModuleByName(t, planAllCAS, "Demo.Client"); pm.InitialPlan != PlanSkipOverlay {
+			t.Fatalf("expected Demo.Client PlanSkipOverlay on CAS hit, got %v", pm.InitialPlan)
+		}
+		if evalCalls != 0 {
+			t.Fatalf("expected 0 donor eval calls on full CAS hit, got %d", evalCalls)
+		}
+	})
+}
+
+func TestDonorToolchainDigestReuseAndMismatch(t *testing.T) {
+	ctx := context.Background()
+	origToml := "name = \"demo\"\n[[lean_lib]]\nname = \"Demo\"\n"
+	baseSrc := "module\npublic def baseVal : Nat := 1\n"
+	clientSrc := "module\npublic import Demo.Base\npublic def clientVal : Nat := baseVal + 1\n"
+
+	t.Run("same_raw_id_and_resolved_root_reuses_digest", func(t *testing.T) {
+		tcID := mockTestToolchain(t)
+		cacheRoot, _, wt := setupUnit2DonorAndWorktree(t, tcID, origToml, baseSrc, clientSrc)
+		spy := &countingDigestCache{}
+
+		plan, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{
+			WorktreeDir: wt,
+			Targets:     []string{filepath.Join(wt, "Demo", "Client.lean")},
+			DigestCache: spy,
+		})
+		if err != nil {
+			t.Fatalf("PlanCheck: %v", err)
+		}
+		if pm := planModuleByName(t, plan, "Demo.Base"); pm.InitialPlan != PlanLinkDonor {
+			t.Fatalf("expected Demo.Base PlanLinkDonor, got %v", pm.InitialPlan)
+		}
+		if got := spy.prefetchCount(string(plan.Layout.Toolchain.Sysroot)); got != 1 {
+			t.Fatalf("expected toolchain sysroot to be hashed once and reused for donor, got %d PrefetchDir calls", got)
+		}
+	})
+
+	t.Run("different_donor_raw_toolchain_id_recomputes_and_disables", func(t *testing.T) {
+		fakeElan := t.TempDir()
+		const tcIDA = "leanprover/lean4:v4.99.0-mock-a"
+		const tcIDB = "leanprover/lean4:v4.99.0-mock-b"
+		sysA := filepath.Join(fakeElan, "toolchains", toolchain.SanitizeToolchainID(tcIDA))
+		sysB := filepath.Join(fakeElan, "toolchains", toolchain.SanitizeToolchainID(tcIDB))
+		writeMockToolchainAt(t, sysA, "mock-init-a")
+		writeMockToolchainAt(t, sysB, "mock-init-b")
+		t.Setenv("ELAN_HOME", fakeElan)
+
+		cacheRoot, donor, wt := setupUnit2DonorAndWorktree(t, tcIDA, origToml, baseSrc, clientSrc)
+		layout, err := discoverProject(ctx, cacheRoot, wt, "")
+		if err != nil {
+			t.Fatalf("discoverProject: %v", err)
+		}
+		mustWriteFile(t, filepath.Join(donor, "lean-toolchain"), tcIDB+"\n")
+		spy := &countingDigestCache{}
+
+		donorCtx := buildDonorContext(ctx, layout, CheckPlanInput{
+			WorktreeDir: wt,
+			DigestCache: spy,
+		})
+		if donorCtx == nil || !donorCtx.Disabled {
+			t.Fatalf("expected donor with different raw toolchain ID to be Disabled, got %+v", donorCtx)
+		}
+		realSysB := mustEvalSymlinks(t, sysB)
+		if spy.prefetchCount(realSysB) != 1 {
+			t.Fatalf("expected toolchain.Resolve to run for donor's different toolchain %s, got %d PrefetchDir calls", realSysB, spy.prefetchCount(realSysB))
+		}
+	})
+
+	t.Run("plancheck_donor_project_root_different_toolchain_disables", func(t *testing.T) {
+		fakeElan := t.TempDir()
+		const tcIDA = "leanprover/lean4:v4.99.0-mock-a"
+		const tcIDB = "leanprover/lean4:v4.99.0-mock-b"
+		writeMockToolchainAt(t, filepath.Join(fakeElan, "toolchains", toolchain.SanitizeToolchainID(tcIDA)), "mock-init-a")
+		writeMockToolchainAt(t, filepath.Join(fakeElan, "toolchains", toolchain.SanitizeToolchainID(tcIDB)), "mock-init-b")
+		t.Setenv("ELAN_HOME", fakeElan)
+
+		cacheRoot := t.TempDir()
+		root := t.TempDir()
+		donorParent := filepath.Join(root, "donor-parent")
+		donorSub := filepath.Join(donorParent, "sub")
+		wt := filepath.Join(root, "wt")
+		cfgTime := time.Now().Add(-30 * time.Second)
+		artTime := time.Now().Add(-10 * time.Second)
+
+		mustWriteFile(t, filepath.Join(donorParent, "lean-toolchain"), tcIDB+"\n")
+		mustWriteFile(t, filepath.Join(donorParent, "lakefile.toml"), origToml)
+		mustWriteFile(t, filepath.Join(donorSub, "lean-toolchain"), tcIDA+"\n")
+		mustWriteFile(t, filepath.Join(donorSub, "Demo", "Base.lean"), baseSrc)
+		_ = os.Chtimes(filepath.Join(donorSub, "Demo", "Base.lean"), cfgTime, cfgTime)
+		baseLib := filepath.Join(donorSub, ".lake", "build", "lib", "lean", "Demo")
+		for _, p := range []struct {
+			path string
+			body string
+		}{
+			{filepath.Join(baseLib, "Base.olean"), "fake-base-olean"},
+			{filepath.Join(baseLib, "Base.olean.server"), "fake-base-server"},
+			{filepath.Join(baseLib, "Base.olean.private"), "fake-base-private"},
+			{filepath.Join(baseLib, "Base.trace"), `{"schemaVersion":"2025-09-10","synthetic":false,"outputs":{"m":true},"log":[]}`},
+		} {
+			mustWriteFile(t, p.path, p.body)
+			_ = os.Chtimes(p.path, artTime, artTime)
+		}
+
+		mustWriteFile(t, filepath.Join(wt, "lean-toolchain"), tcIDA+"\n")
+		mustWriteFile(t, filepath.Join(wt, "lakefile.toml"), origToml)
+		mustWriteFile(t, filepath.Join(wt, "Demo", "Base.lean"), baseSrc)
+		writeTestDonorRecord(t, cacheRoot, wt, donorSub)
+
+		plan, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{
+			WorktreeDir: wt,
+			Targets:     []string{filepath.Join(wt, "Demo", "Base.lean")},
+		})
+		if err != nil {
+			t.Fatalf("PlanCheck: %v", err)
+		}
+		if pm := planModuleByName(t, plan, "Demo.Base"); pm.InitialPlan != PlanElaborate {
+			t.Fatalf("expected PlanElaborate when donor project root resolves different toolchain, got %v", pm.InitialPlan)
+		}
+	})
+
+	t.Run("same_raw_id_repointed_symlink_root_does_not_reuse_digest", func(t *testing.T) {
+		fakeElan := t.TempDir()
+		const tcID = "leanprover/lean4:v4.99.0-mock-symlink"
+		realRootA := filepath.Join(t.TempDir(), "tc-real-a")
+		realRootB := filepath.Join(t.TempDir(), "tc-real-b")
+		writeMockToolchainAt(t, realRootA, "mock-init-real-a")
+		writeMockToolchainAt(t, realRootB, "mock-init-real-b")
+
+		tcLink := filepath.Join(fakeElan, "toolchains", toolchain.SanitizeToolchainID(tcID))
+		if err := os.MkdirAll(filepath.Dir(tcLink), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realRootA, tcLink); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("ELAN_HOME", fakeElan)
+
+		cacheRoot, _, wt := setupUnit2DonorAndWorktree(t, tcID, origToml, baseSrc, clientSrc)
+		layout, err := discoverProject(ctx, cacheRoot, wt, "")
+		if err != nil {
+			t.Fatalf("discoverProject: %v", err)
+		}
+		spySame := &countingDigestCache{}
+		if gotCtx := buildDonorContext(ctx, layout, CheckPlanInput{WorktreeDir: wt, DigestCache: spySame}); gotCtx == nil || gotCtx.Disabled {
+			t.Fatalf("expected symlink pointing to same real sysroot to succeed, got %+v", gotCtx)
+		}
+		canonRealA := mustEvalSymlinks(t, realRootA)
+		if spySame.prefetchCount(canonRealA) != 0 {
+			t.Fatalf("expected symlink pointing to same real sysroot to reuse digest without hashing, got %d PrefetchDir calls", spySame.prefetchCount(canonRealA))
+		}
+
+		if err := os.Remove(tcLink); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realRootB, tcLink); err != nil {
+			t.Fatal(err)
+		}
+
+		spy := &countingDigestCache{}
+		donorCtx := buildDonorContext(ctx, layout, CheckPlanInput{
+			WorktreeDir: wt,
+			DigestCache: spy,
+		})
+		if donorCtx == nil || !donorCtx.Disabled {
+			t.Fatalf("expected repointed toolchain symlink to disable donor, got %+v", donorCtx)
+		}
+		canonRealB := mustEvalSymlinks(t, realRootB)
+		if spy.prefetchCount(canonRealB) != 1 {
+			t.Fatalf("expected toolchain.Resolve to hash repointed sysroot %s, got %d PrefetchDir calls", canonRealB, spy.prefetchCount(canonRealB))
+		}
+	})
 }

@@ -156,14 +156,14 @@ func PlanCheck(ctx context.Context, cacheRoot string, in CheckPlanInput) (*Check
 
 	if !in.NoCache {
 		resolved := make(map[string]ResolvedModuleArtifact)
-		donorCtx := buildDonorContext(ctx, layout, in)
+		var donorLoader donorContextLoader
 		for _, names := range levelNames {
 			for _, mod := range names {
 				pm := nodes[mod]
 				if pm.NeedsFailClosedNoCache {
 					continue
 				}
-				classifyCachedOrDonor(layout, donorCtx, pm, nodes, resolved)
+				classifyCachedOrDonor(ctx, layout, in, &donorLoader, pm, nodes, resolved)
 			}
 		}
 	}
@@ -748,8 +748,10 @@ func propagateAmbientTaint(nodes map[string]*PlannedModule, requireUnstubbed boo
 }
 
 func classifyCachedOrDonor(
+	ctx context.Context,
 	layout *ProjectLayout,
-	donorCtx *donorContext,
+	in CheckPlanInput,
+	donorLoader *donorContextLoader,
 	pm *PlannedModule,
 	nodes map[string]*PlannedModule,
 	resolved map[string]ResolvedModuleArtifact,
@@ -781,66 +783,83 @@ func classifyCachedOrDonor(
 		return
 	}
 
-	if allDepsDonor && donorCtx != nil && !donorCtx.Disabled && donorCtx.Layout != nil &&
-		layout.DonorRoot != "" && layout.DonorLocalBuildDir != "" && layout.ProjectRoot != "" {
-		relFromRoot, rErr := filepath.Rel(layout.ProjectRoot, pm.AbsFile)
-		if rErr == nil && IsCleanSubpath(relFromRoot) {
-			donorLean := filepath.Join(layout.DonorRoot, relFromRoot)
-			wtSpec := layout.SetupSpecForFile(pm.AbsFile)
-			donorSpec := donorCtx.Layout.SetupSpecForFile(donorLean)
-			if setupSpecsEqual(wtSpec, donorSpec) {
-				donorStat, sErr := os.Stat(donorLean)
-				if sErr == nil && !donorStat.IsDir() {
-					donorBytes, bErr := os.ReadFile(donorLean)
-					donorBase := ModuleArtifactBase(string(layout.DonorLocalBuildDir), pm.Module)
-					if bErr == nil && sha256.Sum256(donorBytes) == [32]byte(pm.SourceHash) &&
-						donorTrackedInputsFresh(layout.ProjectRoot, donorCtx.Layout.ProjectRoot, pm, donorLean, donorBase) {
-						if oParts, iParts, ok := checkDonorFreshParts(donorBase, pm.Header.IsModule, pm.NeedsRuntimeIR, donorStat, donorCtx.MaxCfgMTime); ok {
-							traceInfo := parseDonorLakeTraceInfo(donorTraceSpec{
-								donorBase:    donorBase,
-								projectRoot:  layout.ProjectRoot,
-								donorRoot:    layout.DonorRoot,
-								modAbsFile:   pm.AbsFile,
-								wantIsModule: pm.Header.IsModule,
-								maxCfgMTime:  donorCtx.MaxCfgMTime,
-								srcDirs:      layout.SrcDirs,
-							})
-							if !traceInfo.RejectPlan {
-								expHash, autoHash, hErr := hashDonorExportedOlean(pm, oParts, iParts, resolved)
-								if hErr == nil {
-									mayHaveSilentSorry := oleanPartsMentionSorryAx(oParts) && (!traceInfo.TraceOK || traceInfo.SorryCount == 0)
-									pm.InitialPlan = PlanLinkDonor
-									art := ResolvedModuleArtifact{
-										Module:                  pm.Module,
-										IsModule:                pm.Header.IsModule,
-										HeaderRootStatus:        pm.HeaderRootStatus,
-										HeaderRootHash:          pm.HeaderRootHash,
-										BaseOleanPath:           donorBase,
-										OleanParts:              oParts,
-										IRParts:                 iParts,
-										OleanExportHash:         expHash,
-										PrivateExportHash:       expHash,
-										ModuleAutomationHash:    autoHash,
-										AxiomDigest:             expHash,
-										Unstubbed:               !mayHaveSilentSorry,
-										BackendCompiled:         true,
-										DonorTraceLoaded:        traceInfo.TraceOK,
-										DonorRemoteCacheLoaded:  traceInfo.RemoteCacheOK,
-										DonorMayHaveSilentSorry: mayHaveSilentSorry,
-										SorryCount:              traceInfo.SorryCount,
-										WarningCount:            traceInfo.WarnCount,
-										Diagnostics:             traceInfo.Diags,
-									}
-									pm.PreResolved = &art
-									resolved[pm.Module] = art
-								}
-							}
-						}
-					}
-				}
-			}
-		}
+	if !allDepsDonor || donorLoader == nil || donorLoader.unusable() ||
+		layout.DonorRoot == "" || layout.DonorLocalBuildDir == "" || layout.ProjectRoot == "" {
+		return
 	}
+
+	relFromRoot, rErr := filepath.Rel(layout.ProjectRoot, pm.AbsFile)
+	if rErr != nil || !IsCleanSubpath(relFromRoot) {
+		return
+	}
+	donorLean := filepath.Join(layout.DonorRoot, relFromRoot)
+	donorStat, sErr := os.Stat(donorLean)
+	if sErr != nil || donorStat.IsDir() {
+		return
+	}
+	donorBytes, bErr := os.ReadFile(donorLean)
+	if bErr != nil || sha256.Sum256(donorBytes) != [32]byte(pm.SourceHash) {
+		return
+	}
+
+	donorCtx := donorLoader.get(ctx, layout, in)
+	if donorCtx == nil || donorCtx.Disabled || donorCtx.Layout == nil {
+		return
+	}
+	wtSpec := layout.SetupSpecForFile(pm.AbsFile)
+	donorSpec := donorCtx.Layout.SetupSpecForFile(donorLean)
+	if !setupSpecsEqual(wtSpec, donorSpec) {
+		return
+	}
+	donorBase := ModuleArtifactBase(string(layout.DonorLocalBuildDir), pm.Module)
+	if !donorTrackedInputsFresh(layout.ProjectRoot, donorCtx.Layout.ProjectRoot, pm, donorLean, donorBase) {
+		return
+	}
+	oParts, iParts, ok := checkDonorFreshParts(donorBase, pm.Header.IsModule, pm.NeedsRuntimeIR, donorStat, donorCtx.MaxCfgMTime)
+	if !ok {
+		return
+	}
+	traceInfo := parseDonorLakeTraceInfo(donorTraceSpec{
+		donorBase:    donorBase,
+		projectRoot:  layout.ProjectRoot,
+		donorRoot:    layout.DonorRoot,
+		modAbsFile:   pm.AbsFile,
+		wantIsModule: pm.Header.IsModule,
+		maxCfgMTime:  donorCtx.MaxCfgMTime,
+		srcDirs:      layout.SrcDirs,
+	})
+	if traceInfo.RejectPlan {
+		return
+	}
+	expHash, autoHash, hErr := hashDonorExportedOlean(pm, oParts, iParts, resolved)
+	if hErr != nil {
+		return
+	}
+	mayHaveSilentSorry := oleanPartsMentionSorryAx(oParts) && (!traceInfo.TraceOK || traceInfo.SorryCount == 0)
+	pm.InitialPlan = PlanLinkDonor
+	art := ResolvedModuleArtifact{
+		Module:                  pm.Module,
+		IsModule:                pm.Header.IsModule,
+		HeaderRootStatus:        pm.HeaderRootStatus,
+		HeaderRootHash:          pm.HeaderRootHash,
+		BaseOleanPath:           donorBase,
+		OleanParts:              oParts,
+		IRParts:                 iParts,
+		OleanExportHash:         expHash,
+		PrivateExportHash:       expHash,
+		ModuleAutomationHash:    autoHash,
+		AxiomDigest:             expHash,
+		Unstubbed:               !mayHaveSilentSorry,
+		BackendCompiled:         true,
+		DonorTraceLoaded:        traceInfo.TraceOK,
+		DonorRemoteCacheLoaded:  traceInfo.RemoteCacheOK,
+		DonorMayHaveSilentSorry: mayHaveSilentSorry,
+		SorryCount:              traceInfo.SorryCount,
+		WarningCount:            traceInfo.WarnCount,
+		Diagnostics:             traceInfo.Diags,
+	}
+	pm.PreResolved = &art
+	resolved[pm.Module] = art
 }
 
 // computeTopoLevelsAndDetectCycles assigns 0-based topological wave levels and rejects import cycles.

@@ -593,6 +593,23 @@ func donorMaxConfigModTime(donorRoot string) time.Time {
 	return maxT
 }
 
+type donorContextLoader struct {
+	initialized bool
+	ctx         *donorContext
+}
+
+func (l *donorContextLoader) unusable() bool {
+	return l.initialized && (l.ctx == nil || l.ctx.Disabled || l.ctx.Layout == nil)
+}
+
+func (l *donorContextLoader) get(ctx context.Context, layout *ProjectLayout, in CheckPlanInput) *donorContext {
+	if !l.initialized {
+		l.ctx = buildDonorContext(ctx, layout, in)
+		l.initialized = true
+	}
+	return l.ctx
+}
+
 // buildDonorContext discovers and validates the donor project's layout compatibility.
 func buildDonorContext(ctx context.Context, layout *ProjectLayout, in CheckPlanInput) *donorContext {
 	if layout == nil || layout.DonorRoot == "" || layout.DonorLocalBuildDir == "" {
@@ -609,10 +626,11 @@ func buildDonorContext(ctx context.Context, layout *ProjectLayout, in CheckPlanI
 		hashOpts.Cache = in.DigestCache
 	}
 	donorLayout, err := discoverProjectWithOptions(ctx, layout.CacheRoot, layout.DonorRoot, "", discoverOptions{
-		ClientEnv:   in.ClientEnv,
-		EvalHooks:   in.EvalHooks,
-		DigestCache: hashOpts.Cache,
-		NoCache:     in.NoCache,
+		ClientEnv:      in.ClientEnv,
+		EvalHooks:      in.EvalHooks,
+		DigestCache:    hashOpts.Cache,
+		NoCache:        in.NoCache,
+		ReuseToolchain: &layout.Toolchain,
 	})
 	if err != nil {
 		return &donorContext{Disabled: true}

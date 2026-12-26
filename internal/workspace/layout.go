@@ -117,10 +117,11 @@ type ProjectLayout struct {
 
 // discoverOptions configures project discovery.
 type discoverOptions struct {
-	ClientEnv   map[string]string
-	EvalHooks   *lakefile.EvalHooks
-	DigestCache fsutil.FileDigestCache
-	NoCache     bool
+	ClientEnv      map[string]string
+	EvalHooks      *lakefile.EvalHooks
+	DigestCache    fsutil.FileDigestCache
+	NoCache        bool
+	ReuseToolchain *Toolchain
 }
 
 // ModuleSetupSpec contains the per-module Lean options, target flags, and native plugin/dynlib dependencies.
@@ -197,10 +198,11 @@ func discoverProjectWithOptions(ctx context.Context, cacheRoot, worktreeOrFile, 
 		tcCache = opts.DigestCache
 	}
 	tc, err := toolchain.Resolve(ctx, tcStart, toolchain.ResolveOptions{
-		ClientEnv:    opts.ClientEnv,
-		FallbackDirs: fallbackTCDirs,
-		DigestCache:  tcCache,
-		BypassCache:  opts.NoCache,
+		ClientEnv:      opts.ClientEnv,
+		FallbackDirs:   fallbackTCDirs,
+		DigestCache:    tcCache,
+		BypassCache:    opts.NoCache,
+		ReuseToolchain: opts.ReuseToolchain,
 	})
 	if err != nil {
 		return nil, err
