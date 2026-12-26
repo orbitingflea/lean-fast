@@ -329,7 +329,7 @@ func (c checkedModule) fastModuleMeta(
 		DirectImports:        pm.Header.Imports,
 		HeaderRootStatus:     pm.HeaderRootStatus,
 		HeaderRootHash:       pm.HeaderRootHash,
-		WroteIR:              pm.NeedsRuntimeIR || len(resp.IRParts) > 0,
+		WroteIR:              pm.NeedsRuntimeIR || pm.NeedsBackendCompile || len(resp.IRParts) > 0,
 		SourceHash:           pm.SourceHash.Hex(),
 		SemanticOptsHash:     pm.OptsHash.Hex(),
 		UpstreamExportHashes: upstreamExp,

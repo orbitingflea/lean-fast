@@ -1089,6 +1089,9 @@ func (w *waveExecContext) executeModule(
 		if art, registered, ok := m.matchCAS(ctx, true); ok {
 			return m.cacheHit(art, registered)
 		}
+		if m.needUnstubbed && !pm.RequireUnstubbed {
+			m.casKey = workspace.ComputeModuleCASKeyForModule(layout.Toolchain.Digest, m.setupSpec.PackageName, m.casPlannedModule(), resolved)
+		}
 	}
 	// Only a worker run reads RAM history, so cache hits skip the symlink
 	// and Git metadata walks behind the key.
@@ -1149,45 +1152,70 @@ func (m *moduleJob) failed(f *abstract.Failure, peakMiB abstract.MiB, elapsed ti
 	return moduleOutcome{result: mr, wroteCache: m.wroteCache, infraFail: f}
 }
 
-// matchCAS finds a CAS entry valid for this module, touching it in the store
-// or registering it when the store has no row for it.
+func (m *moduleJob) casPlannedModule() workspace.PlannedModule {
+	pm := *m.pm
+	if m.needUnstubbed {
+		pm.RequireUnstubbed = true
+	}
+	return pm
+}
+
 func (m *moduleJob) matchCAS(ctx context.Context, allowPreResolved bool) (art workspace.ResolvedModuleArtifact, registered, ok bool) {
+	checkPM := m.casPlannedModule()
+	var matchedKey string
 	if allowPreResolved {
-		art, ok = m.preResolvedCASArtifact()
+		art, matchedKey, ok = m.preResolvedCASArtifact()
 	}
 	if !ok {
-		art, ok = workspace.MatchCASArtifactWithKey(m.w.cacheDir, m.casKey, *m.pm, m.resolved)
+		if m.needUnstubbed && !m.pm.RequireUnstubbed {
+			if a, hit := workspace.MatchCASArtifactWithKey(m.w.cacheDir, m.casKey, checkPM, m.resolved); hit {
+				art, matchedKey, ok = a, m.casKey, true
+			} else {
+				art, matchedKey, ok = workspace.MatchCASArtifactAndKey(
+					m.w.cacheDir, m.layout.Toolchain.Digest, m.setupSpec.PackageName, checkPM, m.resolved,
+				)
+			}
+		} else {
+			art, matchedKey, ok = workspace.MatchCASArtifactWithExactKey(
+				m.w.cacheDir, m.layout.Toolchain.Digest, m.setupSpec.PackageName, *m.pm, m.resolved, m.casKey,
+			)
+		}
 	}
 	if !ok || (m.needUnstubbed && (!art.Unstubbed || art.HasStubbedTheorems)) {
 		return workspace.ResolvedModuleArtifact{}, false, false
 	}
 	if m.w.store != nil {
-		if touched, tErr := m.w.store.TouchModule(ctx, m.casKey); tErr == nil && !touched {
-			registered = m.w.registerCASBundle(ctx, m.casKey)
+		if touched, tErr := m.w.store.TouchModule(ctx, matchedKey); tErr == nil && !touched {
+			registered = m.w.registerCASBundle(ctx, matchedKey)
 		}
 	}
 	return art, registered, true
 }
 
-func (m *moduleJob) preResolvedCASArtifact() (workspace.ResolvedModuleArtifact, bool) {
+func (m *moduleJob) preResolvedCASArtifact() (workspace.ResolvedModuleArtifact, string, bool) {
 	pm := m.pm
-	if pm.InitialPlan != workspace.PlanSkipOverlay || pm.PreResolved == nil || pm.PreResolvedCASKey == "" || pm.PreResolvedCASKey != m.casKey {
-		return workspace.ResolvedModuleArtifact{}, false
+	if pm.InitialPlan != workspace.PlanSkipOverlay || pm.PreResolved == nil || pm.PreResolvedCASKey == "" {
+		return workspace.ResolvedModuleArtifact{}, "", false
 	}
-	if m.layout == nil || m.w.cacheDir == "" || len(m.casKey) < 2 {
-		return workspace.ResolvedModuleArtifact{}, false
+	if m.layout == nil || m.w.cacheDir == "" || len(pm.PreResolvedCASKey) < 2 {
+		return workspace.ResolvedModuleArtifact{}, "", false
 	}
 	if m.layout.CacheRoot == "" || (m.layout.CacheRoot != m.w.cacheDir && filepath.Clean(m.layout.CacheRoot) != filepath.Clean(m.w.cacheDir)) {
-		return workspace.ResolvedModuleArtifact{}, false
+		return workspace.ResolvedModuleArtifact{}, "", false
+	}
+	if pm.PreResolvedCASKey != m.casKey && !workspace.IsCompatibleStrongerModuleCASKey(
+		m.layout.Toolchain.Digest, m.setupSpec.PackageName, *pm, m.resolved, pm.PreResolvedCASKey,
+	) {
+		return workspace.ResolvedModuleArtifact{}, "", false
 	}
 	art := *pm.PreResolved
 	if m.needUnstubbed && (!art.Unstubbed || art.HasStubbedTheorems) {
-		return workspace.ResolvedModuleArtifact{}, false
+		return workspace.ResolvedModuleArtifact{}, "", false
 	}
 	if !preResolvedPartsExist(pm, &art) {
-		return workspace.ResolvedModuleArtifact{}, false
+		return workspace.ResolvedModuleArtifact{}, "", false
 	}
-	return art, true
+	return art, pm.PreResolvedCASKey, true
 }
 
 func preResolvedPartsExist(pm *workspace.PlannedModule, art *workspace.ResolvedModuleArtifact) bool {
