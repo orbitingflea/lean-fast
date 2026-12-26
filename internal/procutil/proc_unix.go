@@ -61,5 +61,8 @@ func WaitAndSweep(cmd *exec.Cmd, _ int, pgid int, beforeReap func()) error {
 	if beforeReap != nil {
 		beforeReap()
 	}
+	if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success() {
+		return nil
+	}
 	return err
 }
