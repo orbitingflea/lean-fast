@@ -276,12 +276,24 @@ func sha256FileWithBufAndStat(path string, buf []byte) (Hash256, StrictFileStamp
 	return zero, fdKey, ok, nil
 }
 
+const (
+	strictHashParallelThreshold = 32
+	strictHashMaxWorkers        = 16
+	strictHashBufSize           = 128 * 1024
+)
+
+// FileToHash identifies a regular file and its pre-stat metadata for batch content hashing.
+type FileToHash struct {
+	Path string
+	Info fs.FileInfo
+}
+
 // hashAndCacheFile hashes path from disk and memoizes sum in both the in-memory
 // cache and opts.Cache only if the opened descriptor stat and post-read os.Stat
 // both match the pre-read stamp k (TOCTOU-safe against concurrent modifications).
 func hashAndCacheFile(path string, info fs.FileInfo, buf []byte, opts HashOptions) (Hash256, error) {
 	if buf == nil {
-		buf = make([]byte, 128*1024)
+		buf = make([]byte, strictHashBufSize)
 	}
 	if opts.NoCache {
 		return sha256FileWithBuf(path, buf)
@@ -309,7 +321,129 @@ func hashAndCacheFile(path string, info fs.FileInfo, buf []byte, opts HashOption
 
 // StrictHashFile computes the SHA-256 digest of path directly from file contents.
 func StrictHashFile(path string) (Hash256, error) {
-	return sha256FileWithBuf(path, make([]byte, 128*1024))
+	return sha256FileWithBuf(path, make([]byte, strictHashBufSize))
+}
+
+// StrictHashFilesWithOptions hashes files by content in index order, reusing in-memory and
+// persistent caches unless opts.NoCache is true and hashing uncached batches at or above
+// the parallel threshold across a bounded worker pool; returns the first error in index order.
+func StrictHashFilesWithOptions(files []FileToHash, opts HashOptions) ([]Hash256, error) {
+	return strictHashBatch(len(files), func(i int) (string, fs.FileInfo) {
+		return files[i].Path, files[i].Info
+	}, opts)
+}
+
+func strictHashWorkerCount(uncachedCount int) int {
+	if uncachedCount >= strictHashParallelThreshold {
+		return min(runtime.NumCPU(), strictHashMaxWorkers)
+	}
+	return 1
+}
+
+func strictHashUncached(
+	uncached []int,
+	at func(int) (string, fs.FileInfo),
+	opts HashOptions,
+	results []Hash256,
+	workers int,
+) error {
+	if len(uncached) == 0 {
+		return nil
+	}
+	workers = min(workers, len(uncached))
+	if workers <= 1 {
+		buf := make([]byte, strictHashBufSize)
+		for _, idx := range uncached {
+			path, info := at(idx)
+			sum, err := hashAndCacheFile(path, info, buf, opts)
+			if err != nil {
+				return fmt.Errorf("strict hash %s: %w", path, err)
+			}
+			results[idx] = sum
+		}
+		return nil
+	}
+	errs := make([]error, len(uncached))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for worker := 0; worker < workers; worker++ {
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, strictHashBufSize)
+			for {
+				pos := int(next.Add(1) - 1)
+				if pos >= len(uncached) {
+					return
+				}
+				idx := uncached[pos]
+				path, info := at(idx)
+				sum, err := hashAndCacheFile(path, info, buf, opts)
+				if err != nil {
+					errs[pos] = fmt.Errorf("strict hash %s: %w", path, err)
+					continue
+				}
+				results[idx] = sum
+			}
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func strictHashBatch(n int, at func(int) (string, fs.FileInfo), opts HashOptions) ([]Hash256, error) {
+	if n == 0 {
+		return nil, nil
+	}
+	results := make([]Hash256, n)
+	uncached := make([]int, 0, n)
+	if opts.NoCache {
+		for i := 0; i < n; i++ {
+			uncached = append(uncached, i)
+		}
+	} else {
+		keys := make([]StrictFileStamp, n)
+		hasKey := make([]bool, n)
+		inMemHit := make([]bool, n)
+		strictContentMu.Lock()
+		for i := 0; i < n; i++ {
+			_, info := at(i)
+			if k, ok := StrictStampFromStat(info); ok {
+				keys[i] = k
+				hasKey[i] = true
+				if sum, hit := strictContentCache[k]; hit {
+					results[i] = sum
+					inMemHit[i] = true
+				}
+			}
+		}
+		strictContentMu.Unlock()
+
+		for i := 0; i < n; i++ {
+			if inMemHit[i] {
+				continue
+			}
+			if hasKey[i] && opts.Cache != nil {
+				path, _ := at(i)
+				if cached, cHit := opts.Cache.LookupDigest(filepath.Clean(path), keys[i]); cHit {
+					results[i] = cached
+					putStrictContentCache(keys[i], cached)
+					continue
+				}
+			}
+			uncached = append(uncached, i)
+		}
+	}
+
+	if err := strictHashUncached(uncached, at, opts, results, strictHashWorkerCount(len(uncached))); err != nil {
+		return nil, err
+	}
+	return results, nil
 }
 
 // StrictHashFileWithOptions hashes path by content, reusing the in-memory and
@@ -460,79 +594,11 @@ func WriteTreeFileHashesWithOptions(w io.Writer, entries []TreeFileEntry, strict
 	}
 
 	WriteFramed(w, []byte("LF_STRICT_TREE_V1"))
-	results := make([]Hash256, len(entries))
-	uncached := make([]int, 0, len(entries))
-	if opts.NoCache {
-		for i := range entries {
-			uncached = append(uncached, i)
-		}
-	} else {
-		keys := make([]StrictFileStamp, len(entries))
-		hasKey := make([]bool, len(entries))
-		inMemHit := make([]bool, len(entries))
-		strictContentMu.Lock()
-		for i, e := range entries {
-			if k, ok := StrictStampFromStat(e.Info); ok {
-				keys[i] = k
-				hasKey[i] = true
-				if sum, hit := strictContentCache[k]; hit {
-					results[i] = sum
-					inMemHit[i] = true
-				}
-			}
-		}
-		strictContentMu.Unlock()
-
-		for i, e := range entries {
-			if inMemHit[i] {
-				continue
-			}
-			if hasKey[i] && opts.Cache != nil {
-				if cached, cHit := opts.Cache.LookupDigest(filepath.Clean(e.Path), keys[i]); cHit {
-					results[i] = cached
-					putStrictContentCache(keys[i], cached)
-					continue
-				}
-			}
-			uncached = append(uncached, i)
-		}
-	}
-
-	if len(uncached) > 0 {
-		workers := 1
-		if len(uncached) >= 32 {
-			workers = min(runtime.NumCPU(), 16)
-		}
-		errs := make([]error, len(uncached))
-		var next atomic.Int64
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for worker := 0; worker < workers; worker++ {
-			go func() {
-				defer wg.Done()
-				buf := make([]byte, 128*1024)
-				for {
-					pos := int(next.Add(1) - 1)
-					if pos >= len(uncached) {
-						return
-					}
-					idx := uncached[pos]
-					e := entries[idx]
-					sum, err := hashAndCacheFile(e.Path, e.Info, buf, opts)
-					if err != nil {
-						errs[pos] = fmt.Errorf("strict hash %s: %w", e.Path, err)
-						continue
-					}
-					results[idx] = sum
-				}
-			}()
-		}
-		wg.Wait()
-		for _, err := range errs {
-			if err != nil {
-				return err
-			}
-		}
+	results, err := strictHashBatch(len(entries), func(i int) (string, fs.FileInfo) {
+		return entries[i].Path, entries[i].Info
+	}, opts)
+	if err != nil {
+		return err
 	}
 
 	for i, e := range entries {
