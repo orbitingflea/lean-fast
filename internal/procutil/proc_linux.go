@@ -48,6 +48,27 @@ func KillGroup(p *os.Process) error {
 	return nil
 }
 
+var waitidNoWait = func(pid int) syscall.Errno {
+	const pPID = 1
+	var siginfo [16]uint64
+	flags := uintptr(syscall.WEXITED | syscall.WNOWAIT)
+	for {
+		_, _, errno := syscall.Syscall6(
+			syscall.SYS_WAITID,
+			pPID,
+			uintptr(pid),
+			uintptr(unsafe.Pointer(&siginfo[0])),
+			flags,
+			0,
+			0,
+		)
+		if errno == syscall.EINTR {
+			continue
+		}
+		return errno
+	}
+}
+
 // WaitAndSweep waits for cmd to exit and kills any surviving descendants in
 // process group -pgid before reaping cmd. Using waitid(P_PID, pid, ...,
 // WEXITED|WNOWAIT) holds the leader as an unreaped zombie until the -pgid
@@ -59,25 +80,7 @@ func WaitAndSweep(cmd *exec.Cmd, pid, pgid int, beforeReap func()) error {
 	}
 	waited := false
 	if pid > 0 && pgid > 0 && pgid != syscall.Getpgrp() {
-		const pPID = 1
-		var siginfo [16]uint64 // 128 bytes: sizeof(siginfo_t) on Linux.
-		flags := uintptr(syscall.WEXITED | syscall.WNOWAIT)
-		for {
-			_, _, errno := syscall.Syscall6(
-				syscall.SYS_WAITID,
-				pPID,
-				uintptr(pid),
-				uintptr(unsafe.Pointer(&siginfo[0])),
-				flags,
-				0,
-				0,
-			)
-			if errno == syscall.EINTR {
-				continue
-			}
-			waited = errno == 0
-			break
-		}
+		waited = waitidNoWait(pid) == 0
 		if waited {
 			_ = syscall.Kill(-pgid, syscall.SIGKILL)
 			if beforeReap != nil {

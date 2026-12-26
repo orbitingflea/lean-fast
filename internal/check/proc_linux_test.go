@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -540,5 +541,61 @@ func TestWaitWorkerAndSweepStopsWatchdogBeforeReap(t *testing.T) {
 	})
 	if !statExistedBeforeReap || sampledAfterReap {
 		t.Fatalf("statExistedBeforeReap=%v sampledAfterReap=%v", statExistedBeforeReap, sampledAfterReap)
+	}
+}
+
+func TestWaitAndSweepHoldsReapUntilConcurrentFinalSampleCompletes(t *testing.T) {
+	cmd := exec.Command("cat")
+	procutil.ConfigureChildProc(cmd)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	monExited := make(chan struct{})
+	inFinalSample := make(chan struct{})
+	var calls atomic.Int32
+	var statExistsAfterExit atomic.Bool
+
+	mon := startMemWatchdog(pid, pid, 0, time.Hour, func(p, _ int) int64 {
+		if calls.Add(1) == 1 {
+			return 1024
+		}
+		close(inFinalSample)
+		<-monExited
+		time.Sleep(30 * time.Millisecond)
+		_, statErr := os.Stat(fmt.Sprintf("/proc/%d/stat", p))
+		statExistsAfterExit.Store(statErr == nil)
+		return 2048
+	}, killPGID, monExited)
+
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- procutil.WaitAndSweep(cmd, pid, pid, func() {
+			close(monExited)
+			_, _ = mon.stop(false)
+		})
+	}()
+
+	stopDone := make(chan int64, 1)
+	go func() {
+		peak, _ := mon.stop(true)
+		stopDone <- peak
+	}()
+
+	<-inFinalSample
+	_ = stdin.Close()
+	peak := <-stopDone
+	if err := <-waitDone; err != nil {
+		t.Fatalf("WaitAndSweep error: %v", err)
+	}
+	if !statExistsAfterExit.Load() {
+		t.Fatal("child PID was reaped before concurrent stop(true) final sample completed")
+	}
+	if peak != 2048 {
+		t.Fatalf("peak = %d, want 2048", peak)
 	}
 }
