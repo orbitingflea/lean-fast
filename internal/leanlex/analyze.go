@@ -233,8 +233,7 @@ func AnalyzeSource(src []byte) SourceAnalysis {
 		}
 	}
 
-	if (containsKeyword(masked, "#print") && containsKeyword(masked, "axioms")) ||
-		containsAnyToken(masked, axiomInspectorTokens) {
+	if containsKeyword(masked, "#print") || containsAnyToken(masked, axiomInspectorTokens) {
 		out.InspectsAxioms = true
 	}
 	for _, tok := range minImportsTokens {

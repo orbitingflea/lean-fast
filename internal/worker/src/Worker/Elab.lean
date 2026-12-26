@@ -58,6 +58,7 @@ def RequestCancelState.trigger (cs : RequestCancelState) : BaseIO Unit := do
       t.cancelRec
 
 structure RawCmdRun where
+  elabDeps  : Task (Except IO.Error ElabDeps)
   syncMsgs  : Array Message
   syncErr   : Bool
   cancelId  : Nat
@@ -71,7 +72,7 @@ structure RawCmdRun where
 def elabOneCmdAsync
     (ictx : Parser.InputContext) (cmdState : Command.State)
     (beginPos : String.Pos.Raw) (stx : Syntax) (cancelSt : RequestCancelState)
-    (moduleLinterPriorCmds? : Option (Array Syntax) := none) :
+    (moduleLinterPriorCmds? : Option (Array Syntax) := none) (collectDeps := false) :
     IO (Command.State × RawCmdRun) := do
   let scope := cmdState.scopes.head!
   let cmdStateRef ← IO.mkRef {
@@ -106,6 +107,9 @@ def elabOneCmdAsync
       pos := ictx.fileMap.toPosition beginPos
       data := isoOut
     }
+  let elabDeps ← if collectDeps && !syncLog.hasErrors then
+      IO.mapTask collectElabDeps st.infoState.substituteLazy
+    else pure (Task.pure (.ok {}))
   let stAfter : Command.State := {
     st with
     messages := .empty
@@ -115,6 +119,7 @@ def elabOneCmdAsync
     infoState := { enabled := st.infoState.enabled }
   }
   return (stAfter, {
+    elabDeps
     syncMsgs := syncLog.toArray
     syncErr := syncLog.hasErrors
     cancelId := cancelId
@@ -345,6 +350,7 @@ def tryReplayCachedTheorem
     if rec.addedDecls.isEmpty then continue
     if rec.addedDecls.any (fun d => isForeignPrivateDecl mainMod d.name) then continue
     if rec.addedDecls.any (fun d => (envPriv.findAsync? d.name (skipRealize := true)).isSome) then continue
+    if rec.absentFields.any (fun n => (envPriv.findAsync? n (skipRealize := true)).isSome) then continue
     let mut depsMatch := true
     for (depName, expectedHex) in rec.depSigs do
       match ← computeMerkleConstSig envPriv envPub localModIdxs memoRef depName with
@@ -511,7 +517,7 @@ def buildTheoremCacheRecord?
     (addedTop : Array AsyncConstantInfo)
     (addedFull : Array ConstantInfo)
     (sorryOwners : Array Name)
-    (surfaceConsts : Array Name)
+    (surfaceConsts : Array Name) (elabDeps : Except IO.Error ElabDeps)
     (localModIdxs : Std.HashSet ModuleIdx)
     (memoRef : IO.Ref MerkleState)
     (localAxiomOverlay : NameMap (Array Name))
@@ -533,7 +539,8 @@ def buildTheoremCacheRecord?
     }
 
   let newNames : NameSet := addedFull.foldl (fun s c => s.insert c.name) topNames
-  let mut usedAll : Array Name := surfaceConsts
+  let .ok deps := elabDeps | return none
+  let mut usedAll := surfaceConsts ++ deps.constants.toArray
   for ci in addedFull do
     if ci.type.hasSorry && topNames.contains ci.name then
       return none
@@ -549,6 +556,11 @@ def buildTheoremCacheRecord?
 
   let prePriv := preEnv.setExporting false
   let prePub := preEnv.setExporting true
+  let mut absentFields := #[]
+  for field in deps.fields do
+    for n in #[field, mkPrivateName prePriv field] do
+      if (prePriv.findAsync? n (skipRealize := true)).isNone then
+        absentFields := absentFields.push n
   let sortedUsed := usedAll.qsort Name.lt
   let mut depMap : NameMap String := {}
   let mut prev : Option Name := none
@@ -588,6 +600,7 @@ def buildTheoremCacheRecord?
   return some {
     addedDecls := addedSigs
     depSigs := depArr
+    absentFields
     declAxioms := declAxioms
     sorryDecls := sorryOwners
     diags := cachedDiags

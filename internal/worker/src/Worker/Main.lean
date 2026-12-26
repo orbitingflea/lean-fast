@@ -361,6 +361,7 @@ private def runCheckBody
         theoremMisses := theoremMisses + 1
         let preEnv := cstate.env
         let (stAfter, raw) ← elabOneCmdAsync ictx cstate beginPos cmdStx cancelTk
+          (collectDeps := allowCacheUse && !req.noCache && !parseHadErr)
         if (← cancelTk.isSet) then
           cancelled := true
           break
@@ -510,7 +511,7 @@ private def runCheckBody
             if !req.noCache && !parseHadErr && !bypassProofCache then
               if let some rec ← buildTheoremCacheRecord?
                   ictx m.anchorByte m.clampedEnd m.preEnv m.postEnv addedTop addedFull sorryOwners
-                  m.surfaceConsts localModIdxs phase2Memo localAxiomOverlay axMemoRef cmdMsgs then
+                  m.surfaceConsts raw.elabDeps.get localModIdxs phase2Memo localAxiomOverlay axMemoRef cmdMsgs then
                 pendingProofStores := pendingProofStores.push (m.keyHex, rec)
           else if cmdHadSorryMsg then
             if let some a0 := addedTop[0]? then

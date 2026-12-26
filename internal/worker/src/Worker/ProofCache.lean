@@ -1,4 +1,5 @@
 import Lean
+import Lean.Server.Completion.CompletionUtils
 import Worker.Crypto
 import Worker.Hashing
 
@@ -99,9 +100,47 @@ def cachedDiagFromJson? (j : Json) : Except String CachedTheoremDiag := do
     text := txt
   }
 
+structure ElabDeps where
+  constants : NameSet := {}
+  fields    : NameSet := {}
+
+private def ElabDeps.addFields (deps : ElabDeps) (types : Array Name) (field : Name)
+    (opens : List OpenDecl) : ElabDeps := Id.run do
+  let mut fields := deps.fields
+  for type in types do
+    let name := privateToUserName type ++ field
+    fields := fields.insert name
+    for op in opens do
+      match op with
+      | .simple ns except =>
+        unless except.contains name do fields := fields.insert (ns ++ name)
+      | .explicit alias target =>
+        if alias.isPrefixOf name then fields := fields.insert (name.replacePrefix alias target)
+  return { constants := deps.constants ++ NameSet.ofArray types, fields }
+
+open Lean.Elab Lean.Server.Completion in
+def collectElabDeps (state : InfoState) : IO ElabDeps := do
+  state.trees.foldlM (init := {}) fun deps tree => tree.foldInfoM (init := deps) fun ctx info d => do
+    match info with
+    | .ofTermInfo t =>
+      if let some n := t.expr.getAppFn.constName? then
+        return { d with constants := d.constants.insert n }
+      return d
+    | .ofFieldInfo f => return { d with constants := d.constants.insert f.projName }
+    | .ofCompletionInfo (.dot t _) =>
+      let types ← ctx.runMetaM t.lctx do
+        let type ← Meta.whnfCore (← instantiateMVars (← Meta.inferType t.expr))
+        Meta.forallTelescope type fun _ body => getDotCompletionTypeNames body
+      return d.addFields types t.stx.getId.eraseMacroScopes ctx.openDecls
+    | .ofCompletionInfo (.dotId _ id lctx (some expected)) =>
+      let types ← ctx.runMetaM lctx (getDotIdCompletionTypeNames expected)
+      return d.addFields types id ctx.openDecls
+    | _ => return d
+
 structure ProofCacheRecord where
   addedDecls : Array AddedDeclSig
   depSigs    : Array (Name × String)
+  absentFields : Array Name
   declAxioms : Array (Name × Array Name)
   sorryDecls : Array Name
   diags      : Array CachedTheoremDiag
@@ -114,6 +153,7 @@ private def recordToJson (r : ProofCacheRecord) : Json :=
       ("t", Json.str d.typeHex)
     ]),
     ("deps", Json.arr <| r.depSigs.map fun (n, h) => Json.arr #[nameToJsonLossless n, Json.str h]),
+    ("absent_fields", Json.arr <| r.absentFields.map nameToJsonLossless),
     ("decl_axioms", Json.arr <| r.declAxioms.map fun (n, axs) =>
       Json.arr #[nameToJsonLossless n, Json.arr (axs.map nameToJsonLossless)]),
     ("sorry_decls", Json.arr <| r.sorryDecls.map nameToJsonLossless),
@@ -133,6 +173,7 @@ private def recordFromJson? (j : Json) : Except String ProofCacheRecord := do
     let pa ← pj.getArr?
     if pa.size != 2 then throw "bad dep pair"
     return (← nameFromJsonLossless? pa[0]!, ← pa[1]!.getStr?)
+  let absentFields ← (← (← j.getObjVal? "absent_fields").getArr?).mapM nameFromJsonLossless?
   let declAxiomsJson ← (← j.getObjVal? "decl_axioms").getArr?
   let declAxioms ← declAxiomsJson.mapM fun pj => do
     let pa ← pj.getArr?
@@ -145,7 +186,7 @@ private def recordFromJson? (j : Json) : Except String ProofCacheRecord := do
   let sorryDecls ← sorryJson.mapM nameFromJsonLossless?
   let diagsJson ← (← j.getObjVal? "diags").getArr?
   let diags ← diagsJson.mapM cachedDiagFromJson?
-  return { addedDecls := added, depSigs := deps, declAxioms := declAxioms, sorryDecls := sorryDecls, diags := diags }
+  return { addedDecls := added, depSigs := deps, absentFields, declAxioms, sorryDecls := sorryDecls, diags := diags }
 
 structure ProofCache where
   fetchFn : Option (String → IO (Option String))
