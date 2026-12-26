@@ -377,11 +377,11 @@ func runClean(ctx context.Context, cfg abstract.Config, req abstract.CleanReques
 
 	if hasCacheOp {
 		rep, err := cleanStore(ctx, cacheDir, opts)
+		storeBytes = rep.ReclaimedBytes
+		filesRemoved += rep.FilesRemoved
 		if err != nil {
 			return result(classifyStoreError(ctx, "clean", err))
 		}
-		storeBytes = rep.ReclaimedBytes
-		filesRemoved += rep.FilesRemoved
 	}
 
 	if hasDepOp && depExists {

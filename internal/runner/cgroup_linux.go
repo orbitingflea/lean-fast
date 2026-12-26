@@ -74,7 +74,6 @@ func probeMemoryCapWithRoot(ctx context.Context, env []string, cgroupRoot string
 		systemctlBin:  systemctlBin,
 		userRootRel:   userRootRel,
 		caps:          caps,
-		hasCaps:       true,
 	}, nil
 }
 

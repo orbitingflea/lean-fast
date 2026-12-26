@@ -223,10 +223,8 @@ func Run(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest, opt
 	}
 
 	var systemdCtlEnv []string
-	var controlPathEnv string
 	var probeInfo scopeProbeInfo
 	if effectiveMaxRam > 0 {
-		controlPathEnv, _ = lookupEnv(o.baseEnv, "PATH")
 		systemdCtlEnv = ensureSystemdEnv(o.baseEnv)
 		info, err := checkMemoryCap(ctx, o, systemdCtlEnv)
 		if err != nil {
@@ -299,7 +297,6 @@ func Run(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest, opt
 		scopeEnv:        scopeEnv,
 		scopeSetEnv:     scopeSetEnv,
 		systemdCtlEnv:   systemdCtlEnv,
-		controlPath:     controlPathEnv,
 		timeout:         req.Timeout,
 		maxRamMiB:       effectiveMaxRam,
 		captureOutput:   req.CaptureOutput,
@@ -331,7 +328,6 @@ type scopeProbeInfo struct {
 	systemctlBin  string
 	userRootRel   string
 	caps          systemdRunCaps
-	hasCaps       bool
 }
 
 type runParams struct {
@@ -342,7 +338,6 @@ type runParams struct {
 	scopeEnv        []string
 	scopeSetEnv     []string
 	systemdCtlEnv   []string
-	controlPath     string
 	timeout         time.Duration
 	maxRamMiB       abstract.MiB
 	captureOutput   bool

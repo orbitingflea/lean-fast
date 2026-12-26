@@ -34,10 +34,7 @@ func runPlatform(ctx context.Context, p runParams) abstract.ExecResult {
 }
 
 func runScopedLinux(ctx context.Context, p runParams) abstract.ExecResult {
-	launch, failure, ok := planScopeLaunch(ctx, p)
-	if !ok {
-		return failure
-	}
+	launch := planScopeLaunch(p)
 	r := &scopedRun{
 		p:      p,
 		launch: launch,
@@ -103,40 +100,15 @@ type scopeExitState struct {
 	oomKilled  bool
 }
 
-func planScopeLaunch(ctx context.Context, p runParams) (scopeLaunch, abstract.ExecResult, bool) {
-	systemdRunBin := p.probe.systemdRunBin
-	if systemdRunBin == "" {
-		var err error
-		systemdRunBin, _, err = resolveExecutable("systemd-run", "/", p.controlPath)
-		if err != nil {
-			return scopeLaunch{}, failedResult(exitCodeInfra, abstract.ErrMemoryCapMissing,
-				fmt.Sprintf("hard memory cap unavailable: systemd-run not found (%v)", err), false), false
-		}
-	}
-	systemctlBin := p.probe.systemctlBin
-	if systemctlBin == "" {
-		var err error
-		systemctlBin, _, err = resolveExecutable("systemctl", "/", p.controlPath)
-		if err != nil {
-			return scopeLaunch{}, failedResult(exitCodeInfra, abstract.ErrMemoryCapMissing,
-				fmt.Sprintf("hard memory cap unavailable: systemctl not found (%v)", err), false), false
-		}
-	}
-
+func planScopeLaunch(p runParams) scopeLaunch {
 	l := scopeLaunch{
-		systemdRunBin: systemdRunBin,
-		systemctlBin:  systemctlBin,
-		slice:         p.slice,
+		systemdRunBin:  p.probe.systemdRunBin,
+		systemctlBin:   p.probe.systemctlBin,
+		slice:          p.slice,
+		oomPolicyScope: p.probe.caps.oomPolicyScope,
+		args:           systemdRunArgs(p, p.slice, p.probe.caps),
 	}
-	userRootRel := p.probe.userRootRel
-	if userRootRel == "" {
-		rootCtx, cancelRoot := context.WithTimeout(ctx, systemdCtlTimeout)
-		if rel, err := queryUserRootCgroup(rootCtx, systemctlBin, p.systemdCtlEnv); err == nil {
-			userRootRel = rel
-		}
-		cancelRoot()
-	}
-	if userRootRel != "" {
+	if userRootRel := p.probe.userRootRel; userRootRel != "" {
 		if sd, ok := safeCgroupSubdir(p.cgroupRoot, path.Join(userRootRel, l.slice)); ok && dirExists(sd) {
 			l.watchDir = sd
 			l.watchTarget = p.scopeUnit
@@ -148,22 +120,7 @@ func planScopeLaunch(ctx context.Context, p runParams) (scopeLaunch, abstract.Ex
 			l.candidateDir = dir
 		}
 	}
-
-	caps := p.probe.caps
-	if !p.probe.hasCaps {
-		var err error
-		caps, err = probeSystemdRunCaps(ctx, systemdRunBin)
-		if err != nil {
-			if res, canceled := contextResult(ctx); canceled {
-				return scopeLaunch{}, res, false
-			}
-			return scopeLaunch{}, failedResult(exitCodeInfra, abstract.ErrMemoryCapMissing,
-				fmt.Sprintf("hard memory cap unavailable: %v", err), false), false
-		}
-	}
-	l.oomPolicyScope = caps.oomPolicyScope
-	l.args = systemdRunArgs(p, l.slice, caps)
-	return l, abstract.ExecResult{}, true
+	return l
 }
 
 func systemdRunArgs(p runParams, slice string, caps systemdRunCaps) []string {
