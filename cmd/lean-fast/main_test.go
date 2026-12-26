@@ -60,8 +60,16 @@ func TestVersionAndHelp(t *testing.T) {
 				if code := run(ctx, args, nil, &out, &errBuf); code != 0 {
 					t.Fatalf("run(%v) exit = %d, want 0 (stderr=%q)", args, code, errBuf.String())
 				}
-				if !strings.Contains(out.String(), "Usage: lean-fast "+sub) {
-					t.Fatalf("run(%v) stdout = %q", args, out.String())
+				text := out.String()
+				if !strings.Contains(text, "Usage: lean-fast "+sub) {
+					t.Fatalf("run(%v) stdout = %q", args, text)
+				}
+				if sub != "help" && sub != "version" {
+					for _, sf := range []string{"--project-dir", "--cache-dir", "--dep-cache-dir", "--max-queue-wait", "--json"} {
+						if !strings.Contains(text, sf) {
+							t.Fatalf("run(%v) help missing shared flag %q: %s", args, sf, text)
+						}
+					}
 				}
 			}
 		}
@@ -273,6 +281,26 @@ func TestCheckFlagWiringAndRendering(t *testing.T) {
 		_ = runWithAPI(ctx, fake, []string{"check", "--shared-deps", "--json", "--bogus"}, nil, &o, &e)
 		if o.Len() != 0 || e.Len() == 0 {
 			t.Fatalf("expected stderr text error when --json was flag value, got out=%q err=%q", o.String(), e.String())
+		}
+	}
+	// Verify interleaved --json=false overrides root --json on parse errors, while --bogus --json emits JSON.
+	{
+		var o, e bytes.Buffer
+		if code := runWithAPI(ctx, fake, []string{"--json", "check", "Main.lean", "--json=false", "--bogus"}, nil, &o, &e); code != 2 {
+			t.Fatalf("--json=false override exit = %d, want 2", code)
+		}
+		if o.Len() != 0 || e.Len() == 0 {
+			t.Fatalf("expected stderr text error when --json=false overrides root --json, got out=%q err=%q", o.String(), e.String())
+		}
+
+		o.Reset()
+		e.Reset()
+		if code := runWithAPI(ctx, fake, []string{"check", "--bogus", "Main.lean", "--json"}, nil, &o, &e); code != 2 {
+			t.Fatalf("interleaved --json error exit = %d, want 2", code)
+		}
+		var errObj errorResultJSON
+		if e.Len() != 0 || json.Unmarshal(o.Bytes(), &errObj) != nil || errObj.Failure == nil || errObj.Failure.Kind != abstract.ErrInvalidInput {
+			t.Fatalf("expected structured JSON error, got out=%q err=%q", o.String(), e.String())
 		}
 	}
 }

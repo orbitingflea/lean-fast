@@ -48,8 +48,5 @@ func (c *Client) WrapUncappedScope(_, bin string, args, env []string) (string, [
 	return bin, args, env
 }
 
-// SetScopeProbeForTest does nothing off Linux.
-func SetScopeProbeForTest(string, bool) (restore func()) { return func() {} }
-
 // SetSelfCgroupFileForTest does nothing off Linux.
 func SetSelfCgroupFileForTest(string) (restore func()) { return func() {} }

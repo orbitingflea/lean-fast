@@ -161,3 +161,68 @@ func TestWaitAndSweepWaitidECHILDRunsBeforeReapWithoutKillingGroup(t *testing.T)
 		t.Fatalf("child ProcessState = %v, want clean exit without group kill on ECHILD", cmd.ProcessState)
 	}
 }
+
+func TestWaitAndSweepGuardsUnstartedAndAlreadyReapedCmd(t *testing.T) {
+	// Start an unrelated process in its own process group to verify WaitAndSweep
+	// does not waitid or signal stale pid/pgid when cmd is unstarted or reaped.
+	bystander := exec.Command("sleep", "30")
+	ConfigureChildProc(bystander)
+	if err := bystander.Start(); err != nil {
+		t.Fatal(err)
+	}
+	bystanderPID := bystander.Process.Pid
+	bystanderPGID := ChildPGID(bystanderPID)
+	t.Cleanup(func() {
+		_ = syscall.Kill(-bystanderPGID, syscall.SIGKILL)
+		_ = bystander.Wait()
+	})
+
+	orig := waitidNoWait
+	var waitidCalled bool
+	waitidNoWait = func(int) syscall.Errno {
+		waitidCalled = true
+		return 0
+	}
+	t.Cleanup(func() { waitidNoWait = orig })
+
+	t.Run("unstarted", func(t *testing.T) {
+		waitidCalled = false
+		var beforeReapCalled bool
+		cmd := exec.Command("true")
+		err := WaitAndSweep(cmd, bystanderPID, bystanderPGID, func() { beforeReapCalled = true })
+		if err == nil {
+			t.Fatal("WaitAndSweep on unstarted cmd returned nil error")
+		}
+		if waitidCalled {
+			t.Fatal("waitidNoWait was called for unstarted cmd")
+		}
+		if !beforeReapCalled {
+			t.Fatal("beforeReap was not called for unstarted cmd")
+		}
+		if !isPIDRunning(bystanderPID) {
+			t.Fatalf("bystander %d was killed by WaitAndSweep on unstarted cmd", bystanderPID)
+		}
+	})
+
+	t.Run("already_reaped", func(t *testing.T) {
+		waitidCalled = false
+		var beforeReapCalled bool
+		cmd := exec.Command("true")
+		if err := cmd.Run(); err != nil {
+			t.Fatal(err)
+		}
+		err := WaitAndSweep(cmd, bystanderPID, bystanderPGID, func() { beforeReapCalled = true })
+		if err == nil {
+			t.Fatal("WaitAndSweep on already-reaped cmd returned nil error")
+		}
+		if waitidCalled {
+			t.Fatal("waitidNoWait was called for already-reaped cmd")
+		}
+		if !beforeReapCalled {
+			t.Fatal("beforeReap was not called for already-reaped cmd")
+		}
+		if !isPIDRunning(bystanderPID) {
+			t.Fatalf("bystander %d was killed by WaitAndSweep on already-reaped cmd", bystanderPID)
+		}
+	})
+}

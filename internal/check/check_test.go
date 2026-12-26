@@ -2401,6 +2401,7 @@ func TestDynamicLakefileEvalOverLimitFailsEvenWhenChildExitsZero(t *testing.T) {
 			_ = os.WriteFile(filepath.Join(tcRoot, "lib", "lean", "Init.olean"), []byte("stub"), 0o644)
 
 			evalLog := filepath.Join(root, "eval.log")
+			evalDone := filepath.Join(root, "eval.done")
 			var script string
 			if sleepChild {
 				script = "#!/bin/sh\nexec sleep 30\n"
@@ -2408,8 +2409,9 @@ func TestDynamicLakefileEvalOverLimitFailsEvenWhenChildExitsZero(t *testing.T) {
 				script = fmt.Sprintf(`#!/bin/sh
 printf '%%d\n' "$$" >> %s
 echo 'LF_LAKEVAL_JSON={"pkg_name":"dyn","src_dir":".","packages_dir":".lake/packages","build_type":"release","precompile_modules":false,"requires_module_system":false,"allow_non_modules":true,"pkg_weak_args":[],"pkg_more_args":[],"pkg_lean_options":[],"requires":[],"extern_libs":[],"default_targets":[],"libs":[{"name":"Dyn","src_dir":".","roots":["Dyn"],"globs":["Dyn.+"],"build_type":"release","precompile_modules":false,"requires_module_system":false,"allow_non_modules":true,"weak_args":[],"more_args":[],"lean_options":[]}],"exes":[]}'
+: > %s.tmp && mv %s.tmp %s
 exit 0
-`, shellSingleQuote(evalLog))
+`, shellSingleQuote(evalLog), shellSingleQuote(evalDone), shellSingleQuote(evalDone), shellSingleQuote(evalDone))
 			}
 			if err := os.WriteFile(filepath.Join(tcRoot, "bin", "lean"), []byte(script), 0o755); err != nil {
 				t.Fatal(err)
@@ -2446,9 +2448,17 @@ exit 0
 						t.Errorf("expected pgid=%d for lakefile eval process-group leader, got %d", pid, pgid)
 					}
 					if !sleepChild && !spiked.Load() {
-						// Let the short shell stub emit LF_LAKEVAL_JSON and exit 0 into a zombie
+						// Synchronize on the shell stub completing its log and JSON output
 						// before reporting the RAM spike.
-						time.Sleep(100 * time.Millisecond)
+						deadline := time.Now().Add(5 * time.Second)
+						for time.Now().Before(deadline) {
+							if _, err := os.Stat(evalDone); err == nil {
+								if runtime.GOOS != "linux" || !isPIDAlive(pid) {
+									break
+								}
+							}
+							time.Sleep(5 * time.Millisecond)
+						}
 					}
 					spiked.Store(true)
 					return 512 * mibBytes
@@ -2527,27 +2537,35 @@ func readPIDLog(t *testing.T, logPath string) []int {
 	return pids
 }
 
-func readProcStatPPIDAndPGRP(pid int) (ppid, pgrp int, ok bool) {
+func readProcStatDetails(pid int) (ppid, pgrp int, startTime string, ok bool) {
 	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
-		return 0, 0, false
+		return 0, 0, "", false
 	}
 	s := string(raw)
 	closeParen := strings.LastIndexByte(s, ')')
 	if closeParen < 0 || closeParen+2 >= len(s) {
-		return 0, 0, false
+		return 0, 0, "", false
 	}
 	fields := strings.Fields(s[closeParen+1:])
-	if len(fields) < 3 {
-		return 0, 0, false
+	if len(fields) < 20 {
+		return 0, 0, "", false
 	}
 	if _, err := fmt.Sscanf(fields[1], "%d", &ppid); err != nil {
-		return 0, 0, false
+		return 0, 0, "", false
 	}
 	if _, err := fmt.Sscanf(fields[2], "%d", &pgrp); err != nil {
-		return 0, 0, false
+		return 0, 0, "", false
 	}
-	return ppid, pgrp, ppid > 0 && pgrp > 0
+	return ppid, pgrp, fields[19], ppid > 0 && pgrp > 0
+}
+
+func readProcComm(pid int) string {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
 }
 
 func readPIDFile(pidFile string) (int, bool) {
@@ -2562,10 +2580,61 @@ func readPIDFile(pidFile string) (int, bool) {
 	return pid, true
 }
 
-func killPIDFromFileBestEffort(pidFile string) {
-	pid, ok := readPIDFile(pidFile)
-	if !ok {
-		return
+type testPIDGuard struct {
+	pidFile   string
+	confirmed atomic.Bool
+	mu        sync.Mutex
+	pid       int
+	startTime string
+}
+
+func registerPIDCleanup(t *testing.T, pidFile string) *testPIDGuard {
+	t.Helper()
+	g := &testPIDGuard{pidFile: pidFile}
+	t.Cleanup(func() {
+		if g.confirmed.Load() {
+			return
+		}
+		g.killBestEffort()
+	})
+	return g
+}
+
+func (g *testPIDGuard) record(pid int, startTime string) {
+	g.mu.Lock()
+	g.pid = pid
+	g.startTime = startTime
+	g.mu.Unlock()
+}
+
+func (g *testPIDGuard) assertDead(t *testing.T) {
+	t.Helper()
+	assertProcessDeadFromFile(t, g.pidFile)
+	g.confirmed.Store(true)
+}
+
+func (g *testPIDGuard) killBestEffort() {
+	g.mu.Lock()
+	pid, wantStart := g.pid, g.startTime
+	g.mu.Unlock()
+	if pid <= 0 {
+		var ok bool
+		pid, ok = readPIDFile(g.pidFile)
+		if !ok {
+			return
+		}
+	}
+	if runtime.GOOS == "linux" {
+		if wantStart != "" {
+			if _, _, curStart, ok := readProcStatDetails(pid); !ok || curStart != wantStart {
+				return
+			}
+		} else {
+			comm := readProcComm(pid)
+			if comm != "sleep" && comm != "sh" {
+				return
+			}
+		}
 	}
 	if proc, err := os.FindProcess(pid); err == nil {
 		_ = proc.Kill()
@@ -2600,7 +2669,7 @@ func TestDynamicLakefileEvalWatchdogKillsSeparateProcessGroupDescendant(t *testi
 	_ = os.WriteFile(filepath.Join(tcRoot, "lib", "lean", "Init.olean"), []byte("stub"), 0o644)
 
 	descPIDFile := filepath.Join(root, "desc.pid")
-	t.Cleanup(func() { killPIDFromFileBestEffort(descPIDFile) })
+	descGuard := registerPIDCleanup(t, descPIDFile)
 	script := fmt.Sprintf("#!/bin/sh\nsetsid sh -c 'printf \"%%d\\n\" \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\" && exec sleep 30' _ %s &\nexec sleep 30\n", shellSingleQuote(descPIDFile))
 	if err := os.WriteFile(filepath.Join(tcRoot, "bin", "lean"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -2635,7 +2704,10 @@ func TestDynamicLakefileEvalWatchdogKillsSeparateProcessGroupDescendant(t *testi
 				return 1 * mibBytes
 			}
 			checkedDesc.Do(func() {
-				ppid, descPGID, statOK := readProcStatPPIDAndPGRP(descPID)
+				ppid, descPGID, descStart, statOK := readProcStatDetails(descPID)
+				if statOK {
+					descGuard.record(descPID, descStart)
+				}
 				if !statOK || ppid != pid || descPGID == pgid {
 					t.Errorf("expected descendant %d to be child of %d in separate pgid (got ppid=%d descPGID=%d evalPGID=%d ok=%v)",
 						descPID, pid, ppid, descPGID, pgid, statOK)
@@ -2657,7 +2729,7 @@ func TestDynamicLakefileEvalWatchdogKillsSeparateProcessGroupDescendant(t *testi
 	if res.Passed || res.Failure == nil || res.Failure.Kind != abstract.ErrFileRamExceeded {
 		t.Fatalf("expected ErrFileRamExceeded, got passed=%v failure=%+v", res.Passed, res.Failure)
 	}
-	assertProcessDeadFromFile(t, descPIDFile)
+	descGuard.assertDead(t)
 }
 
 func TestKillPGIDKillsSeparateGroupChildAndReparentedGroupMember(t *testing.T) {
@@ -2672,11 +2744,9 @@ func TestKillPGIDKillsSeparateGroupChildAndReparentedGroupMember(t *testing.T) {
 	sepGrandPIDFile := filepath.Join(dir, "sep-grand.pid")
 	repPIDFile := filepath.Join(dir, "rep.pid")
 	readyFile := filepath.Join(dir, "ready")
-	t.Cleanup(func() {
-		killPIDFromFileBestEffort(sepGrandPIDFile)
-		killPIDFromFileBestEffort(sepPIDFile)
-		killPIDFromFileBestEffort(repPIDFile)
-	})
+	sepGrandGuard := registerPIDCleanup(t, sepGrandPIDFile)
+	sepGuard := registerPIDCleanup(t, sepPIDFile)
+	repGuard := registerPIDCleanup(t, repPIDFile)
 
 	cmd := exec.Command("sh", "-c", `
 		setsid sh -c '
@@ -2736,18 +2806,21 @@ func TestKillPGIDKillsSeparateGroupChildAndReparentedGroupMember(t *testing.T) {
 	if !ok {
 		t.Fatalf("missing rep pid file")
 	}
-	sepPPID, sepPGID, ok := readProcStatPPIDAndPGRP(sepPID)
+	sepPPID, sepPGID, sepStart, ok := readProcStatDetails(sepPID)
 	if !ok || sepPPID != pid || sepPGID == pgid {
 		t.Fatalf("sep child %d state unexpected: ppid=%d pgrp=%d (leader pid=%d pgid=%d ok=%v)", sepPID, sepPPID, sepPGID, pid, pgid, ok)
 	}
-	sepGrandPPID, sepGrandPGID, ok := readProcStatPPIDAndPGRP(sepGrandPID)
+	sepGuard.record(sepPID, sepStart)
+	sepGrandPPID, sepGrandPGID, sepGrandStart, ok := readProcStatDetails(sepGrandPID)
 	if !ok || sepGrandPPID != sepPID || sepGrandPGID != sepPGID {
 		t.Fatalf("sep grandchild %d state unexpected: ppid=%d pgrp=%d (sep pid=%d pgid=%d ok=%v)", sepGrandPID, sepGrandPPID, sepGrandPGID, sepPID, sepPGID, ok)
 	}
-	repPPID, repPGID, ok := readProcStatPPIDAndPGRP(repPID)
+	sepGrandGuard.record(sepGrandPID, sepGrandStart)
+	repPPID, repPGID, repStart, ok := readProcStatDetails(repPID)
 	if !ok || repPPID == pid || repPGID != pgid {
 		t.Fatalf("rep grandchild %d state unexpected: ppid=%d pgrp=%d (leader pid=%d pgid=%d ok=%v)", repPID, repPPID, repPGID, pid, pgid, ok)
 	}
+	repGuard.record(repPID, repStart)
 
 	if err := killPGID(pgid, pid); err != nil {
 		t.Fatalf("killPGID(%d, %d) returned error: %v", pgid, pid, err)
@@ -2760,9 +2833,9 @@ func TestKillPGIDKillsSeparateGroupChildAndReparentedGroupMember(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatalf("leader %d did not exit after killPGID", pid)
 	}
-	assertProcessDeadFromFile(t, sepGrandPIDFile)
-	assertProcessDeadFromFile(t, sepPIDFile)
-	assertProcessDeadFromFile(t, repPIDFile)
+	sepGrandGuard.assertDead(t)
+	sepGuard.assertDead(t)
+	repGuard.assertDead(t)
 }
 
 func TestStalledStdinPipeDoesNotDeadlockOnTimeout(t *testing.T) {

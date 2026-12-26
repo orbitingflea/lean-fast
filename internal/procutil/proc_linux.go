@@ -79,6 +79,12 @@ func WaitAndSweep(cmd *exec.Cmd, pid, pgid int, beforeReap func()) error {
 	if cmd == nil {
 		return nil
 	}
+	if cmd.Process == nil || cmd.ProcessState != nil {
+		if beforeReap != nil {
+			beforeReap()
+		}
+		return cmd.Wait()
+	}
 	var waitidErr error
 	if pid > 0 {
 		errno := waitidNoWait(pid)

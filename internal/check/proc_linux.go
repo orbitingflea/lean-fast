@@ -33,9 +33,20 @@ func killPGID(pgid, pid int) error {
 	return treeErr
 }
 
-type verifiedProc struct {
-	pid int
-	fd  int
+const maxPidfdDepth = 16
+
+var (
+	errPidfdFallback  = errors.New("pidfd fallback to /proc")
+	pidfdOpenFn       = pidfdOpen
+	pidfdSendSignalFn = pidfdSendSignal
+	pidfdCloseFn      = syscall.Close
+)
+
+func isPidfdFallbackErr(err error) bool {
+	return errors.Is(err, syscall.ENOSYS) ||
+		errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.EMFILE) ||
+		errors.Is(err, syscall.ENFILE)
 }
 
 func killProcessTree(rootPID int) error {
@@ -43,52 +54,121 @@ func killProcessTree(rootPID int) error {
 	if rootPID <= 0 || rootPID == selfPID {
 		return nil
 	}
-	rootFD, err := pidfdOpen(rootPID)
+	err := killProcessTreePidfd(rootPID, selfPID)
+	if errors.Is(err, errPidfdFallback) {
+		return killProcessTreeProc(rootPID, selfPID)
+	}
+	return err
+}
+
+func killProcessTreePidfd(rootPID, selfPID int) error {
+	rootFD, err := pidfdOpenFn(rootPID)
 	if err != nil {
-		if errors.Is(err, syscall.ENOSYS) {
-			return syscall.Kill(rootPID, syscall.SIGKILL)
+		if isPidfdFallbackErr(err) {
+			return errPidfdFallback
 		}
 		return err
 	}
-	order := []verifiedProc{{pid: rootPID, fd: rootFD}}
-	defer func() {
-		for _, p := range order {
-			_ = syscall.Close(p.fd)
+	defer func() { _ = pidfdCloseFn(rootFD) }()
+	if err := pidfdSendSignalFn(rootFD, 0); err != nil {
+		if errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EPERM) {
+			return errPidfdFallback
 		}
-	}()
+		return err
+	}
 	visited := map[int]struct{}{rootPID: {}}
-	for head := 0; head < len(order); head++ {
-		cur := order[head]
-		if pidfdSendSignal(cur.fd, 0) != nil {
+	return killSubtreePidfd(rootPID, rootFD, 0, selfPID, visited)
+}
+
+func killSubtreePidfd(curPID, curFD, depth, selfPID int, visited map[int]struct{}) error {
+	if pidfdSendSignalFn(curFD, 0) != nil {
+		return nil
+	}
+	children, rErr := readProcChildrenChecked(curPID)
+	if rErr != nil {
+		return errPidfdFallback
+	}
+	for _, child := range children {
+		if child <= 0 || child == selfPID {
 			continue
 		}
-		for _, child := range readProcChildren(cur.pid) {
-			if child <= 0 || child == selfPID {
-				continue
+		if _, seen := visited[child]; seen {
+			continue
+		}
+		if depth >= maxPidfdDepth {
+			if pidfdSendSignalFn(curFD, 0) != nil {
+				break
 			}
-			if _, seen := visited[child]; seen {
-				continue
+			killSubtreeProcVerified(child, curPID, selfPID, visited)
+			continue
+		}
+		childFD, cErr := pidfdOpenFn(child)
+		if cErr != nil {
+			if isPidfdFallbackErr(cErr) {
+				return errPidfdFallback
 			}
-			childFD, cErr := pidfdOpen(child)
-			if cErr != nil {
-				continue
-			}
-			ppid, ok := readProcStatPPID(child)
-			if !ok || ppid != cur.pid || pidfdSendSignal(cur.fd, 0) != nil {
-				_ = syscall.Close(childFD)
-				continue
-			}
-			visited[child] = struct{}{}
-			order = append(order, verifiedProc{pid: child, fd: childFD})
+			continue
+		}
+		ppid, _, ok, statErr := readProcStatPPIDAndStart(child)
+		if statErr != nil {
+			_ = pidfdCloseFn(childFD)
+			return errPidfdFallback
+		}
+		if !ok || ppid != curPID || pidfdSendSignalFn(curFD, 0) != nil {
+			_ = pidfdCloseFn(childFD)
+			continue
+		}
+		visited[child] = struct{}{}
+		subErr := killSubtreePidfd(child, childFD, depth+1, selfPID, visited)
+		_ = pidfdCloseFn(childFD)
+		if errors.Is(subErr, errPidfdFallback) {
+			return errPidfdFallback
 		}
 	}
-	var rootErr error
-	for i := len(order) - 1; i >= 0; i-- {
-		if kErr := pidfdSendSignal(order[i].fd, syscall.SIGKILL); i == 0 {
-			rootErr = kErr
-		}
+	kErr := pidfdSendSignalFn(curFD, syscall.SIGKILL)
+	if errors.Is(kErr, syscall.ENOSYS) || errors.Is(kErr, syscall.EPERM) {
+		return errPidfdFallback
 	}
-	return rootErr
+	return kErr
+}
+
+func killProcessTreeProc(rootPID, selfPID int) error {
+	_, rootStart, hasRootStat, _ := readProcStatPPIDAndStart(rootPID)
+	visited := map[int]struct{}{rootPID: {}}
+	killChildrenProc(rootPID, rootStart, hasRootStat, selfPID, visited)
+	return syscall.Kill(rootPID, syscall.SIGKILL)
+}
+
+func killChildrenProc(parentPID int, parentStart uint64, hasParentStart bool, selfPID int, visited map[int]struct{}) {
+	for _, child := range readProcChildren(parentPID) {
+		if child <= 0 || child == selfPID {
+			continue
+		}
+		if _, seen := visited[child]; seen {
+			continue
+		}
+		if hasParentStart {
+			_, curStart, ok, _ := readProcStatPPIDAndStart(parentPID)
+			if !ok || curStart != parentStart {
+				return
+			}
+		}
+		killSubtreeProcVerified(child, parentPID, selfPID, visited)
+	}
+}
+
+func killSubtreeProcVerified(pid, expectedPPID, selfPID int, visited map[int]struct{}) {
+	ppid, startTime, ok, _ := readProcStatPPIDAndStart(pid)
+	if !ok || ppid != expectedPPID {
+		return
+	}
+	visited[pid] = struct{}{}
+	killChildrenProc(pid, startTime, true, selfPID, visited)
+	curPPID, curStart, ok, _ := readProcStatPPIDAndStart(pid)
+	if !ok || curPPID != expectedPPID || curStart != startTime {
+		return
+	}
+	_ = syscall.Kill(pid, syscall.SIGKILL)
 }
 
 func pidfdOpen(pid int) (int, error) {
@@ -212,7 +292,7 @@ func nextASCIIField(s string, i int) (string, int) {
 	return s[start:i], i
 }
 
-func forEachProcNumericFile(dirFD int, dirBuf []byte, suffix string, fn func(pid, fd int)) {
+func forEachProcNumericFile(dirFD int, dirBuf []byte, suffix string, fn func(pid, fd int)) error {
 	var relBuf [64]byte
 	for {
 		n, err := syscall.ReadDirent(dirFD, dirBuf)
@@ -220,7 +300,7 @@ func forEachProcNumericFile(dirFD int, dirBuf []byte, suffix string, fn func(pid
 			continue
 		}
 		if err != nil || n <= 0 {
-			return
+			return nil
 		}
 		for off := 0; off+direntNameOff <= n; {
 			reclen := int(binary.NativeEndian.Uint16(dirBuf[off+direntReclenOff:]))
@@ -239,9 +319,12 @@ func forEachProcNumericFile(dirFD int, dirBuf []byte, suffix string, fn func(pid
 				continue
 			}
 			if pid, err := strconv.Atoi(unsafe.String(unsafe.SliceData(raw), len(raw))); err == nil && pid > 0 {
-				if fd, oErr := openAtNul(dirFD, append(append(append(relBuf[:0], raw...), suffix...), 0), syscall.O_RDONLY); oErr == nil {
+				fd, oErr := openAtNul(dirFD, append(append(append(relBuf[:0], raw...), suffix...), 0), syscall.O_RDONLY)
+				if oErr == nil {
 					fn(pid, fd)
 					_ = syscall.Close(fd)
+				} else if errors.Is(oErr, syscall.EMFILE) || errors.Is(oErr, syscall.ENFILE) {
+					return oErr
 				}
 			}
 		}
@@ -269,7 +352,7 @@ func readProcessTreeAnonBytesWithGroup(rootPID, pgid int, scanGroup bool) int64 
 			hasRoot = hasRoot || pid == rootPID
 			total += anon
 		}
-		sc.children = sc.appendChildren(sc.children[:0], pid)
+		sc.children, _ = sc.appendChildren(sc.children[:0], pid)
 		for _, child := range sc.children {
 			if _, seen := sc.visited[child]; !seen && child > 0 {
 				sc.visited[child] = struct{}{}
@@ -289,15 +372,6 @@ func readProcessTreeAnonBytesWithGroup(rootPID, pgid int, scanGroup bool) int64 
 		}
 	}
 	return total
-}
-
-func readProcStatusAnonBytes(pid int) (int64, bool) {
-	if pid <= 0 {
-		return 0, false
-	}
-	sc := procScratchPool.Get().(*procScratch)
-	defer putProcScratch(sc)
-	return sc.readStatusAnon(pid)
 }
 
 func (sc *procScratch) readStatusAnon(pid int) (int64, bool) {
@@ -355,21 +429,29 @@ func parseProcKBLine(line string) int64 {
 }
 
 func readProcChildren(pid int) []int {
+	children, _ := readProcChildrenChecked(pid)
+	return children
+}
+
+func readProcChildrenChecked(pid int) ([]int, error) {
 	if pid <= 0 {
-		return nil
+		return nil, nil
 	}
 	sc := procScratchPool.Get().(*procScratch)
 	defer putProcScratch(sc)
 	return sc.appendChildren(nil, pid)
 }
 
-func (sc *procScratch) appendChildren(dst []int, pid int) []int {
+func (sc *procScratch) appendChildren(dst []int, pid int) ([]int, error) {
 	taskFD, err := openProcPID(pid, "/task", syscall.O_RDONLY|syscall.O_DIRECTORY)
 	if err != nil {
-		return dst
+		if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
+			return dst, err
+		}
+		return dst, nil
 	}
 	defer syscall.Close(taskFD)
-	forEachProcNumericFile(taskFD, sc.dirBuf[:], "/children", func(_ int, fd int) {
+	fErr := forEachProcNumericFile(taskFD, sc.dirBuf[:], "/children", func(_ int, fd int) {
 		if data, ok := readProcFD(fd, sc.readBuf[:], 0, false); ok && len(data) > 0 {
 			s := unsafe.String(unsafe.SliceData(data), len(data))
 			for pos := 0; pos < len(s); {
@@ -383,16 +465,7 @@ func (sc *procScratch) appendChildren(dst []int, pid int) []int {
 			}
 		}
 	})
-	return dst
-}
-
-func readProcessGroupPIDs(pgid int) []int {
-	if pgid <= 0 {
-		return nil
-	}
-	sc := procScratchPool.Get().(*procScratch)
-	defer putProcScratch(sc)
-	return sc.appendGroupPIDs(nil, pgid)
+	return dst, fErr
 }
 
 func (sc *procScratch) appendGroupPIDs(dst []int, pgid int) []int {
@@ -401,9 +474,9 @@ func (sc *procScratch) appendGroupPIDs(dst []int, pgid int) []int {
 		return dst
 	}
 	defer syscall.Close(procFD)
-	forEachProcNumericFile(procFD, sc.dirBuf[:], "/stat", func(pid, fd int) {
+	_ = forEachProcNumericFile(procFD, sc.dirBuf[:], "/stat", func(pid, fd int) {
 		if raw, ok := readProcFD(fd, sc.readBuf[:], 0, true); ok {
-			if pgrp, ok := parseProcStatPGRP(unsafe.String(unsafe.SliceData(raw), len(raw))); ok && pgrp == pgid {
+			if pgrp, ok := parseProcStatID(unsafe.String(unsafe.SliceData(raw), len(raw)), procStatFieldPGRP); ok && pgrp == pgid {
 				dst = append(dst, pid)
 			}
 		}
@@ -411,50 +484,73 @@ func (sc *procScratch) appendGroupPIDs(dst []int, pgid int) []int {
 	return dst
 }
 
-func readProcStatPPID(pid int) (int, bool) {
+const (
+	procStatFieldPPID      = 1
+	procStatFieldPGRP      = 2
+	procStatFieldStartTime = 19
+)
+
+func readProcStatPPIDAndStart(pid int) (ppid int, startTime uint64, ok bool, fdErr error) {
 	if pid <= 0 {
-		return 0, false
+		return 0, 0, false, nil
 	}
 	sc := procScratchPool.Get().(*procScratch)
 	defer putProcScratch(sc)
 	fd, err := openProcPID(pid, "/stat", syscall.O_RDONLY)
 	if err != nil {
-		return 0, false
+		if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
+			return 0, 0, false, err
+		}
+		return 0, 0, false, nil
 	}
 	defer syscall.Close(fd)
 	raw, ok := readProcFD(fd, sc.readBuf[:], 0, true)
 	if !ok {
-		return 0, false
+		return 0, 0, false, nil
 	}
-	return parseProcStatPPID(unsafe.String(unsafe.SliceData(raw), len(raw)))
+	s := unsafe.String(unsafe.SliceData(raw), len(raw))
+	ppid, ok = parseProcStatID(s, procStatFieldPPID)
+	if !ok {
+		return 0, 0, false, nil
+	}
+	tok, ok := parseProcStatToken(s, procStatFieldStartTime)
+	if !ok {
+		return 0, 0, false, nil
+	}
+	startTime, err = strconv.ParseUint(tok, 10, 64)
+	if err != nil {
+		return 0, 0, false, nil
+	}
+	return ppid, startTime, true, nil
 }
 
-func parseProcStatPPID(statLine string) (int, bool) {
+// parseProcStatToken extracts the 0-based field after comm (`(...)`) from Linux
+// /proc/<pid>/stat (0=state, 1=ppid, 2=pgrp, 19=starttime), jumping past comm
+// safely even when the process name contains spaces or ')'.
+func parseProcStatToken(statLine string, fieldIdx int) (string, bool) {
 	closeParen := strings.LastIndexByte(statLine, ')')
 	if closeParen < 0 || closeParen+2 >= len(statLine) {
-		return 0, false
+		return "", false
 	}
-	_, pos := nextASCIIField(statLine, closeParen+1)
-	tok, _ := nextASCIIField(statLine, pos)
-	if ppid, err := strconv.Atoi(tok); err == nil && ppid > 0 {
-		return ppid, true
+	pos := closeParen + 1
+	var tok string
+	for i := 0; i <= fieldIdx; i++ {
+		tok, pos = nextASCIIField(statLine, pos)
+		if tok == "" {
+			return "", false
+		}
 	}
-	return 0, false
+	return tok, true
 }
 
-// parseProcStatPGRP extracts field 5 (pgrp) from Linux /proc/<pid>/stat,
-// jumping past comm (`(...)`) safely even when the process name contains spaces or ')'.
-func parseProcStatPGRP(statLine string) (int, bool) {
-	closeParen := strings.LastIndexByte(statLine, ')')
-	if closeParen < 0 || closeParen+2 >= len(statLine) {
+func parseProcStatID(statLine string, fieldIdx int) (int, bool) {
+	tok, ok := parseProcStatToken(statLine, fieldIdx)
+	if !ok {
 		return 0, false
 	}
-	// Fields after ')': [0]=state, [1]=ppid, [2]=pgrp.
-	_, pos := nextASCIIField(statLine, closeParen+1)
-	_, pos = nextASCIIField(statLine, pos)
-	tok, _ := nextASCIIField(statLine, pos)
-	if pgrp, err := strconv.Atoi(tok); err == nil && pgrp > 0 {
-		return pgrp, true
+	v, err := strconv.Atoi(tok)
+	if err != nil || v <= 0 {
+		return 0, false
 	}
-	return 0, false
+	return v, true
 }

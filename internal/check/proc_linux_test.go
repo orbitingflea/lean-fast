@@ -3,6 +3,7 @@
 package check
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -13,11 +14,30 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/orbitingflea/lean-fast/internal/procutil"
 )
+
+func readProcStatusAnonBytes(pid int) (int64, bool) {
+	if pid <= 0 {
+		return 0, false
+	}
+	sc := procScratchPool.Get().(*procScratch)
+	defer putProcScratch(sc)
+	return sc.readStatusAnon(pid)
+}
+
+func readProcessGroupPIDs(pgid int) []int {
+	if pgid <= 0 {
+		return nil
+	}
+	sc := procScratchPool.Get().(*procScratch)
+	defer putProcScratch(sc)
+	return sc.appendGroupPIDs(nil, pgid)
+}
 
 func isPIDAlive(pid int) bool {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
@@ -34,68 +54,6 @@ func isPIDAlive(pid int) bool {
 	return true
 }
 
-func TestParseProcStatPGRP(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		name string
-		line string
-		want int
-		ok   bool
-	}{
-		{
-			name: "simple_comm",
-			line: "1234 (lean-fast-worker) S 100 1234 100 0 -1",
-			want: 1234,
-			ok:   true,
-		},
-		{
-			name: "comm_with_spaces_and_parens",
-			line: "5678 (my (weird) proc ) name) R 42 555 42 0 -1",
-			want: 555,
-			ok:   true,
-		},
-		{
-			name: "missing_close_paren",
-			line: "1234 (broken",
-			ok:   false,
-		},
-		{
-			name: "too_few_fields",
-			line: "1234 (ok) S 1",
-			ok:   false,
-		},
-		{
-			name: "non_positive_pgrp",
-			line: "1234 (ok) S 1 0 1",
-			ok:   false,
-		},
-	}
-	for _, tc := range cases {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			got, ok := parseProcStatPGRP(tc.line)
-			if ok != tc.ok || got != tc.want {
-				t.Fatalf("parseProcStatPGRP(%q) = (%d, %v), want (%d, %v)", tc.line, got, ok, tc.want, tc.ok)
-			}
-		})
-	}
-}
-
-func TestReadProcStatusSelfAnon(t *testing.T) {
-	t.Parallel()
-	pid := os.Getpid()
-	if _, ok := readProcStatusAnonBytes(pid); !ok {
-		t.Fatalf("expected /proc/%d/status to be readable on Linux", pid)
-	}
-	if got := parseProcKBLine("RssAnon:\t  4096 kB\n"); got != 4096*1024 {
-		t.Fatalf("parseProcKBLine = %d, want %d", got, 4096*1024)
-	}
-	if got := parseProcKBLine("RssAnon: -1 kB"); got != 0 {
-		t.Fatalf("parseProcKBLine negative = %d, want 0", got)
-	}
-}
-
 func refParseProcKBLine(line string) int64 {
 	fields := strings.Fields(line)
 	if len(fields) < 2 {
@@ -108,20 +66,20 @@ func refParseProcKBLine(line string) int64 {
 	return v * 1024
 }
 
-func refParseProcStatPGRP(statLine string) (int, bool) {
+func refParseProcStatID(statLine string, fieldIdx int) (int, bool) {
 	closeParen := strings.LastIndexByte(statLine, ')')
 	if closeParen < 0 || closeParen+2 >= len(statLine) {
 		return 0, false
 	}
 	fields := strings.Fields(statLine[closeParen+1:])
-	if len(fields) < 3 {
+	if len(fields) <= fieldIdx {
 		return 0, false
 	}
-	pgrp, err := strconv.Atoi(fields[2])
-	if err != nil || pgrp <= 0 {
+	v, err := strconv.Atoi(fields[fieldIdx])
+	if err != nil || v <= 0 {
 		return 0, false
 	}
-	return pgrp, true
+	return v, true
 }
 
 func refReadProcChildren(pid int) []int {
@@ -165,7 +123,7 @@ func refReadProcessGroupPIDs(pgid int) []int {
 		if rErr != nil {
 			continue
 		}
-		if pgrp, ok := refParseProcStatPGRP(string(raw)); ok && pgrp == pgid {
+		if pgrp, ok := refParseProcStatID(string(raw), procStatFieldPGRP); ok && pgrp == pgid {
 			out = append(out, pid)
 		}
 	}
@@ -211,10 +169,12 @@ func TestParseProcParityEdgeCases(t *testing.T) {
 		"5678 (a\n) b) S 1 777 1 0 -1\n",
 	}
 	for _, line := range statLines {
-		got, gotOK := parseProcStatPGRP(line)
-		want, wantOK := refParseProcStatPGRP(line)
-		if got != want || gotOK != wantOK {
-			t.Fatalf("parseProcStatPGRP(%q) = (%d, %v), want (%d, %v)", line, got, gotOK, want, wantOK)
+		for _, fieldIdx := range []int{procStatFieldPPID, procStatFieldPGRP} {
+			got, gotOK := parseProcStatID(line, fieldIdx)
+			want, wantOK := refParseProcStatID(line, fieldIdx)
+			if got != want || gotOK != wantOK {
+				t.Fatalf("parseProcStatID(%q, %d) = (%d, %v), want (%d, %v)", line, fieldIdx, got, gotOK, want, wantOK)
+			}
 		}
 	}
 }
@@ -346,8 +306,8 @@ func TestReadProcFDShortAndLong(t *testing.T) {
 	if !ok || string(raw) != longLine {
 		t.Fatalf("readProcFD long = (len=%d, ok=%v), want len=%d", len(raw), ok, len(longLine))
 	}
-	if pgrp, pOK := parseProcStatPGRP(string(raw)); !pOK || pgrp != 555 {
-		t.Fatalf("parseProcStatPGRP(long) = (%d, %v), want (555, true)", pgrp, pOK)
+	if pgrp, pOK := parseProcStatID(string(raw), procStatFieldPGRP); !pOK || pgrp != 555 {
+		t.Fatalf("parseProcStatID(long, pgrp) = (%d, %v), want (555, true)", pgrp, pOK)
 	}
 }
 
@@ -444,6 +404,10 @@ func spawnProcLinuxHelper(t *testing.T, threads, children int, comm string) (pid
 }
 
 func TestProcLinuxLiveParityAndBadConditions(t *testing.T) {
+	if _, ok := readProcStatusAnonBytes(os.Getpid()); !ok {
+		t.Fatalf("expected /proc/%d/status to be readable on Linux", os.Getpid())
+	}
+
 	// Spawn a 36-thread helper with weird comm "(a ) b)" and 2 child processes.
 	pid, pgid, cleanup := spawnProcLinuxHelper(t, 36, 2, "(a ) b)")
 	defer cleanup()
@@ -597,5 +561,235 @@ func TestWaitAndSweepHoldsReapUntilConcurrentFinalSampleCompletes(t *testing.T) 
 	}
 	if peak != 2048 {
 		t.Fatalf("peak = %d, want 2048", peak)
+	}
+}
+
+func spawnSeparateGroupTree(t *testing.T) (leaderCmd *exec.Cmd, leaderPID int, childGuard, grandGuard *testPIDGuard, waitDone <-chan struct{}) {
+	t.Helper()
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid not available")
+	}
+	dir := t.TempDir()
+	childPIDFile := filepath.Join(dir, "child.pid")
+	grandPIDFile := filepath.Join(dir, "grand.pid")
+	readyFile := filepath.Join(dir, "ready")
+	childGuard = registerPIDCleanup(t, childPIDFile)
+	grandGuard = registerPIDCleanup(t, grandPIDFile)
+
+	cmd := exec.Command("sh", "-c", `
+		setsid sh -c '
+			sh -c "printf \"%d\n\" \"\$\$\" > \"\$1.tmp\" && mv \"\$1.tmp\" \"\$1\" && exec sleep 30" _ "$2" &
+			printf "%d\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"
+			exec sleep 30
+		' _ "$1" "$2" &
+		while [ ! -f "$1" ] || [ ! -f "$2" ]; do sleep 0.01; done
+		: > "$3"
+		exec sleep 30
+	`, "_", childPIDFile, grandPIDFile, readyFile)
+	procutil.ConfigureChildProc(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start leader: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(done)
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		_ = cmd.Process.Kill()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+		}
+	})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(readyFile); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(readyFile); err != nil {
+		t.Fatalf("timed out waiting for process tree ready")
+	}
+	childPID, ok := readPIDFile(childPIDFile)
+	if !ok {
+		t.Fatal("missing child pid")
+	}
+	grandPID, ok := readPIDFile(grandPIDFile)
+	if !ok {
+		t.Fatal("missing grandchild pid")
+	}
+	if ppid, _, start, ok := readProcStatDetails(childPID); !ok || ppid != cmd.Process.Pid {
+		t.Fatalf("child %d unexpected stat (ppid=%d want=%d ok=%v)", childPID, ppid, cmd.Process.Pid, ok)
+	} else {
+		childGuard.record(childPID, start)
+	}
+	if ppid, _, start, ok := readProcStatDetails(grandPID); !ok || ppid != childPID {
+		t.Fatalf("grandchild %d unexpected stat (ppid=%d want=%d ok=%v)", grandPID, ppid, childPID, ok)
+	} else {
+		grandGuard.record(grandPID, start)
+	}
+	return cmd, cmd.Process.Pid, childGuard, grandGuard, done
+}
+
+func TestKillProcessTreePidfdFallbackOnENOSYSAndEPERM(t *testing.T) {
+	cases := []struct {
+		name       string
+		openErr    error
+		sendSigErr error
+	}{
+		{name: "open_enosys", openErr: syscall.ENOSYS},
+		{name: "open_eperm", openErr: syscall.EPERM},
+		{name: "send_signal_enosys", sendSigErr: syscall.ENOSYS},
+		{name: "send_signal_eperm", sendSigErr: syscall.EPERM},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			origOpen, origSig, origClose := pidfdOpenFn, pidfdSendSignalFn, pidfdCloseFn
+			var openFDs atomic.Int32
+			pidfdOpenFn = func(pid int) (int, error) {
+				if tc.openErr != nil {
+					return -1, tc.openErr
+				}
+				fd, err := origOpen(pid)
+				if err == nil {
+					openFDs.Add(1)
+				}
+				return fd, err
+			}
+			pidfdSendSignalFn = func(fd int, sig syscall.Signal) error {
+				if tc.sendSigErr != nil {
+					return tc.sendSigErr
+				}
+				return origSig(fd, sig)
+			}
+			pidfdCloseFn = func(fd int) error {
+				openFDs.Add(-1)
+				return origClose(fd)
+			}
+			t.Cleanup(func() {
+				pidfdOpenFn, pidfdSendSignalFn, pidfdCloseFn = origOpen, origSig, origClose
+			})
+
+			_, leaderPID, childGuard, grandGuard, done := spawnSeparateGroupTree(t)
+			if err := killPGID(0, leaderPID); err != nil {
+				t.Fatalf("killPGID(0, %d) returned error: %v", leaderPID, err)
+			}
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("leader %d did not exit after fallback kill", leaderPID)
+			}
+			grandGuard.assertDead(t)
+			childGuard.assertDead(t)
+			if got := openFDs.Load(); got != 0 {
+				t.Fatalf("leaked %d pidfds after fallback", got)
+			}
+		})
+	}
+}
+
+func TestKillProcessTreeBoundedPidfdAndEMFILEFallback(t *testing.T) {
+	t.Run("bounded_open_fds_across_wide_fanout", func(t *testing.T) {
+		origOpen, origClose := pidfdOpenFn, pidfdCloseFn
+		var curOpen, peakOpen atomic.Int32
+		pidfdOpenFn = func(pid int) (int, error) {
+			fd, err := origOpen(pid)
+			if err == nil {
+				n := curOpen.Add(1)
+				for {
+					prev := peakOpen.Load()
+					if n <= prev || peakOpen.CompareAndSwap(prev, n) {
+						break
+					}
+				}
+			}
+			return fd, err
+		}
+		pidfdCloseFn = func(fd int) error {
+			curOpen.Add(-1)
+			return origClose(fd)
+		}
+		t.Cleanup(func() {
+			pidfdOpenFn, pidfdCloseFn = origOpen, origClose
+		})
+
+		pid, pgid, cleanup := spawnProcLinuxHelper(t, 1, 6, "fanout-test")
+		defer cleanup()
+		children := readProcChildren(pid)
+		if len(children) < 6 {
+			t.Fatalf("expected >= 6 children, got %d", len(children))
+		}
+		if err := killProcessTree(pid); err != nil {
+			t.Fatalf("killProcessTree(%d) error: %v", pid, err)
+		}
+		if got := curOpen.Load(); got != 0 {
+			t.Fatalf("leaked %d pidfds", got)
+		}
+		if peak := peakOpen.Load(); peak > 2 {
+			t.Fatalf("peak simultaneous pidfds = %d, want <= 2 for depth-1 fanout of %d children", peak, len(children))
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for _, c := range children {
+			for time.Now().Before(deadline) && isPIDAlive(c) {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if isPIDAlive(c) {
+				t.Fatalf("child %d survived killProcessTree", c)
+			}
+		}
+		_ = pgid
+	})
+
+	for _, tc := range []struct {
+		name         string
+		failAfterNum int32
+	}{
+		{name: "emfile_on_root", failAfterNum: 0},
+		{name: "emfile_on_child", failAfterNum: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origOpen, origClose := pidfdOpenFn, pidfdCloseFn
+			var calls, openFDs atomic.Int32
+			pidfdOpenFn = func(pid int) (int, error) {
+				if calls.Add(1) > tc.failAfterNum {
+					return -1, syscall.EMFILE
+				}
+				fd, err := origOpen(pid)
+				if err == nil {
+					openFDs.Add(1)
+				}
+				return fd, err
+			}
+			pidfdCloseFn = func(fd int) error {
+				openFDs.Add(-1)
+				return origClose(fd)
+			}
+			t.Cleanup(func() {
+				pidfdOpenFn, pidfdCloseFn = origOpen, origClose
+			})
+
+			_, leaderPID, childGuard, grandGuard, done := spawnSeparateGroupTree(t)
+			if err := killPGID(0, leaderPID); err != nil && !errors.Is(err, syscall.ESRCH) {
+				t.Fatalf("killPGID(0, %d) returned error: %v", leaderPID, err)
+			}
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("leader %d did not exit after EMFILE fallback kill", leaderPID)
+			}
+			grandGuard.assertDead(t)
+			childGuard.assertDead(t)
+			if got := openFDs.Load(); got != 0 {
+				t.Fatalf("leaked %d pidfds after EMFILE fallback", got)
+			}
+		})
 	}
 }
