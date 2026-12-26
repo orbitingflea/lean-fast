@@ -1492,3 +1492,46 @@ func TestDirtyLakefileTriggersPlanCheck(t *testing.T) {
 		t.Fatalf("expected dirty lakefile.lean to promote Lf target, got %+v", plan.Levels)
 	}
 }
+
+func TestBuildModuleGraphRejectsDuplicateTargetModule(t *testing.T) {
+	tcID := mockTestToolchain(t)
+	ctx := context.Background()
+	cacheRoot := t.TempDir()
+	proj := t.TempDir()
+
+	mustWriteFile(t, filepath.Join(proj, "lean-toolchain"), tcID+"\n")
+	mustWriteFile(t, filepath.Join(proj, "lakefile.toml"), strings.Join([]string{
+		`name = "dup"`,
+		`[[lean_lib]]`,
+		`name = "LibA"`,
+		`srcDir = "srcA"`,
+		`roots = ["Shared"]`,
+		`[[lean_lib]]`,
+		`name = "LibB"`,
+		`srcDir = "srcB"`,
+		`roots = ["Shared"]`,
+	}, "\n")+"\n")
+	fileA := filepath.Join(proj, "srcA", "Shared.lean")
+	fileB := filepath.Join(proj, "srcB", "Shared.lean")
+	mustWriteFile(t, fileA, "def a : Nat := 1\n")
+	mustWriteFile(t, fileB, "def b : Nat := 2\n")
+
+	_, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{
+		WorktreeDir: proj,
+		Targets:     []string{fileA, fileB},
+	})
+	if err == nil || !strings.Contains(err.Error(), `duplicate module "Shared"`) {
+		t.Fatalf("expected duplicate module error, got %v", err)
+	}
+
+	planSame, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{
+		WorktreeDir: proj,
+		Targets:     []string{fileA, fileA},
+	})
+	if err != nil {
+		t.Fatalf("expected identical duplicate target path to succeed, got %v", err)
+	}
+	if len(planSame.Levels) != 1 || len(planSame.Levels[0]) != 1 || planSame.Levels[0][0].AbsFile != mustEvalSymlinks(t, fileA) {
+		t.Fatalf("unexpected plan for identical target path: %+v", planSame.Levels)
+	}
+}

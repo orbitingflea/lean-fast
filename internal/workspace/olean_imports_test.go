@@ -1021,3 +1021,35 @@ func TestOleanRegionReaderShrunkAndErrorHandling(t *testing.T) {
 		}
 	})
 }
+
+func TestCorruptOleanWithSiblingLeanFallsBackToFullTree(t *testing.T) {
+	tcID := mockTestToolchain(t)
+	ctx := context.Background()
+	proj := t.TempDir()
+	mustWriteFile(t, filepath.Join(proj, "lean-toolchain"), tcID+"\n")
+	tc, err := toolchain.Resolve(ctx, proj, toolchain.ResolveOptions{})
+	if err != nil {
+		t.Fatalf("toolchain.Resolve: %v", err)
+	}
+
+	pkgRoot := filepath.Join(t.TempDir(), "dep")
+	pkgLib := filepath.Join(pkgRoot, ".lake", "build", "lib", "lean")
+	mustWriteFile(t, filepath.Join(pkgRoot, "Foo.lean"), "def foo : Nat := 1\n")
+	mustWriteFile(t, filepath.Join(pkgLib, "Foo.olean"), "olean\x02short")
+	hiddenOlean := filepath.Join(pkgLib, "Hidden.olean")
+	mustWriteFile(t, hiddenOlean, "hidden-v1")
+	pkgDirs := []ReadOnlySearchDir{ReadOnlySearchDir(pkgLib)}
+
+	d1, err := ComputeModuleExternalEnvDigestWithCache(tc, pkgDirs, []string{"Foo"}, nil, nil, nil, true)
+	if err != nil {
+		t.Fatalf("digest 1: %v", err)
+	}
+	mustWriteFile(t, hiddenOlean, "hidden-v2-changed")
+	d2, err := ComputeModuleExternalEnvDigestWithCache(tc, pkgDirs, []string{"Foo"}, nil, nil, nil, true)
+	if err != nil {
+		t.Fatalf("digest 2: %v", err)
+	}
+	if d1 == d2 {
+		t.Fatal("expected corrupt Foo.olean with sibling Foo.lean to enable full-tree fallback and reflect Hidden.olean mutation")
+	}
+}

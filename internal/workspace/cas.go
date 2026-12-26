@@ -1022,26 +1022,35 @@ func donorPartFreshMTime(partPath string, st os.FileInfo) time.Time {
 }
 
 // checkDonorFreshParts verifies donor `.olean*`/`.ir*` exist and are newer than source & config files.
-func checkDonorFreshParts(baseOlean string, isModule, wantIR bool, srcStat os.FileInfo, maxCfgMTime time.Time) ([]string, []string, bool) {
+func checkDonorFreshParts(baseOlean string, isModule, wantIR bool, srcStat os.FileInfo, minFreshMTime time.Time) ([]string, []string, time.Time, bool) {
 	oParts, iParts, ok := checkModuleDiskParts(baseOlean, isModule, wantIR)
 	if !ok {
-		return nil, nil, false
+		return nil, nil, time.Time{}, false
 	}
 	srcTime := srcStat.ModTime()
-	for _, p := range append(append([]string(nil), oParts...), iParts...) {
-		st, err := os.Stat(p)
-		if err != nil {
-			return nil, nil, false
-		}
-		partTime := donorPartFreshMTime(p, st)
-		if partTime.Before(srcTime) {
-			return nil, nil, false
-		}
-		if !maxCfgMTime.IsZero() && partTime.Before(maxCfgMTime) {
-			return nil, nil, false
+	maxPartTime := srcTime
+	if minFreshMTime.After(maxPartTime) {
+		maxPartTime = minFreshMTime
+	}
+	for _, group := range [2][]string{oParts, iParts} {
+		for _, p := range group {
+			st, err := os.Stat(p)
+			if err != nil {
+				return nil, nil, time.Time{}, false
+			}
+			partTime := donorPartFreshMTime(p, st)
+			if partTime.Before(srcTime) {
+				return nil, nil, time.Time{}, false
+			}
+			if !minFreshMTime.IsZero() && partTime.Before(minFreshMTime) {
+				return nil, nil, time.Time{}, false
+			}
+			if partTime.After(maxPartTime) {
+				maxPartTime = partTime
+			}
 		}
 	}
-	return oParts, iParts, true
+	return oParts, iParts, maxPartTime, true
 }
 
 // hashDonorExportedOlean hashes a fresh donor module's stat stamps and transitive exports.

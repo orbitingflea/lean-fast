@@ -117,6 +117,14 @@ type donorCandidate struct {
 	strict bool
 }
 
+func hasDonorBaseline(ovDir OverlayDir) bool {
+	if ovDir == "" {
+		return false
+	}
+	st, err := os.Stat(filepath.Join(string(ovDir), "last_hashes.json"))
+	return err == nil && !st.IsDir()
+}
+
 // resolveDonorAndPackages chooses the verified donor directory (writing zero bytes to it) and resolves
 // read-only search paths for external Lake dependencies.
 func resolveDonorAndPackages(
@@ -161,7 +169,7 @@ func resolveDonorAndPackages(
 			donorLocalBuild = ReadOnlySearchDir(filepath.Clean(cand))
 		}
 		if chosenDonor != canonicalWT {
-			if _, dOvLib, _, ovErr := overlayPaths(cacheRoot, chosenDonor); ovErr == nil && isDir(string(dOvLib)) {
+			if dOvDir, dOvLib, _, ovErr := overlayPaths(cacheRoot, chosenDonor); ovErr == nil && hasDonorBaseline(dOvDir) {
 				donorOverlayLib = dOvLib
 			}
 		}
@@ -214,8 +222,8 @@ func chooseDonor(
 		dm, _ := lakefile.ReadManifest(realD)
 		pkgsDir := resolvePackagesDirPath(realD, dm)
 		localBuild := filepath.Join(realD, ".lake", "build", "lib", "lean")
-		_, candOvLib, _, ovErr := overlayPaths(cacheRoot, realD)
-		hasDonorOv := ovErr == nil && realD != canonicalWT && isDir(string(candOvLib))
+		candOvDir, _, _, ovErr := overlayPaths(cacheRoot, realD)
+		hasDonorOv := ovErr == nil && realD != canonicalWT && hasDonorBaseline(candOvDir)
 		if !isDir(pkgsDir) && !isDir(localBuild) && !hasDonorOv && !c.strict {
 			continue
 		}
@@ -399,12 +407,17 @@ func computePkgSearchTreeHash(d string) (Hash256, error) {
 }
 
 func computePkgSearchTreeHashWithOptions(d string, hashOpts fsutil.HashOptions) (Hash256, error) {
+	sum, _, err := computePkgSearchTreeHashAndMTime(d, hashOpts)
+	return sum, err
+}
+
+func computePkgSearchTreeHashAndMTime(d string, hashOpts fsutil.HashOptions) (Hash256, time.Time, error) {
 	realRoot, err := filepath.EvalSymlinks(d)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return emptySearchTreeHash(), nil
+			return emptySearchTreeHash(), time.Time{}, nil
 		}
-		return Hash256{}, err
+		return Hash256{}, time.Time{}, err
 	}
 	parentLib := filepath.Dir(d)
 	withParentNatLibs := filepath.Base(d) == "lean" && filepath.Base(parentLib) == "lib"
@@ -412,24 +425,34 @@ func computePkgSearchTreeHashWithOptions(d string, hashOpts fsutil.HashOptions) 
 	entries, cErr := fsutil.CollectDirTree(realRoot, nil)
 	if cErr != nil {
 		if os.IsNotExist(cErr) {
-			return emptySearchTreeHash(), nil
+			return emptySearchTreeHash(), time.Time{}, nil
 		}
-		return Hash256{}, cErr
+		return Hash256{}, time.Time{}, cErr
+	}
+	var maxMTime time.Time
+	for _, e := range entries {
+		if e.Info != nil && e.Info.ModTime().After(maxMTime) {
+			maxMTime = e.Info.ModTime()
+		}
 	}
 	if !hashOpts.NoCache && hashOpts.Cache != nil && len(entries) > 0 {
 		hashOpts.Cache.PrefetchDir(realRoot)
 	}
 	if err := fsutil.WriteTreeFileHashesWithOptions(h, entries, true, hashOpts); err != nil {
-		return Hash256{}, err
+		return Hash256{}, time.Time{}, err
 	}
 	if withParentNatLibs {
-		if err := hashNativeLibsInDir(h, parentLib, hashOpts); err != nil {
-			return Hash256{}, err
+		natMax, err := hashNativeLibsInDir(h, parentLib, hashOpts)
+		if err != nil {
+			return Hash256{}, time.Time{}, err
+		}
+		if natMax.After(maxMTime) {
+			maxMTime = natMax
 		}
 	}
 	var sum Hash256
 	copy(sum[:], h.Sum(nil))
-	return sum, nil
+	return sum, maxMTime, nil
 }
 
 func emptySearchTreeHash() Hash256 {
@@ -437,13 +460,13 @@ func emptySearchTreeHash() Hash256 {
 	return Hash256(sum)
 }
 
-func hashNativeLibsInDir(h io.Writer, dir string, hashOpts fsutil.HashOptions) error {
+func hashNativeLibsInDir(h io.Writer, dir string, hashOpts fsutil.HashOptions) (time.Time, error) {
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return time.Time{}, nil
 		}
-		return err
+		return time.Time{}, err
 	}
 	sort.Slice(ents, func(i, j int) bool { return ents[i].Name() < ents[j].Name() })
 	type natFile struct {
@@ -452,6 +475,7 @@ func hashNativeLibsInDir(h io.Writer, dir string, hashOpts fsutil.HashOptions) e
 		info os.FileInfo
 	}
 	var libs []natFile
+	var maxMTime time.Time
 	for _, ent := range ents {
 		if ent.IsDir() {
 			continue
@@ -463,10 +487,13 @@ func hashNativeLibsInDir(h io.Writer, dir string, hashOpts fsutil.HashOptions) e
 		fullPath := filepath.Join(dir, name)
 		st, sErr := os.Stat(fullPath)
 		if sErr != nil {
-			return sErr
+			return time.Time{}, sErr
 		}
 		if st.IsDir() {
 			continue
+		}
+		if st.ModTime().After(maxMTime) {
+			maxMTime = st.ModTime()
 		}
 		libs = append(libs, natFile{name: name, path: fullPath, info: st})
 	}
@@ -480,10 +507,10 @@ func hashNativeLibsInDir(h io.Writer, dir string, hashOpts fsutil.HashOptions) e
 	for _, lf := range libs {
 		fsutil.WriteFramed(h, []byte("natlib:"+lf.name))
 		if err := fsutil.WriteStatStampOrContentWithOptions(h, lf.path, lf.info, true, hashOpts); err != nil {
-			return err
+			return time.Time{}, err
 		}
 	}
-	return nil
+	return maxMTime, nil
 }
 
 func isNativeLibFileName(name string) bool {
@@ -720,13 +747,13 @@ type donorLakeTraceInfo struct {
 // Worktree paths (projectRoot, modAbsFile, srcDirs) are rehomed under donorRoot to match the
 // file names Lake wrote into the donor's trace log.
 type donorTraceSpec struct {
-	donorBase    string // donor `.olean` path; the trace sits beside it
-	projectRoot  string
-	donorRoot    string
-	modAbsFile   string // worktree module source
-	wantIsModule bool
-	maxCfgMTime  time.Time
-	srcDirs      []string // worktree source dirs
+	donorBase     string // donor `.olean` path; the trace sits beside it
+	projectRoot   string
+	donorRoot     string
+	modAbsFile    string // worktree module source
+	wantIsModule  bool
+	minFreshMTime time.Time
+	srcDirs       []string // worktree source dirs
 }
 
 // parseDonorLakeTraceInfo reads a Lake `.trace` sidecar beside spec.donorBase and extracts
@@ -754,7 +781,7 @@ func parseDonorLakeTraceInfo(spec donorTraceSpec) donorLakeTraceInfo {
 			return donorLakeTraceInfo{}
 		}
 	}
-	if !spec.maxCfgMTime.IsZero() && traceSt.ModTime().Before(spec.maxCfgMTime) {
+	if !spec.minFreshMTime.IsZero() && traceSt.ModTime().Before(spec.minFreshMTime) {
 		return donorLakeTraceInfo{}
 	}
 
