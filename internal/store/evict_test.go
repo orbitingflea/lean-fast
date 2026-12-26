@@ -161,7 +161,7 @@ func TestEnforceBudgetInterleavedFileStampsAndModulesLRU(t *testing.T) {
 		out := make([]FileStamp, n)
 		for i := range out {
 			out[i] = FileStamp{
-				Path:        fmt.Sprintf("/%s/Mod%05d.lean", prefix, i),
+				Path:        filepath.Join(string(filepath.Separator), prefix, fmt.Sprintf("Mod%05d.lean", i)),
 				SizeBytes:   128,
 				MtimeNS:     int64(i + 1),
 				Ino:         uint64(i + 1),
@@ -171,6 +171,8 @@ func TestEnforceBudgetInterleavedFileStampsAndModulesLRU(t *testing.T) {
 		}
 		return out
 	}
+	oldPrefix := filepath.Join(string(filepath.Separator), "old")
+	newPrefix := filepath.Join(string(filepath.Separator), "new")
 
 	if err := s.UpsertFileStamps(ctx, makeStamps("old", 400)); err != nil {
 		t.Fatal(err)
@@ -196,7 +198,7 @@ func TestEnforceBudgetInterleavedFileStampsAndModulesLRU(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldPrefixMap, err := s.LoadFileStampsByPrefix(ctx, "/old")
+	oldPrefixMap, err := s.LoadFileStampsByPrefix(ctx, oldPrefix)
 	if err != nil || len(oldPrefixMap) != 400 {
 		t.Fatalf("setup old stamps = %d err=%v", len(oldPrefixMap), err)
 	}
@@ -208,7 +210,7 @@ func TestEnforceBudgetInterleavedFileStampsAndModulesLRU(t *testing.T) {
 	if rep1.DiskBytesAfter > budgetStage1 {
 		t.Fatalf("stage1 DiskBytesAfter = %d > %d", rep1.DiskBytesAfter, budgetStage1)
 	}
-	oldLeft, err := s.LoadFileStampsByPrefix(ctx, "/old")
+	oldLeft, err := s.LoadFileStampsByPrefix(ctx, oldPrefix)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +220,7 @@ func TestEnforceBudgetInterleavedFileStampsAndModulesLRU(t *testing.T) {
 	if ok, err := s.HasModule(ctx, "mod_mid"); err != nil || ok {
 		t.Fatalf("expected mod_mid evicted before /new stamps: ok=%v err=%v", ok, err)
 	}
-	newLeft1, err := s.LoadFileStampsByPrefix(ctx, "/new")
+	newLeft1, err := s.LoadFileStampsByPrefix(ctx, newPrefix)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +245,7 @@ func TestEnforceBudgetInterleavedFileStampsAndModulesLRU(t *testing.T) {
 	if ok, err := s.HasModule(ctx, "mod_eq"); err != nil || !ok {
 		t.Fatalf("mod_eq was evicted before equal-timestamp /new stamps: ok=%v err=%v", ok, err)
 	}
-	newLeft2, err := s.LoadFileStampsByPrefix(ctx, "/new")
+	newLeft2, err := s.LoadFileStampsByPrefix(ctx, newPrefix)
 	if err != nil {
 		t.Fatal(err)
 	}
