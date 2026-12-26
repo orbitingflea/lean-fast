@@ -13,6 +13,8 @@ import (
 )
 
 // EvictionReport describes the outcome of an EnforceBudget pass.
+// DiskBytesAfter is exact after a full disk walk and an estimate on the
+// SQLite-metadata fast path.
 type EvictionReport struct {
 	DiskBytesAfter       int64
 	DeadWorktreesRemoved int
@@ -98,14 +100,35 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 	}
 	report.DeadWorktreesRemoved = deadRows
 
+	estBytes, fastOK, recordWalk, err := s.tryBudgetFastPath(ctx, maxDiskBytes, nowUnix)
+	if err != nil {
+		return report, err
+	}
+	if fastOK {
+		report.DiskBytesAfter = estBytes
+		return report, nil
+	}
+
 	dbBytes, modBytes, err := s.measureLiveDiskSplit()
 	if err != nil {
 		return report, err
 	}
+	finishUnderBudget := func() (EvictionReport, error) {
+		if recordWalk {
+			if err := s.recordExactWalk(ctx, nowUnix, true); err != nil {
+				return report, err
+			}
+			dbBytes, err = s.dbDiskBytes()
+			if err != nil {
+				return report, err
+			}
+		}
+		report.DiskBytesAfter = dbBytes + modBytes
+		return report, nil
+	}
 	curBytes := dbBytes + modBytes
 	if curBytes <= maxDiskBytes {
-		report.DiskBytesAfter = curBytes
-		return report, nil
+		return finishUnderBudget()
 	}
 
 	// Reclaim any pre-existing freelist/WAL slack before evicting live entries.
@@ -120,8 +143,7 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 	}
 	curBytes = dbBytes + modBytes
 	if curBytes <= maxDiskBytes {
-		report.DiskBytesAfter = curBytes
-		return report, nil
+		return finishUnderBudget()
 	}
 
 	var pageSize int64
@@ -223,6 +245,15 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 		}
 	}
 
+	recordedWalk := false
+	if loopErr == nil && recordWalk {
+		if rerr := s.recordExactWalk(ctx, nowUnix, pendingDeletes == 0); rerr != nil {
+			loopErr = rerr
+		} else {
+			recordedWalk = true
+		}
+	}
+
 	// Reclaim any trailing deletions and truncate WAL before final measurement.
 	if pendingDeletes > 0 {
 		reclaimCtx := ctx
@@ -242,7 +273,7 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 		} else if loopErr == nil {
 			loopErr = aerr
 		}
-	} else if pendingDeletes > 0 {
+	} else if pendingDeletes > 0 || recordedWalk {
 		if afterDB, aerr := s.dbDiskBytes(); aerr == nil {
 			report.DiskBytesAfter = afterDB + modBytes
 		} else if loopErr == nil {
@@ -252,6 +283,69 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 		report.DiskBytesAfter = curBytes
 	}
 	return report, loopErr
+}
+
+func (s *Store) tryBudgetFastPath(ctx context.Context, maxDiskBytes, nowUnix int64) (estBytes int64, ok, recordWalk bool, err error) {
+	if s.exactWalkInterval <= 0 {
+		return 0, false, false, nil
+	}
+	var lastWalk sql.NullInt64
+	err = s.writeDB.QueryRowContext(ctx,
+		`SELECT last_exact_walk_unix FROM eviction_counters WHERE id = 1`,
+	).Scan(&lastWalk)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, true, nil
+	}
+	if err != nil {
+		return 0, false, false, err
+	}
+	if !lastWalk.Valid || exactWalkDue(nowUnix, lastWalk.Int64, s.exactWalkInterval) {
+		return 0, false, true, nil
+	}
+
+	dbBytes, err := s.dbDiskBytes()
+	if err != nil {
+		return 0, false, false, err
+	}
+	if dbBytes > maxDiskBytes {
+		return 0, false, false, nil
+	}
+
+	var sqlModBytes int64
+	if err := s.writeDB.QueryRowContext(ctx,
+		`SELECT COALESCE(SUM(alloc_bytes), 0) FROM modules`,
+	).Scan(&sqlModBytes); err != nil {
+		return 0, false, false, err
+	}
+	if sqlModBytes < 0 || sqlModBytes > maxDiskBytes-dbBytes {
+		return 0, false, false, nil
+	}
+	return dbBytes + sqlModBytes, true, false, nil
+}
+
+func (s *Store) recordExactWalk(ctx context.Context, nowUnix int64, checkpoint bool) error {
+	if _, err := s.writeDB.ExecContext(ctx, `
+		INSERT INTO eviction_counters (id, evicted_total, evicted_under_24h, last_exact_walk_unix)
+		VALUES (1, 0, 0, ?)
+		ON CONFLICT(id) DO UPDATE SET last_exact_walk_unix = excluded.last_exact_walk_unix
+	`, nowUnix); err != nil {
+		return err
+	}
+	if checkpoint {
+		return s.walCheckpointTruncate(ctx)
+	}
+	return nil
+}
+
+func exactWalkDue(nowUnix, lastWalkUnix int64, interval time.Duration) bool {
+	if interval <= 0 || nowUnix < lastWalkUnix {
+		return true
+	}
+	threshold := int64(interval / time.Second)
+	if interval%time.Second != 0 {
+		threshold++
+	}
+	return nowUnix-lastWalkUnix >= threshold
 }
 
 func (s *Store) measureLiveDiskSplit() (dbBytes, modBytes int64, err error) {

@@ -746,3 +746,420 @@ func TestEnforceBudgetMidEvictionCancelAndRecover(t *testing.T) {
 		t.Fatalf("persisted EvictedTotal = %d, want %d", st.EvictedTotal, rep1.EvictedCount+rep2.EvictedCount)
 	}
 }
+
+func TestEnforceBudgetFastPathSkipsWalkAndReconcilesPeriodically(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock(60_000_000)
+	dir := t.TempDir()
+	s, err := Open(dir, WithNow(clk.Now), WithExactWalkInterval(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var sumAlloc int64
+	for i := 0; i < 4; i++ {
+		clk.Advance(time.Minute)
+		rel := fmt.Sprintf("%02x/mod%d", i, i)
+		alloc := writeModuleBundle(t, s, rel, uint64(i+1), 64*1024)
+		sumAlloc += alloc
+		if err := s.RegisterModule(ctx, fmt.Sprintf("mod%d", i), rel, alloc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.walCheckpointTruncate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	dbBytes, err := s.dbDiskBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := dbBytes + sumAlloc + 64*1024
+
+	rep0, err := s.EnforceBudget(ctx, budget, clk.Now())
+	if err != nil {
+		t.Fatalf("initial EnforceBudget: %v", err)
+	}
+	if rep0.EvictedCount != 0 {
+		t.Fatalf("initial EvictedCount = %d, want 0", rep0.EvictedCount)
+	}
+
+	unregDir := filepath.Join(s.ModulesDir(), "ff", "crash_orphan")
+	if err := os.MkdirAll(unregDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unregDir, "orphan.olean"), makeBlob(999, 192*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	actualBytes, err := s.liveDiskBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if actualBytes <= budget {
+		t.Fatalf("setup: actualBytes = %d, want > budget %d", actualBytes, budget)
+	}
+
+	clk.Advance(30 * time.Minute)
+	repFast, err := s.EnforceBudget(ctx, budget, clk.Now())
+	if err != nil {
+		t.Fatalf("fast-path EnforceBudget: %v", err)
+	}
+	if repFast.EvictedCount != 0 {
+		t.Fatalf("fast-path EvictedCount = %d, want 0 (expected walk skipped)", repFast.EvictedCount)
+	}
+	dbNow, err := s.dbDiskBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantEstimate := dbNow + sumAlloc
+	if repFast.DiskBytesAfter != wantEstimate {
+		t.Fatalf("fast-path DiskBytesAfter = %d, want estimate %d", repFast.DiskBytesAfter, wantEstimate)
+	}
+
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := Open(dir, WithNow(clk.Now), WithExactWalkInterval(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s2.Close() }()
+
+	clk.Advance(15 * time.Minute)
+	repReopen, err := s2.EnforceBudget(ctx, budget, clk.Now())
+	if err != nil {
+		t.Fatalf("reopened fast-path EnforceBudget: %v", err)
+	}
+	if repReopen.EvictedCount != 0 {
+		t.Fatalf("reopened fast-path EvictedCount = %d, want 0", repReopen.EvictedCount)
+	}
+
+	clk.Advance(15 * time.Minute)
+	repPeriodic, err := s2.EnforceBudget(ctx, budget, clk.Now())
+	if err != nil {
+		t.Fatalf("periodic exact-walk EnforceBudget: %v", err)
+	}
+	if repPeriodic.EvictedModules == 0 {
+		t.Fatalf("expected periodic exact walk to catch unregistered bytes and evict, got %+v", repPeriodic)
+	}
+	if repPeriodic.DiskBytesAfter > budget {
+		t.Fatalf("periodic DiskBytesAfter = %d, want <= %d", repPeriodic.DiskBytesAfter, budget)
+	}
+	exactAfter, err := s2.liveDiskBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exactAfter > budget {
+		t.Fatalf("liveDiskBytes after periodic walk = %d, want <= %d", exactAfter, budget)
+	}
+}
+
+func TestEnforceBudgetFastPathSweepsDeadWorktreesAndOrphanTemps(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock(61_000_000)
+	root := t.TempDir()
+	s, err := Open(filepath.Join(root, "cache"), WithNow(clk.Now), WithOrphanTempGrace(time.Hour), WithExactWalkInterval(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	liveTmpAlloc := writeModuleBundle(t, s, "tmp.live-mod", 1, 32*1024)
+	if err := s.RegisterModule(ctx, "tmp.live-mod", "tmp.live-mod", liveTmpAlloc); err != nil {
+		t.Fatal(err)
+	}
+	runTmpAlloc := writeModuleBundle(t, s, "run.live-mod", 2, 32*1024)
+	if err := s.RegisterModule(ctx, "run.live-mod", "run.live-mod", runTmpAlloc); err != nil {
+		t.Fatal(err)
+	}
+
+	const largeBudget = int64(64 << 20)
+	if _, err := s.EnforceBudget(ctx, largeBudget, clk.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	deadRepo := filepath.Join(root, "dead-wt")
+	if err := os.MkdirAll(deadRepo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordWorktree(ctx, "dead", deadRepo); err != nil {
+		t.Fatal(err)
+	}
+	deadOverlay := filepath.Join(s.WorktreesDir(), "dead")
+	if err := os.MkdirAll(deadOverlay, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(deadRepo); err != nil {
+		t.Fatal(err)
+	}
+
+	staleDir := filepath.Join(s.ModulesDir(), "tmp.stale-orphan")
+	if err := os.MkdirAll(staleDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	staleFile := filepath.Join(staleDir, "part.tmp")
+	if err := os.WriteFile(staleFile, []byte("orphan"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := clk.Now().Add(-2 * time.Hour)
+	_ = os.Chtimes(staleFile, oldTime, oldTime)
+	_ = os.Chtimes(staleDir, oldTime, oldTime)
+
+	clk.Advance(5 * time.Minute)
+	rep, err := s.EnforceBudget(ctx, largeBudget, clk.Now())
+	if err != nil {
+		t.Fatalf("fast-path EnforceBudget: %v", err)
+	}
+	if rep.DeadWorktreesRemoved != 1 {
+		t.Fatalf("DeadWorktreesRemoved = %d, want 1", rep.DeadWorktreesRemoved)
+	}
+	if _, err := os.Stat(deadOverlay); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dead overlay not removed on fast path: %v", err)
+	}
+	if _, err := os.Stat(staleDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale orphan temp not removed on fast path: %v", err)
+	}
+	for _, keep := range []string{"tmp.live-mod", "run.live-mod"} {
+		if _, err := os.Stat(filepath.Join(s.ModulesDir(), keep, "module.olean")); err != nil {
+			t.Fatalf("registered module %s removed during fast-path sweep: %v", keep, err)
+		}
+	}
+}
+
+func TestEnforceBudgetFastPathOverCountFallsBackWithoutFalseEviction(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock(62_000_000)
+	s, err := Open(t.TempDir(), WithNow(clk.Now), WithExactWalkInterval(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	alloc := writeModuleBundle(t, s, "aa/shared", 1, 128*1024)
+	if err := s.RegisterModule(ctx, "k1", "aa/shared", alloc); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RegisterModule(ctx, "k2", "aa/shared", alloc); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.walCheckpointTruncate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.EnforceBudget(ctx, 64<<20, clk.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	exactBytes, err := s.liveDiskBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := exactBytes + alloc/2
+	clk.Advance(5 * time.Minute)
+	rep, err := s.EnforceBudget(ctx, budget, clk.Now())
+	if err != nil {
+		t.Fatalf("EnforceBudget: %v", err)
+	}
+	if rep.EvictedCount != 0 {
+		t.Fatalf("over-count fallback falsely evicted %d entries: %+v", rep.EvictedCount, rep)
+	}
+	if rep.DiskBytesAfter > budget {
+		t.Fatalf("DiskBytesAfter = %d, want <= %d", rep.DiskBytesAfter, budget)
+	}
+}
+
+func TestEnforceBudgetFastPathDelayedAllocUnderCountAndClockSkew(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock(63_000_000)
+	s, err := Open(t.TempDir(), WithNow(clk.Now), WithExactWalkInterval(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	if _, err := s.EnforceBudget(ctx, 64<<20, clk.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < 3; i++ {
+		clk.Advance(time.Minute)
+		rel := fmt.Sprintf("%02x/delayed%d", i, i)
+		_ = writeModuleBundle(t, s, rel, uint64(i+10), 128*1024)
+		if err := s.RegisterModule(ctx, fmt.Sprintf("d%d", i), rel, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.walCheckpointTruncate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	dbBytes, err := s.dbDiskBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := dbBytes + 160*1024
+
+	repFast, err := s.EnforceBudget(ctx, budget, clk.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repFast.EvictedCount != 0 {
+		t.Fatalf("expected fast path before interval elapsed, evicted %d", repFast.EvictedCount)
+	}
+
+	backwardTime := clk.Now().Add(-10 * time.Minute)
+	repBack, err := s.EnforceBudget(ctx, budget, backwardTime)
+	if err != nil {
+		t.Fatalf("backward-clock EnforceBudget: %v", err)
+	}
+	if repBack.EvictedModules == 0 || repBack.DiskBytesAfter > budget {
+		t.Fatalf("expected backward clock skew to trigger exact walk and evict, got %+v", repBack)
+	}
+}
+
+func TestEnforceBudgetZeroExactWalkIntervalAlwaysWalks(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock(64_000_000)
+	s, err := Open(t.TempDir(), WithNow(clk.Now), WithExactWalkInterval(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	alloc := writeModuleBundle(t, s, "01/m1", 1, 64*1024)
+	if err := s.RegisterModule(ctx, "m1", "01/m1", alloc); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.walCheckpointTruncate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	dbBytes, err := s.dbDiskBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := dbBytes + alloc + 32*1024
+	if _, err := s.EnforceBudget(ctx, budget, clk.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	unreg := filepath.Join(s.ModulesDir(), "ee", "unreg")
+	if err := os.MkdirAll(unreg, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unreg, "blob.olean"), makeBlob(7, 128*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := s.EnforceBudget(ctx, budget, clk.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.EvictedModules != 1 {
+		t.Fatalf("WithExactWalkInterval(0) EvictedModules = %d, want 1", rep.EvictedModules)
+	}
+}
+
+func TestOpenMigratesV1DBAddsLastExactWalkColumn(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock(65_000_000)
+	dir := t.TempDir()
+
+	s, err := Open(dir, WithNow(clk.Now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.writeDB.ExecContext(ctx, `
+		DROP TABLE eviction_counters;
+		CREATE TABLE eviction_counters (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			evicted_total INTEGER NOT NULL DEFAULT 0 CHECK (evicted_total >= 0),
+			evicted_under_24h INTEGER NOT NULL DEFAULT 0 CHECK (evicted_under_24h >= 0)
+		);
+		INSERT INTO eviction_counters (id, evicted_total, evicted_under_24h) VALUES (1, 11, 4);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	roBefore, err := OpenReadOnly(ctx, dir)
+	if err != nil {
+		t.Fatalf("OpenReadOnly pre-migration: %v", err)
+	}
+	stRO, err := roBefore.Stats(ctx)
+	if err != nil {
+		t.Fatalf("Stats pre-migration: %v", err)
+	}
+	if stRO.EvictedTotal != 11 || stRO.EvictedUnder24h != 4 {
+		t.Fatalf("pre-migration Stats counters = (%d, %d), want (11, 4)", stRO.EvictedTotal, stRO.EvictedUnder24h)
+	}
+	_ = roBefore.Close()
+
+	clk.Advance(time.Hour)
+	s2, err := Open(dir, WithNow(clk.Now), WithExactWalkInterval(time.Hour))
+	if err != nil {
+		t.Fatalf("reopen v1 DB: %v", err)
+	}
+	defer func() { _ = s2.Close() }()
+
+	var ver int
+	var updatedUnix int64
+	if err := s2.readDB.QueryRowContext(ctx, `SELECT version, updated_unix FROM schema_meta WHERE id = 1`).Scan(&ver, &updatedUnix); err != nil {
+		t.Fatal(err)
+	}
+	if ver != SchemaVersion || updatedUnix != 65_000_000 {
+		t.Fatalf("schema_meta = (v%d, %d), want (v%d, 65000000)", ver, updatedUnix, SchemaVersion)
+	}
+	stAfter, err := s2.Stats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stAfter.EvictedTotal != 11 || stAfter.EvictedUnder24h != 4 {
+		t.Fatalf("post-migration counters = (%d, %d), want (11, 4)", stAfter.EvictedTotal, stAfter.EvictedUnder24h)
+	}
+	if _, err := s2.EnforceBudget(ctx, 64<<20, clk.Now()); err != nil {
+		t.Fatalf("post-migration EnforceBudget: %v", err)
+	}
+	var lastWalk int64
+	if err := s2.readDB.QueryRowContext(ctx, `SELECT last_exact_walk_unix FROM eviction_counters WHERE id = 1`).Scan(&lastWalk); err != nil {
+		t.Fatalf("read last_exact_walk_unix: %v", err)
+	}
+	if lastWalk != clk.Now().Unix() {
+		t.Fatalf("last_exact_walk_unix = %d, want %d", lastWalk, clk.Now().Unix())
+	}
+}
+
+func TestTempModuleRelDirsQueryUsesCoveringIndex(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	rows, err := s.readDB.Query("EXPLAIN QUERY PLAN " + tempModuleRelDirsQuery)
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var details []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		details = append(details, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(details, "\n")
+	if strings.Contains(joined, "SCAN modules") {
+		t.Fatalf("tempModuleRelDirsQuery performs full table scan:\n%s", joined)
+	}
+	if strings.Count(joined, "USING COVERING INDEX idx_modules_rel_dir") != 2 {
+		t.Fatalf("expected 2 covering index searches on idx_modules_rel_dir:\n%s", joined)
+	}
+}
