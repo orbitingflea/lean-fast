@@ -44,8 +44,10 @@ func TestLeanIdentifierBoundaries(t *testing.T) {
 	if a := AnalyzeSource([]byte("αrun_cmd native_decide' IO.FS.readFileα IO.getEnv' k")); a.HasEvalOrRunCmd || a.HasNativeDecide || a.HasUnkeyedAmbientIO() {
 		t.Errorf("matched part of an identifier: %+v", a)
 	}
-	if !AnalyzeSource([]byte("#eval! 1")).HasEvalOrRunCmd {
-		t.Error("missed #eval!")
+	for _, cmd := range []string{"#eval! 1", `#eval!IO.FS.readFile "input.txt"`, "#eval1 + 2"} {
+		if a := AnalyzeSource([]byte(cmd)); !a.HasEvalOrRunCmd || !a.NeedsDirectNoCache() {
+			t.Errorf("missed evaluation in %q", cmd)
+		}
 	}
 }
 
@@ -59,6 +61,9 @@ func TestPrintCommandBoundaries(t *testing.T) {
 		{"#print axioms t\n#print sig u", true, false},
 		{"#print sig t\n#print u", true, true},
 		{"#print sig", true, true},
+		{"#print sig\ninclude h", true, true},
+		{"#print sig\n  omit h", true, true},
+		{"#printaxioms'", true, true},
 		{"#print axioms\ntheorem foo : True := True.intro", true, true},
 		{"#print sig\n  «foo»", false, false},
 		{"#print axioms'", true, true},

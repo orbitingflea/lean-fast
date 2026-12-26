@@ -86,7 +86,7 @@ var ambientIOTokens = []string{
 	"unsafeIO", "unsafeBaseIO", "unsafeEIO",
 }
 
-var evalExecKeywords = []string{"#eval", "#eval!", "#guard", "run_cmd", "run_meta", "run_io", "run_tac"}
+var evalExecKeywords = []string{"#guard", "run_cmd", "run_meta", "run_io", "run_tac"}
 
 var ioMetaprogramKeywords = []string{
 	"macro_rules", "elab", "elab_rules",
@@ -164,7 +164,7 @@ func AnalyzeSource(src []byte) SourceAnalysis {
 
 	out.HasRelativeIO = out.DynamicIOGetEnv || out.NonLiteralInclude ||
 		containsAnyToken(masked, ambientIOTokens) || hasOpenedAmbientNamespaceCall(masked)
-	out.HasEvalOrRunCmd = containsAnyKeyword(masked, evalExecKeywords)
+	out.HasEvalOrRunCmd = strings.Contains(masked, "#eval") || containsAnyKeyword(masked, evalExecKeywords)
 	out.HasNativeDecide = containsKeyword(masked, "native_decide")
 	out.HasUnsafeOrExtern = containsKeyword(masked, "unsafe")
 	out.ShadowsInitAlloc = shadowsPureInitAllocator(masked)
@@ -219,20 +219,25 @@ func AnalyzeSource(src []byte) SourceAnalysis {
 	}
 
 	out.InspectsAxioms = containsAnyToken(masked, axiomInspectorTokens)
-	forEachKeywordPos(masked, "#print", func(_, end int) bool {
-		p := skipWS(masked, end)
-		word := readBareIdent(masked, p)
+	for rest := masked; ; {
+		_, cmd, found := strings.Cut(rest, "#print")
+		if !found {
+			break
+		}
+		rest = cmd
+		p := skipWS(cmd, 0)
+		word := readBareIdent(cmd, p)
 		if word == "sig" || word == "axioms" {
-			q := skipWS(masked, p+len(word))
-			name := readBareIdent(masked, q)
-			if (name != "" && !declStarterKeywords[name]) || strings.HasPrefix(masked[q:], "«") {
+			q := skipWS(cmd, p+len(word))
+			name := readBareIdent(cmd, q)
+			if (name != "" && !declStarterKeywords[name]) || strings.HasPrefix(cmd[q:], "«") {
 				out.InspectsAxioms = out.InspectsAxioms || word == "axioms"
-				return true
+				continue
 			}
 		}
 		out.InspectsAxioms, out.PrintsProofs = true, true
-		return false
-	})
+		break
+	}
 	return out
 }
 
