@@ -329,7 +329,7 @@ func TestDiscoverBoundariesSymlinkEscapesBrokenAndUnreadable(t *testing.T) {
 		t.Fatalf("uncached = %v, want [uncached]", uncached)
 	}
 
-	// Direct check that isRegularInside and canonCache.resolveRegularInside reject escapes.
+	// Direct check that canonCache.resolveRegularInside rejects escapes.
 	cc := newCanonCache()
 	cRoot := cc.canon(root)
 	for _, esc := range []string{
@@ -337,19 +337,79 @@ func TestDiscoverBoundariesSymlinkEscapesBrokenAndUnreadable(t *testing.T) {
 		filepath.Join(root, "Proj", "EscapeDir", "DirFile.lean"),
 		filepath.Join(root, "Proj", "Broken.lean"),
 	} {
-		if isRegularInside(root, esc) {
-			t.Fatalf("isRegularInside(%s) = true, want false", esc)
-		}
 		if _, ok := cc.resolveRegularInside(cRoot, esc); ok {
 			t.Fatalf("resolveRegularInside(%s) = true, want false", esc)
 		}
 	}
-	if !isRegularInside(root, filepath.Join(root, "Proj", "Alias.lean")) {
-		t.Fatal("isRegularInside(Alias.lean) = false, want true")
-	}
 	if res, ok := cc.resolveRegularInside(cRoot, filepath.Join(root, "Proj", "Alias.lean")); !ok || res != canonPath(filepath.Join(root, "Proj", "Real.lean")) {
 		t.Fatalf("resolveRegularInside(Alias.lean) = (%q, %v)", res, ok)
 	}
+}
+
+// naiveResolvePkgModule is an independent linear reference oracle for
+// pkgModuleResolver precedence parity testing.
+func naiveResolvePkgModule(pkgs []*pkgInfo, mod string, includeExe bool) (*pkgInfo, string) {
+	rel, _, ok := modRelPath(mod)
+	if !ok {
+		return nil, ""
+	}
+	cc := newCanonCache()
+	for _, p := range pkgs {
+		canonRoot := cc.canon(p.rootDir)
+		for _, d := range p.srcDirs {
+			c := filepath.Join(d, rel)
+			if _, ok := cc.resolveRegularInside(canonRoot, c); ok {
+				return p, c
+			}
+		}
+		if includeExe {
+			for _, l := range p.cfg.Libs {
+				if l.IsExe && l.SrcDir != "" && isCacheName(l.Name) {
+					c := filepath.Join(l.SrcDir, rel)
+					if _, ok := cc.resolveRegularInside(canonRoot, c); ok {
+						return p, c
+					}
+				}
+			}
+			for _, ex := range p.hints.CacheExes {
+				if sd := resolvePkgHintSubDir(cc, p.rootDir, p.cfg.PkgSrcDir, ex.SrcDir); sd != "" {
+					c := filepath.Join(sd, rel)
+					if _, ok := cc.resolveRegularInside(canonRoot, c); ok {
+						return p, c
+					}
+				}
+			}
+		}
+	}
+	var best *pkgInfo
+	bestLen := -1
+	for _, p := range pkgs {
+		for _, l := range p.cfg.Libs {
+			if l.IsExe {
+				continue
+			}
+			for _, r := range l.Roots {
+				if r = strings.TrimSpace(r); r != "" && (mod == r || strings.HasPrefix(mod, r+".")) && len(r) > bestLen {
+					bestLen, best = len(r), p
+				}
+			}
+			for _, g := range l.Globs {
+				if b, ok := strings.CutSuffix(g, ".+"); ok && b != "" && strings.HasPrefix(mod, b+".") && len(b) > bestLen {
+					bestLen, best = len(b), p
+				} else if b, ok := strings.CutSuffix(g, ".*"); ok && b != "" && (mod == b || strings.HasPrefix(mod, b+".")) && len(b) > bestLen {
+					bestLen, best = len(b), p
+				} else if mod == g && len(g) > bestLen {
+					bestLen, best = len(g), p
+				}
+			}
+		}
+		for _, ln := range p.hints.LibNames {
+			if ln = strings.TrimSpace(ln); ln != "" && (mod == ln || strings.HasPrefix(mod, ln+".")) && len(ln) > bestLen {
+				bestLen, best = len(ln), p
+			}
+		}
+	}
+	return best, ""
 }
 
 func TestPkgModuleResolverPrecedenceParity(t *testing.T) {
@@ -412,7 +472,7 @@ func TestPkgModuleResolverPrecedenceParity(t *testing.T) {
 	for _, includeExe := range []bool{false, true} {
 		res := newPkgModuleResolver(pkgs, newCanonCache(), includeExe)
 		for _, mod := range queries {
-			wantPkg, wantPath := resolvePkgModule(pkgs, mod, includeExe)
+			wantPkg, wantPath := naiveResolvePkgModule(pkgs, mod, includeExe)
 			rel, segs, ok := modRelPath(mod)
 			if !ok {
 				t.Fatalf("modRelPath(%q) failed", mod)

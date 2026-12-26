@@ -473,3 +473,183 @@ func TestPruneDynamicCacheExeProtection(t *testing.T) {
 		mustNotExist(t, p)
 	}
 }
+
+func TestPruneRejectsEscapingManagedLakeDirAndHonorsInPackageLakeDir(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "lakefile.toml"), "name = \"proj\"\n")
+
+	// Project's own non-default build directory and sibling package build directory.
+	projCustomC := filepath.Join(root, "custom_out", "build", "ir", "Proj.c")
+	projRootBuildC := filepath.Join(root, "build", "ir", "RootOut.c")
+	writeFile(t, projCustomC, "keep-project-custom")
+	writeFile(t, projRootBuildC, "keep-project-build")
+
+	// Evil managed package tries to escape into root/custom_out/build via relative lakeDir.
+	evilDir := filepath.Join(root, ".lake", "packages", "evil")
+	writeFile(t, filepath.Join(evilDir, "lakefile.toml"), "name = \"evil\"\n[[lean_lib]]\nname = \"Evil\"\n")
+	writeManifest(t, evilDir, map[string]any{"name": "evil", "lakeDir": "../../../custom_out"})
+
+	// Second evil managed package tries to escape into root/build via relative lakeDir.
+	evil2Dir := filepath.Join(root, ".lake", "packages", "evil2")
+	writeFile(t, filepath.Join(evil2Dir, "lakefile.toml"), "name = \"evil2\"\n[[lean_lib]]\nname = \"Evil2\"\n")
+	writeManifest(t, evil2Dir, map[string]any{"name": "evil2", "lakeDir": "../../.."})
+
+	// Good managed package uses a legitimate custom lakeDir inside its own package dir.
+	goodDir := filepath.Join(root, ".lake", "packages", "good")
+	writeFile(t, filepath.Join(goodDir, "lakefile.toml"), ""+
+		"name = \"good\"\n[[lean_lib]]\nname = \"Good\"\n[[lean_exe]]\nname = \"cache\"\nroot = \"Cache.Main\"\n")
+	writeFile(t, filepath.Join(goodDir, "Cache", "Main.lean"), "def main := ()\n")
+	writeManifest(t, goodDir, map[string]any{"name": "good", "lakeDir": "alt_lake"})
+	goodDropC := filepath.Join(goodDir, "alt_lake", "build", "ir", "Good", "Drop.c")
+	goodKeepCacheC := filepath.Join(goodDir, "alt_lake", "build", "ir", "Cache", "Main.c")
+	writeFile(t, goodDropC, "drop-good")
+	writeFile(t, goodKeepCacheC, "keep-good-cache")
+
+	// Evil managed package pointing via symlink inside package to root/custom_out.
+	evilSymDir := filepath.Join(root, ".lake", "packages", "evilsym")
+	writeFile(t, filepath.Join(evilSymDir, "lakefile.toml"), "name = \"evilsym\"\n")
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(filepath.Join(root, "custom_out"), filepath.Join(evilSymDir, "link_lake")); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		writeManifest(t, evilSymDir, map[string]any{"name": "evilsym", "lakeDir": "link_lake"})
+	}
+
+	writeManifest(t, root, map[string]any{
+		"name": "proj",
+		"packages": []map[string]any{
+			{"name": "evil", "type": "git", "rev": "1"},
+			{"name": "evil2", "type": "git", "rev": "2"},
+			{"name": "good", "type": "git", "rev": "3"},
+			{"name": "evilsym", "type": "git", "rev": "4"},
+		},
+	})
+
+	idx, err := loadProjectIndex(context.Background(), root)
+	if err != nil {
+		t.Fatalf("loadProjectIndex: %v", err)
+	}
+	_, removed, err := pruneNonProofFiles(context.Background(), root, idx, false)
+	if err != nil {
+		t.Fatalf("pruneNonProofFiles: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("removed = %d, want 1", removed)
+	}
+	mustExist(t, projCustomC)
+	mustExist(t, projRootBuildC)
+	mustExist(t, goodKeepCacheC)
+	mustNotExist(t, goodDropC)
+}
+
+func TestPruneFailsLoudOnCacheProtectionErrors(t *testing.T) {
+	makeFixture := func(t *testing.T) (root, mDir, batDir, dropC, batHelperC string) {
+		t.Helper()
+		root = t.TempDir()
+		writeFile(t, filepath.Join(root, "lakefile.toml"), "name = \"proj\"\n")
+		mDir = filepath.Join(root, ".lake", "packages", "mathlib")
+		writeFile(t, filepath.Join(mDir, "lakefile.toml"), ""+
+			"name = \"mathlib\"\n[[lean_lib]]\nname = \"Mathlib\"\n[[lean_exe]]\nname = \"cache\"\nroot = \"Cache.Main\"\n")
+		writeFile(t, filepath.Join(mDir, "Cache", "Main.lean"), "import Batteries.CacheHelper\ndef main := ()\n")
+		batDir = filepath.Join(root, ".lake", "packages", "batteries")
+		writeFile(t, filepath.Join(batDir, "lakefile.toml"), "name = \"batteries\"\n[[lean_lib]]\nname = \"Batteries\"\n")
+		writeFile(t, filepath.Join(batDir, "Batteries", "CacheHelper.lean"), "def h := 1\n")
+		writeManifest(t, root, map[string]any{
+			"name": "proj",
+			"packages": []map[string]any{
+				{"name": "mathlib", "type": "git", "rev": "a"},
+				{"name": "batteries", "type": "git", "rev": "b"},
+			},
+		})
+		dropC = filepath.Join(mDir, ".lake", "build", "ir", "Mathlib", "Drop.c")
+		batHelperC = filepath.Join(batDir, ".lake", "build", "ir", "Batteries", "CacheHelper.c")
+		writeFile(t, dropC, "drop")
+		writeFile(t, batHelperC, "helper")
+		return
+	}
+
+	t.Run("malformed_import_header_in_cache_exe", func(t *testing.T) {
+		root, mDir, _, dropC, batHelperC := makeFixture(t)
+		writeFile(t, filepath.Join(mDir, "Cache", "Main.lean"), "/- unterminated block comment\nimport Batteries.CacheHelper\n")
+		idx, err := loadProjectIndex(context.Background(), root)
+		if err != nil {
+			t.Fatalf("loadProjectIndex: %v", err)
+		}
+		if _, _, err := pruneNonProofFiles(context.Background(), root, idx, false); err == nil {
+			t.Fatal("expected error on malformed cache exe import header")
+		}
+		mustExist(t, dropC)
+		mustExist(t, batHelperC)
+	})
+
+	t.Run("malformed_lakefile_in_extra_pkg_dir", func(t *testing.T) {
+		root, _, _, dropC, batHelperC := makeFixture(t)
+		extraDir := filepath.Join(root, ".lake", "packages", "extra")
+		writeFile(t, filepath.Join(extraDir, "lakefile.toml"), "[[broken toml")
+		idx, err := loadProjectIndex(context.Background(), root)
+		if err != nil {
+			t.Fatalf("loadProjectIndex: %v", err)
+		}
+		if _, _, err := pruneNonProofFiles(context.Background(), root, idx, false); err == nil {
+			t.Fatal("expected error on malformed extra package lakefile")
+		}
+		mustExist(t, dropC)
+		mustExist(t, batHelperC)
+	})
+
+	t.Run("malformed_managed_pkg_manifest", func(t *testing.T) {
+		root, mDir, _, dropC, batHelperC := makeFixture(t)
+		writeFile(t, filepath.Join(mDir, "lake-manifest.json"), "{bad json")
+		idx, err := loadProjectIndex(context.Background(), root)
+		if err != nil {
+			t.Fatalf("loadProjectIndex: %v", err)
+		}
+		if _, _, err := pruneNonProofFiles(context.Background(), root, idx, false); err == nil {
+			t.Fatal("expected error on malformed managed package lake-manifest.json")
+		}
+		mustExist(t, dropC)
+		mustExist(t, batHelperC)
+	})
+
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		t.Run("unreadable_cache_source_file", func(t *testing.T) {
+			root, mDir, _, dropC, batHelperC := makeFixture(t)
+			mainPath := filepath.Join(mDir, "Cache", "Main.lean")
+			if err := os.Chmod(mainPath, 0o000); err != nil {
+				t.Fatalf("chmod: %v", err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(mainPath, 0o644) })
+			idx, err := loadProjectIndex(context.Background(), root)
+			if err != nil {
+				t.Fatalf("loadProjectIndex: %v", err)
+			}
+			if _, _, err := pruneNonProofFiles(context.Background(), root, idx, false); err == nil {
+				t.Fatal("expected error on unreadable cache exe source file")
+			}
+			mustExist(t, dropC)
+			mustExist(t, batHelperC)
+		})
+
+		t.Run("unreadable_cache_tree_dir", func(t *testing.T) {
+			root, mDir, _, dropC, batHelperC := makeFixture(t)
+			// Use a cache library so enqTree traverses Cache/.
+			writeFile(t, filepath.Join(mDir, "lakefile.toml"), ""+
+				"name = \"mathlib\"\n[[lean_lib]]\nname = \"Mathlib\"\n[[lean_lib]]\nname = \"Cache\"\n[[lean_exe]]\nname = \"cache\"\nroot = \"Cache.Main\"\n")
+			subDir := filepath.Join(mDir, "Cache", "Sub")
+			writeFile(t, filepath.Join(subDir, "Helper.lean"), "import Batteries.CacheHelper\n")
+			if err := os.Chmod(subDir, 0o000); err != nil {
+				t.Fatalf("chmod: %v", err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(subDir, 0o755) })
+			idx, err := loadProjectIndex(context.Background(), root)
+			if err != nil {
+				t.Fatalf("loadProjectIndex: %v", err)
+			}
+			if _, _, err := pruneNonProofFiles(context.Background(), root, idx, false); err == nil {
+				t.Fatal("expected error traversing unreadable cache source dir")
+			}
+			mustExist(t, dropC)
+			mustExist(t, batHelperC)
+		})
+	}
+}

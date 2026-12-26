@@ -40,44 +40,85 @@ func pruneNonProofFiles(ctx context.Context, projRoot string, idx *projectIndex,
 	if ctx.Err() != nil {
 		return 0, 0, ctx.Err()
 	}
-	projRoot = canonPath(projRoot)
-	rootBuild := canonPath(filepath.Join(projRoot, ".lake", "build"))
-	manifestBuild := canonPath(filepath.Join(idx.lakeDir, "build"))
-	var raw, excl []string
+	cc := idx.canonCache()
+	projRoot = cc.canon(projRoot)
+	rootBuild := cc.canon(filepath.Join(projRoot, ".lake", "build"))
+	manifestBuild := cc.canon(filepath.Join(idx.lakeDir, "build"))
+
+	type ownedBuildCand struct {
+		owner string
+		dir   string
+	}
+	var raw []ownedBuildCand
+	var excl []string
+	managedBuildDir := map[string]string{}
+
 	for _, e := range idx.entries {
 		if !e.managed { // Never prune uncopied local `type: "path"` dependencies.
-			excl = append(excl, canonPath(pkgBuildDir(e.pkgDir)), canonPath(filepath.Join(e.baseDir, ".lake", "build")))
-			if c := canonPath(e.pkgDir); !pathWithin(c, projRoot) {
+			if bd, bErr := pkgBuildDir(e.pkgDir); bErr == nil {
+				if c := cc.canon(bd); !pathWithin(c, projRoot) {
+					excl = append(excl, c)
+				}
+			}
+			if c := cc.canon(filepath.Join(e.baseDir, ".lake", "build")); !pathWithin(c, projRoot) {
+				excl = append(excl, c)
+			}
+			if c := cc.canon(e.pkgDir); !pathWithin(c, projRoot) {
 				excl = append(excl, c)
 			}
 			continue
 		}
-		if !pathWithin(canonPath(e.pkgDir), projRoot) {
-			raw = append(raw, pkgBuildDir(e.pkgDir))
+		realBase, ok := realDirInside(projRoot, e.baseDir)
+		if !ok {
+			continue
 		}
-		if e.pkg.SubDir != "" && !pathWithin(canonPath(e.baseDir), projRoot) {
-			raw = append(raw, filepath.Join(e.baseDir, ".lake", "build"))
+		realPkg := realBase
+		if e.pkg.SubDir != "" {
+			raw = append(raw, ownedBuildCand{owner: realBase, dir: filepath.Join(realBase, ".lake", "build")})
+			if realPkg, ok = realDirInside(realBase, e.pkgDir); !ok {
+				continue
+			}
+		}
+		bd, bErr := pkgBuildDir(realPkg)
+		if bErr != nil {
+			return 0, 0, bErr
+		}
+		if v, vOK := realDirInside(realBase, bd); vOK {
+			managedBuildDir[realPkg] = v
+			raw = append(raw, ownedBuildCand{owner: realBase, dir: v})
 		}
 	}
 	if okDir, ok := realDirInside(projRoot, idx.pkgsDir); ok {
-		ents, _ := os.ReadDir(okDir)
+		ents, rErr := os.ReadDir(okDir)
+		if rErr != nil {
+			return 0, 0, &depError{abstract.ErrOther, fmt.Sprintf("read packages dir %s: %v", okDir, rErr), rErr}
+		}
 		for _, e := range ents {
 			if sub := filepath.Join(okDir, e.Name()); isRealDir(sub) {
-				raw = append(raw, filepath.Join(sub, ".lake", "build"))
+				raw = append(raw, ownedBuildCand{owner: sub, dir: filepath.Join(sub, ".lake", "build")})
 			}
 		}
 	}
+
 	var buildDirs []string
 	for _, cand := range raw {
-		if v, ok := realDirInside(projRoot, cand); ok && !pathWithin(rootBuild, v) && !pathWithin(manifestBuild, v) && !anyWithin(excl, v) {
-			buildDirs = append(buildDirs, v)
+		v, ok := realDirInside(cand.owner, cand.dir)
+		if !ok {
+			continue
 		}
+		if !pathWithin(projRoot, v) || pathsOverlap(rootBuild, v) || pathsOverlap(manifestBuild, v) || anyOverlaps(excl, v) {
+			continue
+		}
+		buildDirs = append(buildDirs, v)
 	}
-	buildDirs = pruneNestedDirs(buildDirs)
+	buildDirs = pruneNestedDirsWithCache(buildDirs, cc)
 	if len(buildDirs) == 0 {
 		return 0, 0, nil
 	}
-	protByDir := collectCacheProtected(ctx, idx)
+	protByDir, err := collectCacheProtected(ctx, idx, managedBuildDir)
+	if err != nil {
+		return 0, 0, err
+	}
 	type cand struct {
 		path  string
 		inode inodeKey
@@ -87,7 +128,7 @@ func pruneNonProofFiles(ctx context.Context, projRoot string, idx *projectIndex,
 	}
 	var cands []cand
 	for _, root := range buildDirs {
-		rules := protByDir[canonPath(root)]
+		rules := protByDir[cc.canon(root)]
 		err = walkRealDirs(ctx, root, nil, func(p string, info fs.FileInfo) error {
 			suf, ok := matchExpendable(filepath.Base(p))
 			rel, rErr := filepath.Rel(root, p)
@@ -144,11 +185,33 @@ func matchesRule(rules []string, stem string) bool {
 	return false
 }
 
-func pkgBuildDir(pkgDir string) string {
-	if m, err := lakefile.ReadManifest(pkgDir); err == nil && m != nil && strings.TrimSpace(m.LakeDir) != "" {
-		return filepath.Join(lakefile.ResolveSubPath(pkgDir, strings.TrimSpace(m.LakeDir)), "build")
+func pkgBuildDir(pkgDir string) (string, error) {
+	mp := filepath.Join(pkgDir, "lake-manifest.json")
+	_, exists, isDir, err := resolveFileInside(pkgDir, mp)
+	if err != nil {
+		return "", err
 	}
-	return filepath.Join(pkgDir, ".lake", "build")
+	if !exists {
+		return filepath.Join(pkgDir, ".lake", "build"), nil
+	}
+	if isDir {
+		return "", errInvalid("lake-manifest.json in %s is a directory", pkgDir)
+	}
+	m, err := lakefile.ReadManifest(pkgDir)
+	if err != nil {
+		var pe *os.PathError
+		if errors.As(err, &pe) {
+			return "", &depError{abstract.ErrOther, fmt.Sprintf("read %s: %v", mp, err), err}
+		}
+		return "", errInvalid("invalid lake-manifest.json in %s: %v", pkgDir, err)
+	}
+	if m != nil && strings.TrimSpace(m.LakeDir) != "" {
+		if fsutil.ContainsNUL(m.LakeDir) {
+			return "", errInvalid("lake-manifest.json in %s contains NUL byte in lakeDir", pkgDir)
+		}
+		return filepath.Join(lakefile.ResolveSubPath(pkgDir, strings.TrimSpace(m.LakeDir)), "build"), nil
+	}
+	return filepath.Join(pkgDir, ".lake", "build"), nil
 }
 
 // realDirInside checks that cand rebases onto the canonical root directory and
@@ -212,36 +275,63 @@ func rebaseOntoCanonRoot(canonRoot, cand string) (string, bool) {
 	return best, best != ""
 }
 
-func collectCacheProtected(ctx context.Context, idx *projectIndex) map[string][]string {
+func collectCacheProtected(ctx context.Context, idx *projectIndex, managedBuildDir map[string]string) (map[string][]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cc := idx.canonCache()
 	out, seen, visited := map[string][]string{}, map[string]struct{}{}, map[string]struct{}{}
 	var queue []string
 	addRule := func(p *pkgInfo, rule string) {
 		if rule == "" || rule == "/" {
 			return
 		}
-		for _, bd := range []string{canonPath(pkgBuildDir(p.rootDir)), canonPath(filepath.Join(p.baseDir, ".lake", "build"))} {
+		bds := []string{cc.canon(filepath.Join(p.baseDir, ".lake", "build"))}
+		if bd, ok := managedBuildDir[p.rootDir]; ok && bd != "" {
+			bds = append(bds, bd)
+		}
+		for _, bd := range bds {
 			if k := bd + "\x00" + rule; !hasKey(seen, k) {
 				seen[k], out[bd] = struct{}{}, append(out[bd], rule)
 			}
 		}
 	}
-	enq := func(fp string) {
-		if info, err := os.Lstat(fp); err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
-			if c := canonPath(fp); !hasKey(visited, c) {
+	enq := func(fp string) error {
+		info, err := os.Lstat(fp)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return &depError{abstract.ErrOther, fmt.Sprintf("stat %s: %v", fp, err), err}
+		}
+		if info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
+			if c := cc.canon(fp); !hasKey(visited, c) {
 				visited[c], queue = struct{}{}, append(queue, c)
 			}
 		}
+		return nil
 	}
-	enqTree := func(base string, segs []string) {
-		sub := filepath.Join(append([]string{base}, segs...)...)
-		if base != "" && isRealDir(sub) {
-			_ = walkRealDirs(ctx, sub, nil, func(p string, _ fs.FileInfo) error {
-				if strings.HasSuffix(p, ".lean") {
-					enq(p)
-				}
-				return nil
-			})
+	enqTree := func(base string, segs []string) error {
+		if base == "" {
+			return nil
 		}
+		sub := filepath.Join(append([]string{base}, segs...)...)
+		info, err := os.Lstat(sub)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return &depError{abstract.ErrOther, fmt.Sprintf("stat %s: %v", sub, err), err}
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return nil
+		}
+		return walkRealDirs(ctx, sub, nil, func(p string, _ fs.FileInfo) error {
+			if strings.HasSuffix(p, ".lean") {
+				return enq(p)
+			}
+			return nil
+		})
 	}
 	pkgs := append([]*pkgInfo(nil), idx.packages...)
 	seenPkg := map[string]struct{}{}
@@ -249,24 +339,38 @@ func collectCacheProtected(ctx context.Context, idx *projectIndex) map[string][]
 		seenPkg[p.rootDir] = struct{}{}
 	}
 	if okDir, ok := realDirInside(idx.projRoot, idx.pkgsDir); ok {
-		ents, _ := os.ReadDir(okDir)
+		ents, err := os.ReadDir(okDir)
+		if err != nil {
+			return nil, &depError{abstract.ErrOther, fmt.Sprintf("read packages dir %s: %v", okDir, err), err}
+		}
 		for _, e := range ents {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			sub := filepath.Join(okDir, e.Name())
-			c := canonPath(sub)
+			c := cc.canon(sub)
 			if isRealDir(sub) && !hasKey(seenPkg, c) {
 				seenPkg[c] = struct{}{}
-				cfg, hints, _, _ := loadLakefile(ctx, c, "")
-				pkgs = append(pkgs, &pkgInfo{name: e.Name(), rootDir: c, baseDir: c, cfg: cfg, hints: hints, srcDirs: pkgSrcDirs(c, cfg, hints)})
+				cfg, hints, _, err := loadLakefile(ctx, c, "")
+				if err != nil {
+					return nil, err
+				}
+				pkgs = append(pkgs, &pkgInfo{name: e.Name(), rootDir: c, baseDir: c, cfg: cfg, hints: hints, srcDirs: pkgSrcDirs(cc, c, cfg, hints)})
 			}
 		}
 	}
-	protectMathlibFallback := func(p *pkgInfo) {
+	protectMathlibFallback := func(p *pkgInfo) error {
 		addRule(p, "Cache")
 		addRule(p, "Cache/")
 		for _, sd := range p.srcDirs {
-			enq(filepath.Join(sd, "Cache.lean"))
-			enqTree(sd, []string{"Cache"})
+			if err := enq(filepath.Join(sd, "Cache.lean")); err != nil {
+				return err
+			}
+			if err := enqTree(sd, []string{"Cache"}); err != nil {
+				return err
+			}
 		}
+		return nil
 	}
 	protectExeNS := func(p *pkgInfo, segs []string, stem string) ([]string, bool) {
 		nsSegs := segs
@@ -303,7 +407,9 @@ func collectCacheProtected(ctx context.Context, idx *projectIndex) map[string][]
 					stem := strings.Join(segs, "/")
 					if !strings.HasSuffix(spec, ".+") {
 						addRule(p, stem)
-						enq(filepath.Join(l.SrcDir, rel))
+						if err := enq(filepath.Join(l.SrcDir, rel)); err != nil {
+							return nil, err
+						}
 					}
 					if l.IsExe {
 						protectExeNS(p, segs, stem)
@@ -311,7 +417,9 @@ func collectCacheProtected(ctx context.Context, idx *projectIndex) map[string][]
 						if len(l.Globs) > 0 {
 							addRule(p, stem+"/")
 						}
-						enqTree(l.SrcDir, segs)
+						if err := enqTree(l.SrcDir, segs); err != nil {
+							return nil, err
+						}
 					}
 				}
 			}
@@ -319,17 +427,23 @@ func collectCacheProtected(ctx context.Context, idx *projectIndex) map[string][]
 		}
 		for _, ex := range p.hints.CacheExes {
 			searchDirs := p.srcDirs
-			if sd := resolvePkgHintSubDir(p.rootDir, p.cfg.PkgSrcDir, ex.SrcDir); sd != "" {
+			if sd := resolvePkgHintSubDir(cc, p.rootDir, p.cfg.PkgSrcDir, ex.SrcDir); sd != "" {
 				searchDirs = append([]string{sd}, searchDirs...)
 			}
 			if ex.Root == "" {
 				addRule(p, "cache")
 				addRule(p, "cache/")
 				for _, sd := range searchDirs {
-					enq(filepath.Join(sd, "cache.lean"))
-					enqTree(sd, []string{"cache"})
+					if err := enq(filepath.Join(sd, "cache.lean")); err != nil {
+						return nil, err
+					}
+					if err := enqTree(sd, []string{"cache"}); err != nil {
+						return nil, err
+					}
 				}
-				protectMathlibFallback(p)
+				if err := protectMathlibFallback(p); err != nil {
+					return nil, err
+				}
 				continue
 			}
 			rel, segs, ok := modRelPath(ex.Root)
@@ -339,39 +453,53 @@ func collectCacheProtected(ctx context.Context, idx *projectIndex) map[string][]
 			stem := strings.Join(segs, "/")
 			addRule(p, stem)
 			for _, sd := range searchDirs {
-				enq(filepath.Join(sd, rel))
+				if err := enq(filepath.Join(sd, rel)); err != nil {
+					return nil, err
+				}
 			}
 			if nsSegs, owned := protectExeNS(p, segs, stem); owned {
 				for _, sd := range searchDirs {
-					enqTree(sd, nsSegs)
+					if err := enqTree(sd, nsSegs); err != nil {
+						return nil, err
+					}
 				}
 			}
 		}
 		if isMathlibName(p.name) || isMathlibName(p.cfg.PkgName) {
-			protectMathlibFallback(p)
+			if err := protectMathlibFallback(p); err != nil {
+				return nil, err
+			}
 		}
 	}
-	for len(queue) > 0 && ctx.Err() == nil {
-		fp := queue[0]
-		queue = queue[1:]
-		data, err := os.ReadFile(fp)
-		if err != nil {
-			continue
+	pkgRes := newPkgModuleResolver(pkgs, cc, true)
+	readBuf := make([]byte, headerReadInitSize)
+	for head := 0; head < len(queue); head++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		if imps, err := scanModuleImports(data); err == nil {
-			for _, mod := range imps {
-				if dep, dp := resolvePkgModule(pkgs, mod, true); dep != nil {
-					if _, segs, ok := modRelPath(mod); ok {
-						addRule(dep, strings.Join(segs, "/"))
-					}
-					if dp != "" {
-						enq(dp)
+		fp := queue[head]
+		var imps []string
+		var err error
+		imps, readBuf, err = readModuleImports(fp, readBuf)
+		if err != nil {
+			return nil, err
+		}
+		for _, mod := range imps {
+			rel, segs, ok := modRelPath(mod)
+			if !ok {
+				continue
+			}
+			if dep, _, dp := pkgRes.resolve(mod, rel, segs); dep != nil {
+				addRule(dep, strings.Join(segs, "/"))
+				if dp != "" {
+					if err := enq(dp); err != nil {
+						return nil, err
 					}
 				}
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
 func otherLibOwns(cfg lakefile.Config, hintLibs []string, slash string) bool {
