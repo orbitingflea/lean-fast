@@ -1244,3 +1244,47 @@ func TestLinuxScopedCustomSliceAndUnit(t *testing.T) {
 		}
 	})
 }
+
+func TestCleanupAfterExitRetriesResetFailedOnKillInvoked(t *testing.T) {
+	runCase := func(t *testing.T, killInvoked bool) string {
+		t.Helper()
+		tmp := t.TempDir()
+		logFile, countFile, fakeCtl := filepath.Join(tmp, "ctl.log"), filepath.Join(tmp, "show.count"), filepath.Join(tmp, "systemctl")
+		makeExecutable(t, fakeCtl, fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+case "$*" in *" show "*)
+  n=0; [ -f %q ] && n=$(cat %q); n=$((n + 1)); printf '%%s' "$n" > %q
+  [ "$n" -eq 1 ] && printf 'LoadState=loaded\nActiveState=deactivating\nResult=signal\n' || printf 'LoadState=loaded\nActiveState=failed\nResult=signal\n'
+;; esac
+exit 0
+`, logFile, countFile, countFile, countFile))
+		unit := "lean-fast-exec-1-deadbeef.scope"
+		cgroupRoot := filepath.Join(tmp, "cg")
+		scopeDir := filepath.Join(cgroupRoot, "app.slice", unit)
+		if err := os.MkdirAll(scopeDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(scopeDir, "cgroup.kill"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r := &scopedRun{
+			p:       runParams{scopeUnit: unit, systemdCtlEnv: []string{"PATH=" + os.Getenv("PATH")}},
+			launch:  scopeLaunch{systemctlBin: fakeCtl},
+			tracker: &scopeTracker{cgroupRoot: cgroupRoot, unitName: unit, candidateDir: scopeDir},
+		}
+		r.cleanupAfterExit(context.Background(), scopeExit{killInvoked: killInvoked}, scopeExitState{
+			props: scopeProps{LoadState: "loaded", ActiveState: "active"}, propsValid: true,
+		})
+		data, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	if log := runCase(t, true); strings.Count(log, "reset-failed") != 2 {
+		t.Fatalf("killInvoked reset-failed count = %d, want 2:\n%s", strings.Count(log, "reset-failed"), log)
+	}
+	if log := runCase(t, false); strings.Count(log, "reset-failed") != 1 {
+		t.Fatalf("normal reset-failed count = %d, want 1:\n%s", strings.Count(log, "reset-failed"), log)
+	}
+}

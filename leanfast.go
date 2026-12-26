@@ -177,10 +177,14 @@ func acquireExecMemgate(ctx context.Context, cacheDir string, maxQueueWait time.
 			_ = excl.Release()
 		}
 	}
-	for {
+	for i := 0; ; i++ {
 		// 1.
+		rem := remaining()
+		if i > 0 && rem < 0 {
+			return "", nil, timedOut()
+		}
 		unit := memgate.NewUnitName()
-		claim, _, f := mg.ClaimUnit(ctx, unit, claimBytes, remaining(), name)
+		claim, _, f := mg.ClaimUnit(ctx, unit, claimBytes, rem, name)
 		if f != nil {
 			return "", nil, f
 		}
@@ -202,7 +206,7 @@ func acquireExecMemgate(ctx context.Context, cacheDir string, maxQueueWait time.
 			return "", nil, f
 		}
 		// 3.
-		rem := remaining()
+		rem = remaining()
 		if rem < 0 {
 			return "", nil, timedOut()
 		}

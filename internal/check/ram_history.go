@@ -140,32 +140,34 @@ func recordModuleRamEstimate(ctx context.Context, st *store.Store, key string, p
 	if st == nil || key == "" || peakMiB <= 0 || ctx.Err() != nil {
 		return false
 	}
-	next := peakMiB
-	if prev, ok := loadModuleRamEstimate(ctx, st, key); ok && prev > 0 {
-		if allowDecay {
-			next = nextRamEstimate(prev, peakMiB)
-		} else {
-			if peakMiB <= prev {
-				return false
+	updated, err := st.UpdateFileStamp(ctx, key, func(cur store.FileStamp, exists bool) (store.FileStamp, bool, error) {
+		next := peakMiB
+		if exists {
+			if prev, ok := decodeRamHistoryJSON(cur.ImportsJSON); ok && prev > 0 {
+				if allowDecay {
+					next = nextRamEstimate(prev, peakMiB)
+				} else {
+					if peakMiB <= prev {
+						return store.FileStamp{}, false, nil
+					}
+					next = peakMiB
+				}
 			}
-			next = peakMiB
 		}
-	}
-	raw, err := json.Marshal(ramHistoryPayload{
-		V:      ramHistoryStampVersion,
-		EstMiB: int64(next),
+		raw, err := json.Marshal(ramHistoryPayload{
+			V:      ramHistoryStampVersion,
+			EstMiB: int64(next),
+		})
+		if err != nil {
+			return store.FileStamp{}, false, err
+		}
+		return store.FileStamp{
+			Path:        key,
+			SizeBytes:   int64(next),
+			ImportsJSON: string(raw),
+		}, true, nil
 	})
-	if err != nil {
-		return false
-	}
-	if err := st.UpsertFileStamps(ctx, []store.FileStamp{{
-		Path:        key,
-		SizeBytes:   int64(next),
-		ImportsJSON: string(raw),
-	}}); err != nil {
-		return false
-	}
-	return true
+	return err == nil && updated
 }
 
 func decodeRamHistoryJSON(raw string) (abstract.MiB, bool) {

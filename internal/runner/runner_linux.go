@@ -128,7 +128,7 @@ func runScopedLinux(ctx context.Context, p runParams) abstract.ExecResult {
 	defer cancelCtl()
 	state := r.observeExit(ctlCtx, exit)
 
-	r.cleanupAfterExit(ctlCtx, exit.pid, state)
+	r.cleanupAfterExit(ctlCtx, exit, state)
 
 	return r.result(ctlCtx, exit, state, createWatch)
 }
@@ -583,7 +583,7 @@ func applyScopeProps(tracker *scopeTracker, props scopeProps) {
 	}
 }
 
-func (r *scopedRun) cleanupAfterExit(ctx context.Context, pid int, state scopeExitState) {
+func (r *scopedRun) cleanupAfterExit(ctx context.Context, exit scopeExit, state scopeExitState) {
 	systemctlBin, env, tracker, props := r.launch.systemctlBin, r.p.systemdCtlEnv, r.tracker, state.props
 	cgroupRoot := tracker.cgroupRoot
 	observedDir := tracker.dir()
@@ -606,11 +606,11 @@ func (r *scopedRun) cleanupAfterExit(ctx context.Context, pid int, state scopeEx
 	}
 	scopeAlreadyEnded := state.propsValid && props.isEnded()
 	if !killed && observedDir == "" && !scopeAlreadyEnded {
-		_ = killProcessGroup(pid)
+		_ = killProcessGroup(exit.pid)
 	}
 	_ = resetFailedScopeCmd(ctx, systemctlBin, env, tracker.unitName)
 
-	if state.oomKilled && props.isTransitioning() {
+	if (state.oomKilled || exit.killInvoked) && props.isTransitioning() {
 		for _, delay := range defaultOOMRetryDelays {
 			time.Sleep(delay)
 			cur, err := queryScopeProps(ctx, systemctlBin, env, tracker.unitName)

@@ -955,3 +955,64 @@ func TestLoadFileStampsByPrefixAndIndexPlan(t *testing.T) {
 		t.Fatalf("canceled err = %v, want context.Canceled", err)
 	}
 }
+
+func TestUpdateFileStampAtomicAcrossHandles(t *testing.T) {
+	ctx, dir := context.Background(), t.TempDir()
+	s1, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s1.Close() }()
+	s2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s2.Close() }()
+
+	const key = "ram_peak:atomic"
+	if err := s1.UpsertFileStamps(ctx, []FileStamp{{Path: key, SizeBytes: 200, ImportsJSON: `{"v":3,"est_mib":200}`}}); err != nil {
+		t.Fatal(err)
+	}
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	errCh := make(chan error, 2)
+	go func() {
+		updated, uerr := s1.UpdateFileStamp(ctx, key, func(cur FileStamp, exists bool) (FileStamp, bool, error) {
+			close(entered)
+			<-release
+			if !exists || cur.SizeBytes != 200 {
+				return FileStamp{}, false, fmt.Errorf("got exists=%v size=%d", exists, cur.SizeBytes)
+			}
+			return FileStamp{Path: key, SizeBytes: 800, ImportsJSON: `{"v":3,"est_mib":800}`}, true, nil
+		})
+		if uerr == nil && !updated {
+			uerr = errors.New("expected write")
+		}
+		errCh <- uerr
+	}()
+	<-entered
+	var observed int64
+	go func() {
+		updated, uerr := s2.UpdateFileStamp(ctx, key, func(cur FileStamp, exists bool) (FileStamp, bool, error) {
+			observed = cur.SizeBytes
+			if !exists || cur.SizeBytes >= 500 {
+				return FileStamp{}, false, nil
+			}
+			return FileStamp{Path: key, SizeBytes: 500, ImportsJSON: `{"v":3,"est_mib":500}`}, true, nil
+		})
+		if uerr == nil && updated {
+			uerr = errors.New("unexpected overwrite")
+		}
+		errCh <- uerr
+	}()
+	time.Sleep(30 * time.Millisecond)
+	close(release)
+	for range 2 {
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := s1.LoadFileStamps(ctx, []string{key}); err != nil || observed != 800 || got[key].SizeBytes != 800 {
+		t.Fatalf("observed=%d final=%+v err=%v, want 800", observed, got[key], err)
+	}
+}

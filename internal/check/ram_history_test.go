@@ -617,3 +617,43 @@ func TestEnforceBudgetStillRunsUnderCheckRamContention(t *testing.T) {
 		t.Fatalf("expected cached check under RAM contention to run EnforceBudget (EvictedUnder24h>0), got %+v", r2)
 	}
 }
+
+func TestRecordModuleRamEstimateConcurrentMonotonicPeak(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st1, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st1.Close() }()
+	st2, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st2.Close() }()
+
+	const key = "ram_peak:concurrent"
+	if !recordModuleRamEstimate(ctx, st1, key, 200, false) {
+		t.Fatal("seed failed")
+	}
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			st := st1
+			if idx%2 == 1 {
+				st = st2
+			}
+			peak := abstract.MiB(300 + idx*20)
+			if idx == 7 {
+				peak = 900
+			}
+			recordModuleRamEstimate(ctx, st, key, peak, false)
+		}(i)
+	}
+	wg.Wait()
+	if got, ok := loadModuleRamEstimate(ctx, st1, key); !ok || got != 900 {
+		t.Fatalf("final estimate = (%d, %v), want (900, true)", got, ok)
+	}
+}

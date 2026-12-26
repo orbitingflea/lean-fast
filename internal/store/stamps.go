@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -145,6 +146,18 @@ func (s *Store) LoadFileStampsByPrefix(ctx context.Context, dirPrefix string) (m
 	return out, nil
 }
 
+const upsertFileStampQuery = `
+INSERT INTO file_stamps (path, size_bytes, mtime_ns, ino, sha256, imports_json, updated_unix)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(path) DO UPDATE SET
+	size_bytes   = excluded.size_bytes,
+	mtime_ns     = excluded.mtime_ns,
+	ino          = excluded.ino,
+	sha256       = excluded.sha256,
+	imports_json = excluded.imports_json,
+	updated_unix = excluded.updated_unix
+`
+
 // UpsertFileStamps atomically inserts or replaces the provided file_stamps rows
 // inside a single IMMEDIATE transaction, setting updated_unix from the store clock.
 // Empty SHA256 slices are stored as empty BLOB values (NOT NULL).
@@ -175,17 +188,7 @@ func (s *Store) UpsertFileStamps(ctx context.Context, stamps []FileStamp) error 
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	stmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO file_stamps (path, size_bytes, mtime_ns, ino, sha256, imports_json, updated_unix)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(path) DO UPDATE SET
-			size_bytes   = excluded.size_bytes,
-			mtime_ns     = excluded.mtime_ns,
-			ino          = excluded.ino,
-			sha256       = excluded.sha256,
-			imports_json = excluded.imports_json,
-			updated_unix = excluded.updated_unix
-	`)
+	stmt, err := tx.PrepareContext(ctx, upsertFileStampQuery)
 	if err != nil {
 		return err
 	}
@@ -209,6 +212,70 @@ func (s *Store) UpsertFileStamps(ctx context.Context, stamps []FileStamp) error 
 		return err
 	}
 	return tx.Commit()
+}
+
+func (s *Store) UpdateFileStamp(ctx context.Context, path string, update func(cur FileStamp, exists bool) (FileStamp, bool, error)) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := validateKey(path); err != nil {
+		return false, err
+	}
+	if update == nil {
+		return false, fmt.Errorf("%w: update function must not be nil", ErrInvalidKey)
+	}
+	if err := s.rlockWrite(); err != nil {
+		return false, err
+	}
+	defer s.opMu.RUnlock()
+
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var cur FileStamp
+	var rawIno int64
+	exists := true
+	err = tx.QueryRowContext(ctx,
+		`SELECT path, size_bytes, mtime_ns, ino, sha256, imports_json, updated_unix FROM file_stamps WHERE path = ?`,
+		path,
+	).Scan(&cur.Path, &cur.SizeBytes, &cur.MtimeNS, &rawIno, &cur.SHA256, &cur.ImportsJSON, &cur.UpdatedUnix)
+	if errors.Is(err, sql.ErrNoRows) {
+		exists = false
+	} else if err != nil {
+		return false, err
+	} else {
+		cur.Ino = uint64(rawIno)
+	}
+
+	next, write, err := update(cur, exists)
+	if err != nil || !write {
+		return false, err
+	}
+	if next.Path == "" {
+		next.Path = path
+	} else if next.Path != path {
+		return false, fmt.Errorf("%w: file stamp path %q does not match %q", ErrInvalidKey, next.Path, path)
+	}
+	if next.SizeBytes < 0 {
+		return false, fmt.Errorf("%w: file stamp size %d must be non-negative", ErrInvalidPath, next.SizeBytes)
+	}
+	sha := next.SHA256
+	if sha == nil {
+		sha = []byte{}
+	}
+	if _, err := tx.ExecContext(
+		ctx, upsertFileStampQuery,
+		next.Path, next.SizeBytes, next.MtimeNS, int64(next.Ino), sha, next.ImportsJSON, s.now().Unix(),
+	); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 const oldestFileStampUnixQuery = `
