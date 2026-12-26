@@ -609,3 +609,155 @@ func TestWriteFramedAndFramedSHA256Parity(t *testing.T) {
 		t.Fatalf("FramedSHA256.SumHex() = %s, want %s", gotHex, wantHex)
 	}
 }
+
+func TestStrictHashFilesWithOptionsSerialVsParallelAndErrors(t *testing.T) {
+	resetStrictContentCacheForTest(t)
+
+	if got, err := StrictHashFilesWithOptions(nil, HashOptions{}); err != nil || got != nil {
+		t.Fatalf("empty StrictHashFilesWithOptions = (%v, %v), want (nil, nil)", got, err)
+	}
+	if got := strictHashWorkerCount(strictHashParallelThreshold - 1); got != 1 {
+		t.Fatalf("strictHashWorkerCount(%d) = %d, want 1", strictHashParallelThreshold-1, got)
+	}
+	if got, want := strictHashWorkerCount(strictHashParallelThreshold), min(runtime.NumCPU(), strictHashMaxWorkers); got != want {
+		t.Fatalf("strictHashWorkerCount(%d) = %d, want %d", strictHashParallelThreshold, got, want)
+	}
+
+	dir := t.TempDir()
+	const total = 64
+	files := make([]FileToHash, total)
+	want := make([]Hash256, total)
+	for i := 0; i < total; i++ {
+		p := filepath.Join(dir, "f"+strconv.Itoa(i)+".olean")
+		payload := bytes.Repeat([]byte{byte(i + 1), byte(i*7 + 3)}, 1024+i*17)
+		if err := os.WriteFile(p, payload, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		st, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[i] = FileToHash{Path: p, Info: st}
+		sum, err := StrictHashFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want[i] = sum
+	}
+
+	for _, count := range []int{1, 15, strictHashParallelThreshold - 1, strictHashParallelThreshold, total} {
+		resetStrictContentCacheForTest(t)
+		cache := newMemDigestCache()
+		gotCold, err := StrictHashFilesWithOptions(files[:count], HashOptions{Cache: cache})
+		if err != nil {
+			t.Fatalf("cold count=%d: %v", count, err)
+		}
+		for i := 0; i < count; i++ {
+			if gotCold[i] != want[i] {
+				t.Fatalf("cold count=%d idx=%d mismatch", count, i)
+			}
+		}
+		if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+			if cache.misses != count || cache.stores != count || cache.hits != 0 {
+				t.Fatalf("cold count=%d stats=(hits=%d misses=%d stores=%d), want (0,%d,%d)",
+					count, cache.hits, cache.misses, cache.stores, count, count)
+			}
+		}
+
+		// Warm persistent cache after clearing in-memory map.
+		strictContentMu.Lock()
+		strictContentCache = make(map[StrictFileStamp]Hash256, 1024)
+		strictContentMu.Unlock()
+		cache.hits, cache.misses, cache.stores = 0, 0, 0
+		gotWarm, err := StrictHashFilesWithOptions(files[:count], HashOptions{Cache: cache})
+		if err != nil {
+			t.Fatalf("warm count=%d: %v", count, err)
+		}
+		for i := 0; i < count; i++ {
+			if gotWarm[i] != want[i] {
+				t.Fatalf("warm count=%d idx=%d mismatch", count, i)
+			}
+		}
+		if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+			if cache.hits != count || cache.misses != 0 || cache.stores != 0 {
+				t.Fatalf("warm count=%d stats=(hits=%d misses=%d stores=%d), want (%d,0,0)",
+					count, cache.hits, cache.misses, cache.stores, count)
+			}
+		}
+
+		// Poison both caches and verify NoCache bypasses both and matches serial ground truth.
+		if stamp, ok := StrictStampFromStat(files[0].Info); ok {
+			poison := Hash256{0xde, 0xad, 0xbe, 0xef}
+			cache.StoreDigest(files[0].Path, stamp, poison)
+			strictContentMu.Lock()
+			strictContentCache[stamp] = poison
+			strictContentMu.Unlock()
+		}
+		cache.hits, cache.misses, cache.stores = 0, 0, 0
+		gotNoCache, err := StrictHashFilesWithOptions(files[:count], HashOptions{Cache: cache, NoCache: true})
+		if err != nil {
+			t.Fatalf("nocache count=%d: %v", count, err)
+		}
+		for i := 0; i < count; i++ {
+			if gotNoCache[i] != want[i] {
+				t.Fatalf("nocache count=%d idx=%d mismatch", count, i)
+			}
+		}
+		if cache.hits != 0 || cache.misses != 0 || cache.stores != 0 {
+			t.Fatalf("nocache count=%d touched cache: hits=%d misses=%d stores=%d",
+				count, cache.hits, cache.misses, cache.stores)
+		}
+	}
+
+	// Explicit serial (1 worker) vs parallel (8 workers) parity on the same uncached slice.
+	uncached := make([]int, total)
+	for i := range uncached {
+		uncached[i] = i
+	}
+	at := func(i int) (string, fs.FileInfo) { return files[i].Path, files[i].Info }
+	serialRes := make([]Hash256, total)
+	parallelRes := make([]Hash256, total)
+	if err := strictHashUncached(uncached, at, HashOptions{NoCache: true}, serialRes, 1); err != nil {
+		t.Fatalf("serial worker: %v", err)
+	}
+	if err := strictHashUncached(uncached, at, HashOptions{NoCache: true}, parallelRes, 8); err != nil {
+		t.Fatalf("parallel workers: %v", err)
+	}
+	for i := 0; i < total; i++ {
+		if serialRes[i] != parallelRes[i] || parallelRes[i] != want[i] {
+			t.Fatalf("serial vs parallel mismatch at idx=%d", i)
+		}
+	}
+
+	// First error in index order across both small (<32) and parallel (>=32) batches.
+	for _, tc := range []struct {
+		name      string
+		count     int
+		failIdxs  []int
+		firstFail int
+	}{
+		{"small_batch", 12, []int{3, 9}, 3},
+		{"parallel_batch", 48, []int{5, 19, 41}, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			batch := make([]FileToHash, tc.count)
+			copy(batch, files[:tc.count])
+			for _, idx := range tc.failIdxs {
+				batch[idx] = FileToHash{
+					Path: filepath.Join(dir, "missing-"+strconv.Itoa(idx)+".olean"),
+					Info: nil,
+				}
+			}
+			wantPath := batch[tc.firstFail].Path
+			for iter := 0; iter < 15; iter++ {
+				_, err := StrictHashFilesWithOptions(batch, HashOptions{NoCache: true})
+				if err == nil {
+					t.Fatalf("iter %d: expected error", iter)
+				}
+				if !strings.Contains(err.Error(), wantPath) {
+					t.Fatalf("iter %d: got err %q, want first failing index path %q", iter, err.Error(), wantPath)
+				}
+			}
+		})
+	}
+}

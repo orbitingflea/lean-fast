@@ -729,48 +729,22 @@ func (c *externalImportCache) locateModule(mod string) (locatedExternalModule, e
 	return locatedExternalModule{status: 0}, nil
 }
 
-func (c *externalImportCache) resolveLocatedModule(mod string, loc locatedExternalModule) (externalModuleRecord, error) {
-	if loc.status != 2 {
-		rec := externalModuleRecord{status: loc.status}
-		c.mods[mod] = rec
-		return rec, nil
-	}
-	hashOpts := c.hashOpts()
-	parts := make([]externalPartHash, 0, len(loc.parts))
-	for _, lp := range loc.parts {
-		sum, herr := fsutil.StrictHashFileWithOptions(lp.path, lp.info, hashOpts)
-		if herr != nil {
-			return externalModuleRecord{}, fmt.Errorf("strict hash %s: %w", lp.path, herr)
-		}
-		parts = append(parts, externalPartHash{suffix: lp.suffix, sum: sum})
-	}
-
+func (c *externalImportCache) decodeLocatedModuleImports(mod string, loc locatedExternalModule) ([]string, bool) {
 	imps, isOleanV2, oErr := readOleanImportsWithCache(loc.baseOlean, loc.baseInfo, c.oleanCache, c.noCache)
-	rec := externalModuleRecord{
-		status:    2,
-		searchDir: loc.searchDir,
-		parts:     parts,
-	}
 	switch {
 	case oErr == nil && isOleanV2:
-		rec.imports = imps
+		return imps, false
 	case oErr == nil && !isOleanV2:
-		// Synthetic non-olean stub (e.g. unit test placeholder): consult sibling `.lean`
-		// header if present, otherwise treat as a leaf hashed strictly by content.
 		if srcImps, ok := c.scanSiblingLeanImports(loc.searchDir, mod); ok {
-			rec.imports = srcImps
+			return srcImps, false
 		}
+		return nil, false
 	default:
-		// Real `olean` header that could not be decoded (corrupt or newer format):
-		// try sibling `.lean` source first, otherwise fail closed on that package dir.
 		if srcImps, ok := c.scanSiblingLeanImports(loc.searchDir, mod); ok {
-			rec.imports = srcImps
-		} else {
-			rec.fallbackFull = true
+			return srcImps, false
 		}
+		return nil, true
 	}
-	c.mods[mod] = rec
-	return rec, nil
 }
 
 func (c *externalImportCache) nativeLibHashes(searchDir string) ([]externalPartHash, error) {
@@ -815,21 +789,28 @@ func (c *externalImportCache) nativeLibHashes(searchDir string) ([]externalPartH
 		}
 		libs = append(libs, natFile{name: name, path: p, info: st})
 	}
-	if !c.noCache && c.digestCache != nil && len(libs) > 0 {
+	if len(libs) == 0 {
+		c.natLibs[searchDir] = nil
+		return nil, nil
+	}
+	if !c.noCache && c.digestCache != nil {
 		paths := make([]string, len(libs))
 		for i, lf := range libs {
 			paths[i] = lf.path
 		}
 		c.digestCache.PrefetchPaths(paths)
 	}
-	hashOpts := c.hashOpts()
-	var out []externalPartHash
-	for _, lf := range libs {
-		sum, hErr := fsutil.StrictHashFileWithOptions(lf.path, lf.info, hashOpts)
-		if hErr != nil {
-			return nil, hErr
-		}
-		out = append(out, externalPartHash{suffix: lf.name, sum: sum})
+	files := make([]fsutil.FileToHash, len(libs))
+	for i, lf := range libs {
+		files[i] = fsutil.FileToHash{Path: lf.path, Info: lf.info}
+	}
+	sums, err := fsutil.StrictHashFilesWithOptions(files, c.hashOpts())
+	if err != nil {
+		return nil, err
+	}
+	out := make([]externalPartHash, len(libs))
+	for i, lf := range libs {
+		out[i] = externalPartHash{suffix: lf.name, sum: sums[i]}
 	}
 	c.natLibs[searchDir] = out
 	return out, nil
@@ -945,42 +926,46 @@ func (c *externalImportCache) computeDigestUncached(
 
 	usedDirs := make(map[string]bool)
 	fallbackDirs := make(map[string]bool)
-	recordVisited := func(mod string, rec externalModuleRecord) {
-		visited[mod] = rec
-		if rec.status != 2 {
+	recordEdges := func(status uint8, searchDir string, imports []string, fallbackFull bool) {
+		if status != 2 {
 			return
 		}
-		usedDirs[rec.searchDir] = true
-		if rec.fallbackFull {
-			// Unknown transitive imports may span other package dirs; fail closed on all search dirs.
+		usedDirs[searchDir] = true
+		if fallbackFull {
 			for _, pd := range c.pkgDirs {
 				fallbackDirs[pd] = true
 			}
 		}
-		for _, imp := range rec.imports {
+		for _, imp := range imports {
 			enqueue(imp)
 		}
 	}
-	type pendingWaveMod struct {
-		mod string
-		loc locatedExternalModule
+	type pendingModule struct {
+		mod          string
+		loc          locatedExternalModule
+		imports      []string
+		fallbackFull bool
+		partStart    int
 	}
+	var pending []pendingModule
+	var filesToHash []fsutil.FileToHash
+	needPrefetch := !c.noCache && c.digestCache != nil
 	for len(queue) > 0 {
 		wave := queue
 		queue = nil
-		var pending []pendingWaveMod
+		var waveLocs []pendingModule
 		var prefetchPaths []string
-		needPrefetch := !c.noCache && c.digestCache != nil
 		for _, mod := range wave {
 			if rec, cached := c.mods[mod]; cached {
-				recordVisited(mod, rec)
+				visited[mod] = rec
+				recordEdges(rec.status, rec.searchDir, rec.imports, rec.fallbackFull)
 				continue
 			}
 			loc, err := c.locateModule(mod)
 			if err != nil {
 				return Hash256{}, false, err
 			}
-			pending = append(pending, pendingWaveMod{mod: mod, loc: loc})
+			waveLocs = append(waveLocs, pendingModule{mod: mod, loc: loc})
 			if needPrefetch && loc.status == 2 {
 				for _, lp := range loc.parts {
 					prefetchPaths = append(prefetchPaths, lp.path)
@@ -990,12 +975,40 @@ func (c *externalImportCache) computeDigestUncached(
 		if len(prefetchPaths) > 0 {
 			c.digestCache.PrefetchPaths(prefetchPaths)
 		}
-		for _, pm := range pending {
-			rec, err := c.resolveLocatedModule(pm.mod, pm.loc)
-			if err != nil {
-				return Hash256{}, false, err
+		for _, pm := range waveLocs {
+			if pm.loc.status == 2 {
+				pm.imports, pm.fallbackFull = c.decodeLocatedModuleImports(pm.mod, pm.loc)
+				pm.partStart = len(filesToHash)
+				for _, lp := range pm.loc.parts {
+					filesToHash = append(filesToHash, fsutil.FileToHash{Path: lp.path, Info: lp.info})
+				}
 			}
-			recordVisited(pm.mod, rec)
+			pending = append(pending, pm)
+			recordEdges(pm.loc.status, pm.loc.searchDir, pm.imports, pm.fallbackFull)
+		}
+	}
+
+	if len(pending) > 0 {
+		sums, err := fsutil.StrictHashFilesWithOptions(filesToHash, c.hashOpts())
+		if err != nil {
+			return Hash256{}, false, err
+		}
+		for _, pm := range pending {
+			rec := externalModuleRecord{
+				status:       pm.loc.status,
+				searchDir:    pm.loc.searchDir,
+				imports:      pm.imports,
+				fallbackFull: pm.fallbackFull,
+			}
+			if pm.loc.status == 2 {
+				parts := make([]externalPartHash, len(pm.loc.parts))
+				for i, lp := range pm.loc.parts {
+					parts[i] = externalPartHash{suffix: lp.suffix, sum: sums[pm.partStart+i]}
+				}
+				rec.parts = parts
+			}
+			c.mods[pm.mod] = rec
+			visited[pm.mod] = rec
 		}
 	}
 
