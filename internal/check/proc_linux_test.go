@@ -510,3 +510,33 @@ func TestProcLinuxLiveParityAndBadConditions(t *testing.T) {
 		t.Fatalf("vanished pid tree anon = %d, want 0", v)
 	}
 }
+
+func TestWaitWorkerAndSweepStopsWatchdogBeforeReap(t *testing.T) {
+	cmd := exec.Command("sh", "-c", "sleep 0.05")
+	configureChildProc(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid, monExited := cmd.Process.Pid, make(chan struct{})
+	var mu sync.Mutex
+	var reaped, sampledAfterReap, statExistedBeforeReap bool
+	mon := startMemWatchdog(pid, pid, 0, 2*time.Millisecond, func(p, _ int) int64 {
+		mu.Lock()
+		sampledAfterReap = sampledAfterReap || reaped
+		mu.Unlock()
+		v, _ := readProcStatusAnonBytes(p)
+		return v
+	}, killPGID, monExited)
+	waitWorkerAndSweep(cmd, pid, pid, func() {
+		_, err := os.Stat(fmt.Sprintf("/proc/%d/stat", pid))
+		statExistedBeforeReap = err == nil
+		close(monExited)
+		_, _ = mon.stop(false)
+		mu.Lock()
+		reaped = true
+		mu.Unlock()
+	})
+	if !statExistedBeforeReap || sampledAfterReap {
+		t.Fatalf("statExistedBeforeReap=%v sampledAfterReap=%v", statExistedBeforeReap, sampledAfterReap)
+	}
+}

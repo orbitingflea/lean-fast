@@ -441,6 +441,12 @@ func (p *checkProgress) merge(mods []abstract.ModuleResult, laterWave bool, prom
 	}
 }
 
+type pendingBaseline struct {
+	layout   *workspace.ProjectLayout
+	mods     map[string]workspace.PlannedModule
+	resolved map[string]workspace.ResolvedModuleArtifact
+}
+
 // rippleState tracks the targets of each reverse-dependency wave.
 type rippleState struct {
 	targets   []string
@@ -450,6 +456,56 @@ type rippleState struct {
 	// wavePromoted holds the modules the previous wave promoted into this one.
 	wavePromoted map[string]bool
 	revDeps      *workspace.WorkspaceReverseDeps
+	pending      map[string]*pendingBaseline
+}
+
+func (rip *rippleState) stageBaseline(plan *workspace.CheckPlan, okMods map[string]bool, resolved map[string]workspace.ResolvedModuleArtifact) {
+	if plan == nil || plan.Layout == nil || len(okMods) == 0 || len(resolved) == 0 {
+		return
+	}
+	if rip.pending == nil {
+		rip.pending = make(map[string]*pendingBaseline, 1)
+	}
+	key := string(plan.Layout.OverlayRoot)
+	pb := rip.pending[key]
+	if pb == nil {
+		pb = &pendingBaseline{
+			layout:   plan.Layout,
+			mods:     make(map[string]workspace.PlannedModule, len(okMods)),
+			resolved: make(map[string]workspace.ResolvedModuleArtifact, len(resolved)),
+		}
+		rip.pending[key] = pb
+	}
+	pb.layout = plan.Layout
+	for mod, art := range resolved {
+		pb.resolved[mod] = art
+	}
+	for _, lvl := range plan.Levels {
+		for _, pm := range lvl {
+			if okMods[pm.Module] {
+				pb.mods[pm.Module] = pm
+			}
+		}
+	}
+}
+
+func (rip *rippleState) commitBaselines() {
+	for _, pb := range rip.pending {
+		if len(pb.mods) == 0 {
+			continue
+		}
+		mods := make([]workspace.PlannedModule, 0, len(pb.mods))
+		okMods := make(map[string]bool, len(pb.mods))
+		for mod, pm := range pb.mods {
+			mods = append(mods, pm)
+			okMods[mod] = true
+		}
+		plan := &workspace.CheckPlan{
+			Layout: pb.layout,
+			Levels: [][]workspace.PlannedModule{mods},
+		}
+		rip.baselines.Update(pb.layout, plan, okMods, pb.resolved)
+	}
 }
 
 func (r *checkRun) execute(ctx context.Context) abstract.CheckResult {
@@ -478,6 +534,9 @@ func (r *checkRun) execute(ctx context.Context) abstract.CheckResult {
 		if !r.runWave(ctx, wave, &rip, &prog) {
 			break
 		}
+	}
+	if prog.allOK && prog.firstFailure == nil {
+		rip.commitBaselines()
 	}
 
 	if r.vin.exportOleanDir != "" && prog.allOK && prog.firstFailure == nil {
@@ -662,8 +721,8 @@ func (r *checkRun) executeWave(ctx context.Context, wave int, plan *workspace.Ch
 	if waveWrote {
 		prog.wroteCache = true
 	}
-	if !r.vin.isStdin && len(waveResolved) > 0 && len(okMods) > 0 {
-		rip.baselines.Update(plan.Layout, plan, okMods, waveResolved)
+	if !r.vin.isStdin && !r.req.SkipReverseDeps && len(waveResolved) > 0 && len(okMods) > 0 {
+		rip.stageBaseline(plan, okMods, waveResolved)
 	}
 	if r.vin.exportOleanDir != "" {
 		for mod, art := range waveResolved {
@@ -1347,6 +1406,7 @@ type workerAttempt struct {
 	capMiB abstract.MiB
 	// softKilled is true when a first run at a shrunk claim was killed for RAM.
 	softKilled bool
+	softCapMiB abstract.MiB
 }
 
 // runWorker runs the worker at the module's RAM claim. Historical peaks may
@@ -1369,11 +1429,8 @@ func (m *moduleJob) runWorker(ctx context.Context, spec workerRunSpec) (workerAt
 	}
 
 	att.softKilled = true
-	// runAttempt already released the shrunk RAM slot (or memgated claim
-	// and concurrency slot) before re-acquiring the fixed cap so two
-	// retrying checks can never deadlock, while the outer session lease
-	// remains held against exclusive Clean/Exec.
-	m.recordRamEstimate(ctx, bytesToMiB(first.PeakAnonBytes), false)
+	att.softCapMiB = claimMiB
+	m.recordRamEstimate(ctx, max(bytesToMiB(first.PeakAnonBytes), claimMiB), false)
 	if f := m.resetEmitDir(); f != nil {
 		return att, f
 	}
@@ -1462,9 +1519,11 @@ func (m *moduleJob) finishWorker(ctx context.Context, att workerAttempt) moduleO
 	if !outcome.Canceled {
 		switch {
 		case !outcome.KilledByRAM && !outcome.TimedOut && outcome.Err == nil && !outcome.InitRejected:
-			m.recordRamEstimate(ctx, peakMiB, true)
-		case outcome.KilledByRAM || att.softKilled:
-			m.recordRamEstimate(ctx, peakMiB, false)
+			m.recordRamEstimate(ctx, max(peakMiB, att.softCapMiB), true)
+		case outcome.KilledByRAM:
+			m.recordRamEstimate(ctx, max(peakMiB, att.capMiB), false)
+		case att.softKilled:
+			m.recordRamEstimate(ctx, max(peakMiB, att.softCapMiB), false)
 		}
 	}
 	elapsed := outcome.Elapsed
@@ -1592,23 +1651,29 @@ func (m *moduleJob) publishStagedCAS(
 	if err := os.MkdirAll(filepath.Dir(bundleDir), 0o700); err != nil {
 		return stagedArt, false, false, false
 	}
+	unlock, err := fsutil.AcquireDirLock(ctx, filepath.Dir(bundleDir))
+	if err != nil {
+		return stagedArt, false, false, false
+	}
+	defer unlock()
+
 	if err := os.Rename(m.stageRoot, bundleDir); err == nil {
 		reloc := relocateResolvedArtifact(m.stageLib, targetLib, stagedArt)
 		return reloc, true, m.w.registerCASBundle(ctx, m.casKey), true
 	}
-
-	// Destination already exists (concurrent check race or upgrade of a stale,
-	// incomplete, stubbed, or non-IR entry). Reuse a valid concurrent winner
-	// before merging our staged artifacts into place.
 	if existing, reg, ok := m.matchCAS(ctx, false); ok {
 		return existing, true, reg, false
 	}
-
-	if err := mergeStagedOverlay(m.stageLib, targetLib, m.pm.Module, checked.resp.OleanParts, checked.resp.IRParts); err == nil {
-		reloc := relocateResolvedArtifact(m.stageLib, targetLib, stagedArt)
-		return reloc, true, m.w.registerCASBundle(ctx, m.casKey), false
+	metaPath := workspace.ModuleMetaPath(m.targetOverlayLib, m.pm.Module)
+	if _, statErr := os.Lstat(metaPath); !errors.Is(statErr, os.ErrNotExist) {
+		return stagedArt, false, false, false
 	}
-	// If a concurrent eviction removed bundleDir during the probe, retry rename once.
+	trashDir := filepath.Join(m.w.cacheDir, store.ModulesDirName, fmt.Sprintf("tmp.stale.%d.%d", os.Getpid(), runScratchSeq.Add(1)))
+	if err := os.Rename(bundleDir, trashDir); err == nil {
+		defer func() { _ = os.RemoveAll(trashDir) }()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return stagedArt, false, false, false
+	}
 	if err := os.Rename(m.stageRoot, bundleDir); err == nil {
 		reloc := relocateResolvedArtifact(m.stageLib, targetLib, stagedArt)
 		return reloc, true, m.w.registerCASBundle(ctx, m.casKey), true

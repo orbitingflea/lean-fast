@@ -45,43 +45,6 @@ func relocateResolvedArtifact(oldLib, newLib string, art workspace.ResolvedModul
 	return out
 }
 
-// mergeStagedOverlay renames staged module artifacts into targetOverlayLib,
-// publishing the .fastmeta descriptor last so concurrent readers scanning
-// .fastmeta never observe partial or missing .olean/.ir files.
-func mergeStagedOverlay(stageLib, targetLib string, mod string, oleanParts, irParts []string) error {
-	base := workspace.ModuleArtifactBase(targetLib, mod)
-	if err := os.MkdirAll(filepath.Dir(base), 0o700); err != nil {
-		return err
-	}
-	moveOne := func(src string) error {
-		cleanSrc := filepath.Clean(strings.TrimSpace(src))
-		if cleanSrc == "" {
-			return nil
-		}
-		dst := relocateOverlayPath(stageLib, targetLib, cleanSrc)
-		if dst == cleanSrc {
-			return nil
-		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-			return err
-		}
-		return os.Rename(cleanSrc, dst)
-	}
-	for _, p := range oleanParts {
-		if err := moveOne(p); err != nil {
-			return err
-		}
-	}
-	for _, p := range irParts {
-		if err := moveOne(p); err != nil {
-			return err
-		}
-	}
-	stageMeta := workspace.ModuleMetaPath(workspace.OverlayLibDir(stageLib), mod)
-	targetMeta := workspace.ModuleMetaPath(workspace.OverlayLibDir(targetLib), mod)
-	return os.Rename(stageMeta, targetMeta)
-}
-
 func cleanupEmittedArtifacts(oleanParts, irParts []string) {
 	for _, p := range oleanParts {
 		if s := strings.TrimSpace(p); s != "" {

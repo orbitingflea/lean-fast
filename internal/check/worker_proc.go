@@ -155,6 +155,7 @@ type workerProc struct {
 
 	pid, pgid int
 	procDone  chan struct{} // closed once the worker and its group are reaped
+	monExited chan struct{}
 	mon       *memWatchdog
 
 	respR      *os.File
@@ -213,12 +214,15 @@ func startWorkerProc(ctx, runCtx context.Context, spec workerRunSpec, binPath st
 	p.pid = cmd.Process.Pid
 	p.pgid = p.pid
 	p.procDone = make(chan struct{})
+	p.monExited = make(chan struct{})
+	p.mon = startMemWatchdog(p.pid, p.pgid, spec.LimitAnonBytes, spec.SampleInterval, spec.MemSampleFn, killPGID, p.monExited)
 	go func() {
-		waitWorkerAndSweep(cmd, p.pid, p.pgid)
+		waitWorkerAndSweep(cmd, p.pid, p.pgid, func() {
+			close(p.monExited)
+			_, _ = p.mon.stop(false)
+		})
 		close(p.procDone)
 	}()
-
-	p.mon = startMemWatchdog(p.pid, p.pgid, spec.LimitAnonBytes, spec.SampleInterval, spec.MemSampleFn, killPGID, p.procDone)
 
 	p.stopCancelWatch = make(chan struct{})
 	p.cancelWatchDone = make(chan struct{})

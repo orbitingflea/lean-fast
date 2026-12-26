@@ -311,6 +311,55 @@ func TestCheckFastMetaOmitsUnusedUpstreamAxiomDigests(t *testing.T) {
 	}
 }
 
+func TestPublishStagedCASAtomicAndNonDestructive(t *testing.T) {
+	ctx, cacheDir, pm := context.Background(), t.TempDir(), workspace.PlannedModule{Module: "Demo.A"}
+	casKey := workspace.ComputeModuleCASKeyForModule(workspace.Hash256{}, "demo", pm, nil)
+	targetLib := workspace.ModuleCASOverlayLib(cacheDir, casKey)
+	targetOlean := workspace.ModuleArtifactBase(string(targetLib), pm.Module)
+	_ = os.MkdirAll(filepath.Dir(targetOlean), 0o700)
+	_ = os.WriteFile(targetOlean, []byte("old-stubbed"), 0o600)
+	oldChecked := checkedModule{pm: pm, resp: workerCheckResp{OleanExportHash: "exp-a", AxiomDigest: "ax-a", OleanParts: []string{targetOlean}}, hasStubbed: true}
+	if err := workspace.SaveFastModuleMeta(targetLib, oldChecked.fastModuleMeta(nil, nil)); err != nil {
+		t.Fatal(err)
+	}
+	makeStage := func(body string) (string, string, string, checkedModule) {
+		root := filepath.Join(cacheDir, store.ModulesDirName, fmt.Sprintf("tmp.test.%d", runScratchSeq.Add(1)))
+		lib := filepath.Join(root, "lib", "lean")
+		ol := workspace.ModuleArtifactBase(lib, pm.Module)
+		_ = os.MkdirAll(filepath.Dir(ol), 0o700)
+		_ = os.WriteFile(ol, []byte(body), 0o600)
+		return root, lib, ol, checkedModule{pm: pm, resp: workerCheckResp{OleanExportHash: "exp-a", AxiomDigest: "ax-a", OleanParts: []string{ol}}}
+	}
+
+	sr1, sl1, so1, cm1 := makeStage("new-unstubbed")
+	job := &moduleJob{w: &waveExecContext{cacheDir: cacheDir}, layout: &workspace.ProjectLayout{}, pm: &pm, needUnstubbed: true, casKey: casKey, stageRoot: sr1, stageLib: sl1, targetOverlayLib: targetLib}
+	if gotArt, pub, _, cons := job.publishStagedCAS(ctx, cm1, cm1.resolvedArtifact()); pub || cons || gotArt.BaseOleanPath != so1 {
+		t.Fatalf("expected non-destructive fallback over live stubbed bundle, got pub=%v cons=%v", pub, cons)
+	}
+	if raw, _ := os.ReadFile(targetOlean); string(raw) != "old-stubbed" {
+		t.Fatalf("live bundle modified: %q", raw)
+	}
+	if raw, _ := os.ReadFile(so1); string(raw) != "new-unstubbed" {
+		t.Fatalf("stageRoot damaged: %q", raw)
+	}
+	_ = os.RemoveAll(sr1)
+
+	staleExtra := targetOlean + ".server"
+	_ = os.WriteFile(staleExtra, []byte("stale"), 0o600)
+	_ = os.Remove(workspace.ModuleMetaPath(targetLib, pm.Module))
+	sr2, sl2, _, cm2 := makeStage("new-clean")
+	job.stageRoot, job.stageLib = sr2, sl2
+	if _, pub, _, cons := job.publishStagedCAS(ctx, cm2, cm2.resolvedArtifact()); !pub || !cons {
+		t.Fatalf("expected atomic swap of broken bundle, got pub=%v cons=%v", pub, cons)
+	}
+	if raw, _ := os.ReadFile(targetOlean); string(raw) != "new-clean" {
+		t.Fatalf("replaced olean = %q, want new-clean", raw)
+	}
+	if _, err := os.Stat(staleExtra); !os.IsNotExist(err) {
+		t.Fatalf("expected stale companion removed, err=%v", err)
+	}
+}
+
 func BenchmarkCheckWarmAllDeepGraph(b *testing.B) {
 	setupChain := func(b *testing.B, count int) (string, string, []string, string, int64) {
 		b.Helper()

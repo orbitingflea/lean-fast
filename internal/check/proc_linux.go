@@ -48,18 +48,18 @@ func killPGID(pgid, pid int) error {
 // waitWorkerAndSweep waits for the worker leader (cmd) to exit and ensures any
 // surviving grandchildren remaining in its process group (-pgid) are killed.
 // Using waitid(P_PID, pid, ..., WEXITED|WNOWAIT) holds the leader as an
-// unreaped zombie until the -pgid SIGKILL completes, eliminating both PID/PGID
-// reuse hazards and cmd.Wait pipe-drain hangs from leaked descendants holding
-// inherited stdout/stderr descriptors.
-func waitWorkerAndSweep(cmd *exec.Cmd, pid, pgid int) {
+// unreaped zombie until the -pgid SIGKILL and beforeReap callback complete,
+// eliminating PID/PGID reuse hazards, post-reap watchdog races, and cmd.Wait
+// pipe-drain hangs from leaked descendants holding inherited descriptors.
+func waitWorkerAndSweep(cmd *exec.Cmd, pid, pgid int, beforeReap func()) {
 	if cmd == nil {
 		return
 	}
+	waited := false
 	if pid > 0 && pgid > 0 && pgid != syscall.Getpgrp() {
 		const pPID = 1
 		var siginfo [16]uint64 // 128 bytes: sizeof(siginfo_t) on Linux.
 		flags := uintptr(syscall.WEXITED | syscall.WNOWAIT)
-		waited := false
 		for {
 			_, _, errno := syscall.Syscall6(
 				syscall.SYS_WAITID,
@@ -78,9 +78,15 @@ func waitWorkerAndSweep(cmd *exec.Cmd, pid, pgid int) {
 		}
 		if waited {
 			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			if beforeReap != nil {
+				beforeReap()
+			}
 		}
 	}
 	_ = cmd.Wait()
+	if !waited && beforeReap != nil {
+		beforeReap()
+	}
 }
 
 func killProcessTree(rootPID int) error {
