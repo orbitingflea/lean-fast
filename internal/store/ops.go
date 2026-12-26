@@ -524,8 +524,9 @@ type deadWorktreePlan struct {
 // SweepDeadWorktrees removes tracked worktree entries and cache directories
 // whose worktree_path no longer exists on disk, plus stale orphaned temp
 // entries (tmp.* / run.*) under cacheDir, modulesDir, and worktreesDir whose
-// newest mtime is at least orphanTempGrace old. When dryRun is true, zero disk
-// or database mutations occur.
+// newest mtime is at least orphanTempGrace old, keeping entries owned by a live
+// PID for up to max(24h, orphanTempGrace). When dryRun is true, zero disk or
+// database mutations occur.
 func (s *Store) SweepDeadWorktrees(ctx context.Context, dryRun bool) (filesRemoved int, reclaimedBytes int64, err error) {
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
@@ -718,7 +719,7 @@ func collectOrphanTemps(dir string, keep map[string]struct{}, seen map[string]st
 				continue
 			}
 			if age < max(orphanLivePIDMaxAge, grace) {
-				if pid, ok := parseTempOwnerPID(name); ok && isSameUserProcessAlive(pid) {
+				if pid, ok := parseTempOwnerPID(name); ok && isProcessAlive(pid) {
 					continue
 				}
 			}

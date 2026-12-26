@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"path/filepath"
 	"strings"
 )
@@ -109,10 +110,15 @@ func dirPrefixBounds(dirPrefix string) (lo, hi string) {
 	return lo, hi
 }
 
+const loadFileStampsByPrefixQuery = `
+SELECT path, size_bytes, mtime_ns, ino, sha256, imports_json, updated_unix
+FROM file_stamps
+WHERE path >= ? AND path < ?
+`
+
 // LoadFileStampsByPrefix returns all cached file_stamps rows strictly under
-// dirPrefix inside a single read-only SQLite snapshot transaction using a
-// primary-key range scan (path >= ? AND path < ?). Safe on both read-write
-// (Open) and read-only (OpenReadOnly) stores.
+// dirPrefix using a primary-key range scan (path >= ? AND path < ?). Safe on
+// both read-write (Open) and read-only (OpenReadOnly) stores.
 func (s *Store) LoadFileStampsByPrefix(ctx context.Context, dirPrefix string) (map[string]FileStamp, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -126,12 +132,7 @@ func (s *Store) LoadFileStampsByPrefix(ctx context.Context, dirPrefix string) (m
 	defer s.opMu.RUnlock()
 
 	lo, hi := dirPrefixBounds(dirPrefix)
-	rows, err := s.readDB.QueryContext(ctx,
-		`SELECT path, size_bytes, mtime_ns, ino, sha256, imports_json, updated_unix
-		 FROM file_stamps
-		 WHERE path >= ? AND path < ?`,
-		lo, hi,
-	)
+	rows, err := s.readDB.QueryContext(ctx, loadFileStampsByPrefixQuery, lo, hi)
 	if err != nil {
 		return nil, err
 	}
@@ -210,10 +211,17 @@ func (s *Store) UpsertFileStamps(ctx context.Context, stamps []FileStamp) error 
 	return tx.Commit()
 }
 
+const oldestFileStampUnixQuery = `
+SELECT updated_unix FROM file_stamps
+ORDER BY updated_unix ASC, path ASC
+LIMIT 1
+`
+
 const pruneFileStampsQuery = `
 DELETE FROM file_stamps
 WHERE path IN (
 	SELECT path FROM file_stamps
+	WHERE updated_unix <= ?
 	ORDER BY updated_unix ASC, path ASC
 	LIMIT ?
 )
@@ -249,7 +257,7 @@ func (s *Store) PruneFileStamps(ctx context.Context, maxRows int) (int, error) {
 		return 0, nil
 	}
 
-	res, err := tx.ExecContext(ctx, pruneFileStampsQuery, excess)
+	res, err := tx.ExecContext(ctx, pruneFileStampsQuery, math.MaxInt64, excess)
 	if err != nil {
 		return 0, err
 	}

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,14 +64,18 @@ const (
 // -wal, -shm, and <cacheDir>/modules/, deduplicated by inode). Live worktree
 // scratch overlays under <cacheDir>/worktrees/ sit outside the LRU budget; dead
 // worktrees and stale orphaned temp entries (age >= orphanTempGrace relative to
-// now) are swept first.
+// now, keeping entries owned by a live PID for up to max(24h, orphanTempGrace))
+// are swept first.
 //
 // When maxDiskBytes <= 0 the cache is unlimited and EnforceBudget returns a
 // no-op report without evicting entries or running an idle timer. Otherwise it
-// reclaims existing SQLite freelist/WAL slack before evicting the globally
-// oldest last_used_unix entries across BOTH modules and proofs (tie-breaking by
-// created_unix, key, kind) until live allocated disk bytes fall to <= maxDiskBytes
-// (or no entries remain). Freed SQLite pages are reclaimed in bounded
+// reclaims existing SQLite freelist/WAL slack before evicting globally oldest
+// entries across modules, proofs (ordered by last_used_unix, created_unix, key,
+// kind), and file_stamps (ordered by updated_unix, path; evicted whenever a
+// stamp is as old as or older than the oldest module or proof, or no modules or
+// proofs remain) until live allocated disk bytes fall to <= maxDiskBytes (or no
+// entries remain). EvictionReport and eviction_counters track evicted modules
+// and proofs. Freed SQLite pages are reclaimed in bounded
 // PRAGMA incremental_vacuum(N) batches plus PRAGMA wal_checkpoint(TRUNCATE).
 func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.Time) (EvictionReport, error) {
 	if err := ctx.Err(); err != nil {
@@ -128,6 +133,7 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 		pendingDeletes int
 		modulesDirty   bool
 		modulesFreed   int64
+		lastFreelist   int64
 		estimatedBytes = curBytes
 		loopErr        error
 	)
@@ -140,6 +146,7 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 		report.VacuumPagesReclaimed += reclaimed
 		pendingDeletes = 0
 		modulesFreed = 0
+		lastFreelist = 0
 		if modulesDirty {
 			nextDB, nextMod, merr := s.measureLiveDiskSplit()
 			if merr != nil {
@@ -166,14 +173,14 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 			break
 		}
 
-		targetFree := max(estimatedBytes-maxDiskBytes, 1)
+		targetFree := max(min(estimatedBytes, curBytes-modulesFreed-lastFreelist)-maxDiskBytes, 1)
 		freelistStop := curBytes - modulesFreed - maxDiskBytes
-		batch, serr := s.evictCandidatesBatchTx(ctx, nowUnix, evictTxBatchLimit, targetFree, pageSize, freelistStop)
+		batch, serr := s.evictCandidatesBatchTx(ctx, nowUnix, evictTxBatchLimit, fileStampEvictBatchLimit, targetFree, pageSize, freelistStop)
 		if serr != nil {
 			loopErr = serr
 			break
 		}
-		if batch.evictedCount == 0 {
+		if batch.evictedCount == 0 && batch.evictedStamps == 0 {
 			break
 		}
 
@@ -181,7 +188,7 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 		report.EvictedModules += batch.evictedModules
 		report.EvictedProofs += batch.evictedProofs
 		report.EvictedUnder24h += batch.evictedUnder24h
-		pendingDeletes += batch.evictedCount
+		pendingDeletes += batch.evictedCount + batch.evictedStamps
 		estimatedBytes -= batch.estimatedFreed
 
 		for _, st := range batch.staged {
@@ -197,10 +204,11 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 			break
 		}
 
+		lastFreelist = s.freelistBytes(ctx, pageSize)
 		// Always checkpoint WAL in flushAndMeasure before re-measuring live disk
 		// so WAL frames from DELETE cannot mask freed disk space.
 		if estimatedBytes <= maxDiskBytes ||
-			curBytes-modulesFreed-s.freelistBytes(ctx, pageSize) <= maxDiskBytes ||
+			curBytes-modulesFreed-lastFreelist <= maxDiskBytes ||
 			pendingDeletes >= evictionFlushBatchLimit {
 			if ferr := flushAndMeasure(); ferr != nil {
 				loopErr = ferr
@@ -212,29 +220,6 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 	if loopErr == nil && curBytes > maxDiskBytes && pendingDeletes > 0 {
 		if ferr := flushAndMeasure(); ferr != nil {
 			loopErr = ferr
-		}
-	}
-
-	if loopErr == nil && curBytes > maxDiskBytes {
-		stampTarget := maxDiskBytes / 2
-		for curBytes > stampTarget {
-			if cerr := ctx.Err(); cerr != nil {
-				loopErr = cerr
-				break
-			}
-			deleted, derr := s.evictFileStampsBatch(ctx, fileStampEvictBatchLimit)
-			if derr != nil {
-				loopErr = derr
-				break
-			}
-			if deleted == 0 {
-				break
-			}
-			pendingDeletes += deleted
-			if ferr := flushAndMeasure(); ferr != nil {
-				loopErr = ferr
-				break
-			}
 		}
 	}
 
@@ -305,6 +290,7 @@ type evictedBatch struct {
 	evictedCount    int
 	evictedModules  int
 	evictedProofs   int
+	evictedStamps   int
 	evictedUnder24h int
 	estimatedFreed  int64
 	modulesFreed    int64
@@ -314,9 +300,9 @@ type evictedBatch struct {
 }
 
 // evictOldestCandidateTx selects and evicts the single globally oldest LRU
-// candidate inside an IMMEDIATE transaction.
+// module or proof candidate inside an IMMEDIATE transaction.
 func (s *Store) evictOldestCandidateTx(ctx context.Context, nowUnix int64) (evictedStep, bool, error) {
-	batch, err := s.evictCandidatesBatchTx(ctx, nowUnix, 1, 1, 0, 0)
+	batch, err := s.evictCandidatesBatchTx(ctx, nowUnix, 1, 0, 1, 0, 0)
 	if err != nil || batch.evictedCount == 0 {
 		return evictedStep{}, false, err
 	}
@@ -333,17 +319,41 @@ func (s *Store) evictOldestCandidateTx(ctx context.Context, nowUnix int64) (evic
 	return step, true, nil
 }
 
-// evictCandidatesBatchTx selects up to limit globally oldest LRU candidates,
-// checks overlapping module refs sequentially against the live transaction
-// state, stages unshared module directories to tmp.del.*, deletes rows, and
-// updates eviction_counters once inside a single IMMEDIATE transaction. On any
-// error or rollback, every staged rename in the batch is restored in reverse.
-func (s *Store) evictCandidatesBatchTx(ctx context.Context, nowUnix int64, limit int, targetFreeBytes, pageSize, freelistStopBytes int64) (evictedBatch, error) {
+// evictCandidatesBatchTx selects up to limit globally oldest LRU module/proof
+// candidates (interleaving up to stampLimit older file_stamps rows when
+// stampLimit > 0), checks overlapping module refs sequentially against the live
+// transaction state, stages unshared module directories to tmp.del.*, deletes
+// rows, and updates eviction_counters once inside a single IMMEDIATE
+// transaction. On any error or rollback, every staged rename in the batch is
+// restored in reverse.
+func (s *Store) evictCandidatesBatchTx(ctx context.Context, nowUnix int64, limit, stampLimit int, targetFreeBytes, pageSize, freelistStopBytes int64) (evictedBatch, error) {
 	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
 		return evictedBatch{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	var (
+		oldestStampUnix int64
+		hasStamp        bool
+	)
+	refreshOldestStamp := func() error {
+		hasStamp = false
+		if stampLimit <= 0 {
+			return nil
+		}
+		if err := tx.QueryRowContext(ctx, oldestFileStampUnixQuery).Scan(&oldestStampUnix); err == nil {
+			hasStamp = true
+			return nil
+		} else if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		} else {
+			return err
+		}
+	}
+	if err := refreshOldestStamp(); err != nil {
+		return evictedBatch{}, err
+	}
 
 	rows, err := tx.QueryContext(ctx, oldestCandidatesQuery, limit)
 	if err != nil {
@@ -368,7 +378,21 @@ func (s *Store) evictCandidatesBatchTx(ctx context.Context, nowUnix int64, limit
 		return evictedBatch{}, err
 	}
 	if len(cands) == 0 {
-		return evictedBatch{}, nil
+		if !hasStamp {
+			return evictedBatch{}, nil
+		}
+		res, derr := tx.ExecContext(ctx, pruneFileStampsQuery, int64(math.MaxInt64), stampLimit)
+		if derr != nil {
+			return evictedBatch{}, derr
+		}
+		n, rerr := res.RowsAffected()
+		if rerr != nil {
+			return evictedBatch{}, rerr
+		}
+		if err := tx.Commit(); err != nil {
+			return evictedBatch{}, err
+		}
+		return evictedBatch{evictedStamps: int(n)}, nil
 	}
 
 	var (
@@ -389,6 +413,37 @@ func (s *Store) evictCandidatesBatchTx(ctx context.Context, nowUnix int64, limit
 		if cerr := ctx.Err(); cerr != nil {
 			restoreStaged()
 			return evictedBatch{}, cerr
+		}
+
+		if hasStamp && cand.lastUsedUnix >= oldestStampUnix {
+			stampRemaining := stampLimit - batch.evictedStamps
+			if stampRemaining <= 0 {
+				break
+			}
+			res, derr := tx.ExecContext(ctx, pruneFileStampsQuery, cand.lastUsedUnix, stampRemaining)
+			if derr != nil {
+				restoreStaged()
+				return evictedBatch{}, derr
+			}
+			n, rerr := res.RowsAffected()
+			if rerr != nil {
+				restoreStaged()
+				return evictedBatch{}, rerr
+			}
+			batch.evictedStamps += int(n)
+			if int(n) >= stampRemaining {
+				break
+			}
+			if rerr := refreshOldestStamp(); rerr != nil {
+				restoreStaged()
+				return evictedBatch{}, rerr
+			}
+			if pageSize > 0 && freelistStopBytes > 0 {
+				flBytes = txFreelistBytes(ctx, tx, pageSize)
+				if flBytes+batch.modulesFreed >= freelistStopBytes {
+					break
+				}
+			}
 		}
 
 		age := nowUnix - cand.lastUsedUnix
@@ -479,14 +534,19 @@ func (s *Store) evictCandidatesBatchTx(ctx context.Context, nowUnix int64, limit
 		}
 	}
 
-	if _, cerr := tx.ExecContext(ctx, `
-		UPDATE eviction_counters
-		SET evicted_total = evicted_total + ?,
-		    evicted_under_24h = evicted_under_24h + ?
-		WHERE id = 1
-	`, batch.evictedCount, batch.evictedUnder24h); cerr != nil {
-		restoreStaged()
-		return evictedBatch{}, cerr
+	if batch.evictedCount == 0 && batch.evictedStamps == 0 {
+		return evictedBatch{}, nil
+	}
+	if batch.evictedCount > 0 {
+		if _, cerr := tx.ExecContext(ctx, `
+			UPDATE eviction_counters
+			SET evicted_total = evicted_total + ?,
+			    evicted_under_24h = evicted_under_24h + ?
+			WHERE id = 1
+		`, batch.evictedCount, batch.evictedUnder24h); cerr != nil {
+			restoreStaged()
+			return evictedBatch{}, cerr
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		restoreStaged()
@@ -524,25 +584,6 @@ LIMIT 1
 `
 
 var oldestCandidatesQuery = strings.ReplaceAll(oldestCandidateQuery, "LIMIT 1", "LIMIT ?1")
-
-func (s *Store) evictFileStampsBatch(ctx context.Context, limit int) (int, error) {
-	res, err := s.writeDB.ExecContext(ctx, `
-		DELETE FROM file_stamps
-		WHERE path IN (
-			SELECT path FROM file_stamps
-			ORDER BY updated_unix ASC, path ASC
-			LIMIT ?
-		)
-	`, limit)
-	if err != nil {
-		return 0, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	return int(n), nil
-}
 
 // reclaimFreelistAndWAL runs bounded PRAGMA incremental_vacuum(N) batches until
 // all reclaimable freelist pages are released, then checkpoints and truncates WAL.
