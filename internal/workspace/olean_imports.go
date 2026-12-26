@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/orbitingflea/lean-fast/internal/fsutil"
 	"github.com/orbitingflea/lean-fast/internal/leanlex"
@@ -538,7 +539,23 @@ type externalModuleRecord struct {
 	searchDir    string
 	parts        []externalPartHash
 	imports      []string
+	maxMTime     time.Time
 	fallbackFull bool
+}
+
+type externalNatLibsRecord struct {
+	parts    []externalPartHash
+	maxMTime time.Time
+}
+
+type externalFullTreeRecord struct {
+	sum      Hash256
+	maxMTime time.Time
+}
+
+type externalDigestResult struct {
+	sum      Hash256
+	maxMTime time.Time
 }
 
 type externalImportCache struct {
@@ -548,9 +565,9 @@ type externalImportCache struct {
 	oleanCache    OleanImportsCache
 	noCache       bool
 	mods          map[string]externalModuleRecord
-	natLibs       map[string][]externalPartHash
-	fullTree      map[string]Hash256
-	digestBySeeds map[Hash256]Hash256
+	natLibs       map[string]externalNatLibsRecord
+	fullTree      map[string]externalFullTreeRecord
+	digestBySeeds map[Hash256]externalDigestResult
 }
 
 func newExternalImportCache(
@@ -581,9 +598,9 @@ func newExternalImportCache(
 		oleanCache:    oleanCache,
 		noCache:       noCache,
 		mods:          make(map[string]externalModuleRecord),
-		natLibs:       make(map[string][]externalPartHash),
-		fullTree:      make(map[string]Hash256),
-		digestBySeeds: make(map[Hash256]Hash256),
+		natLibs:       make(map[string]externalNatLibsRecord),
+		fullTree:      make(map[string]externalFullTreeRecord),
+		digestBySeeds: make(map[Hash256]externalDigestResult),
 	}
 }
 
@@ -740,29 +757,27 @@ func (c *externalImportCache) decodeLocatedModuleImports(mod string, loc located
 		}
 		return nil, false
 	default:
-		if srcImps, ok := c.scanSiblingLeanImports(loc.searchDir, mod); ok {
-			return srcImps, false
-		}
-		return nil, true
+		srcImps, _ := c.scanSiblingLeanImports(loc.searchDir, mod)
+		return srcImps, true
 	}
 }
 
-func (c *externalImportCache) nativeLibHashes(searchDir string) ([]externalPartHash, error) {
+func (c *externalImportCache) nativeLibHashes(searchDir string) ([]externalPartHash, time.Time, error) {
 	if cached, ok := c.natLibs[searchDir]; ok {
-		return cached, nil
+		return cached.parts, cached.maxMTime, nil
 	}
 	parentLib := filepath.Dir(searchDir)
 	if filepath.Base(searchDir) != "lean" || filepath.Base(parentLib) != "lib" {
-		c.natLibs[searchDir] = nil
-		return nil, nil
+		c.natLibs[searchDir] = externalNatLibsRecord{}
+		return nil, time.Time{}, nil
 	}
 	ents, err := os.ReadDir(parentLib)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			c.natLibs[searchDir] = nil
-			return nil, nil
+			c.natLibs[searchDir] = externalNatLibsRecord{}
+			return nil, time.Time{}, nil
 		}
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	sort.Slice(ents, func(i, j int) bool { return ents[i].Name() < ents[j].Name() })
 	type natFile struct {
@@ -771,6 +786,7 @@ func (c *externalImportCache) nativeLibHashes(searchDir string) ([]externalPartH
 		info os.FileInfo
 	}
 	var libs []natFile
+	var maxMTime time.Time
 	for _, ent := range ents {
 		if ent.IsDir() {
 			continue
@@ -782,16 +798,19 @@ func (c *externalImportCache) nativeLibHashes(searchDir string) ([]externalPartH
 		p := filepath.Join(parentLib, name)
 		st, sErr := os.Stat(p)
 		if sErr != nil {
-			return nil, sErr
+			return nil, time.Time{}, sErr
 		}
 		if st.IsDir() {
 			continue
 		}
+		if st.ModTime().After(maxMTime) {
+			maxMTime = st.ModTime()
+		}
 		libs = append(libs, natFile{name: name, path: p, info: st})
 	}
 	if len(libs) == 0 {
-		c.natLibs[searchDir] = nil
-		return nil, nil
+		c.natLibs[searchDir] = externalNatLibsRecord{}
+		return nil, time.Time{}, nil
 	}
 	if !c.noCache && c.digestCache != nil {
 		paths := make([]string, len(libs))
@@ -806,26 +825,26 @@ func (c *externalImportCache) nativeLibHashes(searchDir string) ([]externalPartH
 	}
 	sums, err := fsutil.StrictHashFilesWithOptions(files, c.hashOpts())
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	out := make([]externalPartHash, len(libs))
 	for i, lf := range libs {
 		out[i] = externalPartHash{suffix: lf.name, sum: sums[i]}
 	}
-	c.natLibs[searchDir] = out
-	return out, nil
+	c.natLibs[searchDir] = externalNatLibsRecord{parts: out, maxMTime: maxMTime}
+	return out, maxMTime, nil
 }
 
-func (c *externalImportCache) fallbackDirTreeHash(searchDir string) (Hash256, error) {
-	if sum, ok := c.fullTree[searchDir]; ok {
-		return sum, nil
+func (c *externalImportCache) fallbackDirTreeHash(searchDir string) (Hash256, time.Time, error) {
+	if cached, ok := c.fullTree[searchDir]; ok {
+		return cached.sum, cached.maxMTime, nil
 	}
-	sum, err := computePkgSearchTreeHashWithOptions(searchDir, c.hashOpts())
+	sum, maxMTime, err := computePkgSearchTreeHashAndMTime(searchDir, c.hashOpts())
 	if err != nil {
-		return Hash256{}, err
+		return Hash256{}, time.Time{}, err
 	}
-	c.fullTree[searchDir] = sum
-	return sum, nil
+	c.fullTree[searchDir] = externalFullTreeRecord{sum: sum, maxMTime: maxMTime}
+	return sum, maxMTime, nil
 }
 
 func (c *externalImportCache) seedCacheKey(tc Toolchain, seeds []string, localMods map[string]bool) (Hash256, bool) {
@@ -880,28 +899,33 @@ func (c *externalImportCache) hasLocalCollision(localMods map[string]bool) bool 
 // excluding any module listed in localMods (which are hashed via their local export digests).
 // Identical unrestricted closures are memoized within a single PlanCheck call.
 func (c *externalImportCache) computeDigest(tc Toolchain, seedModules []string, localMods map[string]bool) (Hash256, error) {
+	sum, _, err := c.computeDigestWithMTime(tc, seedModules, localMods)
+	return sum, err
+}
+
+func (c *externalImportCache) computeDigestWithMTime(tc Toolchain, seedModules []string, localMods map[string]bool) (Hash256, time.Time, error) {
 	cacheKey, cacheable := c.seedCacheKey(tc, seedModules, localMods)
 	if cacheable {
-		if sum, hit := c.digestBySeeds[cacheKey]; hit && !c.hasLocalCollision(localMods) {
-			return sum, nil
+		if res, hit := c.digestBySeeds[cacheKey]; hit && !c.hasLocalCollision(localMods) {
+			return res.sum, res.maxMTime, nil
 		}
 	}
 	extDigestComputeCounter.Add(1)
-	out, stoppedByLocal, err := c.computeDigestUncached(tc, seedModules, localMods)
+	out, maxMTime, stoppedByLocal, err := c.computeDigestUncached(tc, seedModules, localMods)
 	if err != nil {
-		return Hash256{}, err
+		return Hash256{}, time.Time{}, err
 	}
 	if cacheable && !stoppedByLocal {
-		c.digestBySeeds[cacheKey] = out
+		c.digestBySeeds[cacheKey] = externalDigestResult{sum: out, maxMTime: maxMTime}
 	}
-	return out, nil
+	return out, maxMTime, nil
 }
 
 func (c *externalImportCache) computeDigestUncached(
 	tc Toolchain,
 	seedModules []string,
 	localMods map[string]bool,
-) (Hash256, bool, error) {
+) (Hash256, time.Time, bool, error) {
 	visited := make(map[string]externalModuleRecord)
 	queue := make([]string, 0, len(seedModules))
 	queued := make(map[string]bool, len(seedModules))
@@ -963,7 +987,7 @@ func (c *externalImportCache) computeDigestUncached(
 			}
 			loc, err := c.locateModule(mod)
 			if err != nil {
-				return Hash256{}, false, err
+				return Hash256{}, time.Time{}, false, err
 			}
 			waveLocs = append(waveLocs, pendingModule{mod: mod, loc: loc})
 			if needPrefetch && loc.status == 2 {
@@ -991,7 +1015,7 @@ func (c *externalImportCache) computeDigestUncached(
 	if len(pending) > 0 {
 		sums, err := fsutil.StrictHashFilesWithOptions(filesToHash, c.hashOpts())
 		if err != nil {
-			return Hash256{}, false, err
+			return Hash256{}, time.Time{}, false, err
 		}
 		for _, pm := range pending {
 			rec := externalModuleRecord{
@@ -1002,10 +1026,17 @@ func (c *externalImportCache) computeDigestUncached(
 			}
 			if pm.loc.status == 2 {
 				parts := make([]externalPartHash, len(pm.loc.parts))
+				var recMaxMTime time.Time
 				for i, lp := range pm.loc.parts {
 					parts[i] = externalPartHash{suffix: lp.suffix, sum: sums[pm.partStart+i]}
+					if lp.info != nil {
+						if mt := donorPartFreshMTime(lp.path, lp.info); mt.After(recMaxMTime) {
+							recMaxMTime = mt
+						}
+					}
 				}
 				rec.parts = parts
+				rec.maxMTime = recMaxMTime
 			}
 			c.mods[pm.mod] = rec
 			visited[pm.mod] = rec
@@ -1018,6 +1049,7 @@ func (c *externalImportCache) computeDigestUncached(
 	}
 	sort.Strings(names)
 
+	var maxMTime time.Time
 	h := sha256.New()
 	fsutil.WriteFramed(h, []byte("LFEXTMOD1"))
 	fsutil.WriteFramed(h, tc.Digest[:])
@@ -1027,6 +1059,9 @@ func (c *externalImportCache) computeDigestUncached(
 		fsutil.WriteFramed(h, []byte(m))
 		_, _ = h.Write([]byte{rec.status})
 		if rec.status == 2 {
+			if rec.maxMTime.After(maxMTime) {
+				maxMTime = rec.maxMTime
+			}
 			fsutil.WriteUint64(h, uint64(len(rec.parts)))
 			for _, p := range rec.parts {
 				fsutil.WriteFramed(h, []byte(p.suffix))
@@ -1039,9 +1074,12 @@ func (c *externalImportCache) computeDigestUncached(
 	// (sorted by content/filename independent of absolute checkout path for cross-worktree sharing).
 	var natEntries []externalPartHash
 	for sd := range usedDirs {
-		libs, err := c.nativeLibHashes(sd)
+		libs, natMTime, err := c.nativeLibHashes(sd)
 		if err != nil {
-			return Hash256{}, false, err
+			return Hash256{}, time.Time{}, false, err
+		}
+		if natMTime.After(maxMTime) {
+			maxMTime = natMTime
 		}
 		natEntries = append(natEntries, libs...)
 	}
@@ -1060,9 +1098,12 @@ func (c *externalImportCache) computeDigestUncached(
 	// Fail closed for any touched package whose `.olean` header could not be decoded.
 	var fbSums []Hash256
 	for sd := range fallbackDirs {
-		sum, err := c.fallbackDirTreeHash(sd)
+		sum, fbMTime, err := c.fallbackDirTreeHash(sd)
 		if err != nil {
-			return Hash256{}, false, err
+			return Hash256{}, time.Time{}, false, err
+		}
+		if fbMTime.After(maxMTime) {
+			maxMTime = fbMTime
 		}
 		fbSums = append(fbSums, sum)
 	}
@@ -1076,7 +1117,7 @@ func (c *externalImportCache) computeDigestUncached(
 
 	var out Hash256
 	copy(out[:], h.Sum(nil))
-	return out, stoppedByLocal, nil
+	return out, maxMTime, stoppedByLocal, nil
 }
 
 // ComputeModuleExternalEnvDigestWithCache computes the strict per-module

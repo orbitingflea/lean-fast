@@ -1,12 +1,15 @@
 package workspace
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/orbitingflea/lean-fast/internal/fsutil"
 	"github.com/orbitingflea/lean-fast/internal/leanlex"
@@ -20,6 +23,61 @@ type ModuleBaseline struct {
 	PrivateExportDeps    map[string]bool   `json:"private_export_deps,omitempty"`
 	UpstreamExportHashes map[string]string `json:"upstream_export_hashes,omitempty"`
 	UpstreamAxiomDigests map[string]string `json:"upstream_axiom_digests,omitempty"`
+	CleanGitHead         string            `json:"clean_git_head,omitempty"`
+}
+
+func hasGitMarker(dir string) bool {
+	cur := filepath.Clean(dir)
+	for {
+		if _, err := os.Lstat(filepath.Join(cur, ".git")); err == nil {
+			return true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
+}
+
+func gitHeadCommit(dir string) string {
+	if strings.TrimSpace(dir) == "" || !hasGitMarker(dir) {
+		return ""
+	}
+	out, err := exec.Command("git", "--no-optional-locks", "-C", dir, "rev-parse", "--verify", "HEAD").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func gitCleanHeadCommit(dir string) string {
+	head := gitHeadCommit(dir)
+	if head == "" {
+		return ""
+	}
+	out, err := exec.Command("git", "--no-optional-locks", "-C", dir, "status", "--porcelain=v1", "-z", "--untracked-files=all").Output()
+	if err != nil {
+		return ""
+	}
+	entries := bytes.Split(out, []byte{0})
+	for i := 0; i < len(entries); i++ {
+		e := entries[i]
+		if len(e) < 4 {
+			continue
+		}
+		if !isIgnoredGitStatusPath(filepath.ToSlash(string(e[3:]))) {
+			return ""
+		}
+		x, y := e[0], e[1]
+		if (x == 'R' || x == 'C' || y == 'R' || y == 'C') && i+1 < len(entries) {
+			i++
+			if !isIgnoredGitStatusPath(filepath.ToSlash(string(entries[i]))) {
+				return ""
+			}
+		}
+	}
+	return head
 }
 
 // effectivePrivateExportHash returns the private export hash when present, falling back to OleanExportHash.
@@ -94,17 +152,30 @@ func (b *BaselineStore) Load(layout *ProjectLayout) map[string]ModuleBaseline {
 		return make(map[string]ModuleBaseline)
 	}
 	wtRootDir := string(layout.OverlayRoot)
-	var donor, wt map[string]ModuleBaseline
+	var rawDonor, wt map[string]ModuleBaseline
 	if layout.DonorOverlayLib != "" {
 		if donorRootDir := filepath.Dir(filepath.Dir(string(layout.DonorOverlayLib))); donorRootDir != "" && donorRootDir != wtRootDir {
-			donor, _ = b.readPath(filepath.Join(donorRootDir, "last_hashes.json"))
+			rawDonor, _ = b.readPath(filepath.Join(donorRootDir, "last_hashes.json"))
 		}
 	}
 	if wtRootDir != "" {
 		wt, _ = b.readPath(filepath.Join(wtRootDir, "last_hashes.json"))
 	}
-	out := make(map[string]ModuleBaseline, max(len(donor), len(wt)))
-	maps.Copy(out, donor)
+	out := make(map[string]ModuleBaseline, max(len(rawDonor), len(wt)))
+	if len(rawDonor) > 0 {
+		if wtHead := gitHeadCommit(layout.ProjectRoot); wtHead != "" {
+			allMatch := true
+			for _, mb := range rawDonor {
+				if mb.CleanGitHead != wtHead {
+					allMatch = false
+					break
+				}
+			}
+			if allMatch {
+				maps.Copy(out, rawDonor)
+			}
+		}
+	}
 	maps.Copy(out, wt)
 	return out
 }
@@ -113,13 +184,14 @@ func moduleBaselineEqual(a, b ModuleBaseline) bool {
 	return a.OleanExportHash == b.OleanExportHash &&
 		a.PrivateExportHash == b.PrivateExportHash &&
 		a.AxiomDigest == b.AxiomDigest &&
+		a.CleanGitHead == b.CleanGitHead &&
 		maps.Equal(a.PrivateExportDeps, b.PrivateExportDeps) &&
 		maps.Equal(a.UpstreamExportHashes, b.UpstreamExportHashes) &&
 		maps.Equal(a.UpstreamAxiomDigests, b.UpstreamAxiomDigests)
 }
 
-func baselineMatches(prev ModuleBaseline, pm *PlannedModule, res ResolvedModuleArtifact, resolved map[string]ResolvedModuleArtifact, inspectsAxioms bool) bool {
-	if prev.OleanExportHash != res.OleanExportHash || prev.PrivateExportHash != res.effectivePrivateExportHash() || prev.AxiomDigest != res.AxiomDigest {
+func baselineMatches(prev ModuleBaseline, pm *PlannedModule, res ResolvedModuleArtifact, resolved map[string]ResolvedModuleArtifact, inspectsAxioms bool, cleanHead string) bool {
+	if prev.OleanExportHash != res.OleanExportHash || prev.PrivateExportHash != res.effectivePrivateExportHash() || prev.AxiomDigest != res.AxiomDigest || prev.CleanGitHead != cleanHead {
 		return false
 	}
 	privCount, expCount := 0, 0
@@ -188,6 +260,7 @@ func (b *BaselineStore) Update(
 	if !existed {
 		existing = make(map[string]ModuleBaseline)
 	}
+	cleanHead := gitCleanHeadCommit(layout.ProjectRoot)
 	dirty := false
 	for _, lvl := range plan.Levels {
 		for _, pm := range lvl {
@@ -200,7 +273,7 @@ func (b *BaselineStore) Update(
 			}
 			inspectsAxioms := pm.InspectsAxioms || (!pm.HasAnalysis && leanlex.AnalyzeSource(pm.Source).InspectsAxioms)
 			prev, hasPrev := existing[pm.Module]
-			if existed && hasPrev && baselineMatches(prev, &pm, res, resolved, inspectsAxioms) {
+			if existed && hasPrev && baselineMatches(prev, &pm, res, resolved, inspectsAxioms, cleanHead) {
 				continue
 			}
 			var upExp map[string]string
@@ -240,6 +313,7 @@ func (b *BaselineStore) Update(
 				PrivateExportDeps:    privDeps,
 				UpstreamExportHashes: upExp,
 				UpstreamAxiomDigests: upAx,
+				CleanGitHead:         cleanHead,
 			}
 			if existed && hasPrev && moduleBaselineEqual(prev, next) {
 				continue

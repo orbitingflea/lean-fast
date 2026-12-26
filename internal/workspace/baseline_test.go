@@ -853,17 +853,46 @@ func TestBaselineStoreCacheNoopAndInvalidation(t *testing.T) {
 		t.Fatalf("expected Update to recreate deleted last_hashes.json: %v", err)
 	}
 
-	// Donor merge: donor entries appear unless overridden by worktree.
+	// Donor merge: coherent donor snapshot with matching CleanGitHead merges unless overridden by worktree.
+	repoDir := t.TempDir()
+	mustWriteFile(t, filepath.Join(repoDir, "Demo.lean"), "def a : Nat := 1\n")
+	runGit(t, repoDir, "init")
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "init")
+	head := gitHeadCommit(repoDir)
+	layout.ProjectRoot = repoDir
 	donorHashesPath := filepath.Join(donorDir, "last_hashes.json")
 	if err := fsutil.WriteJSONAtomic(donorHashesPath, map[string]ModuleBaseline{
-		"Demo.A":     {OleanExportHash: "donor-a"},
-		"Demo.Donor": {OleanExportHash: "donor-only"},
+		"Demo.A":     {OleanExportHash: "donor-a", CleanGitHead: head},
+		"Demo.Donor": {OleanExportHash: "donor-only", CleanGitHead: head},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	merged := store.Load(layout)
 	if merged["Demo.A"].OleanExportHash != "pub-a1" || merged["Demo.Donor"].OleanExportHash != "donor-only" {
 		t.Fatalf("unexpected donor+worktree merge: %+v", merged)
+	}
+	if err := fsutil.WriteJSONAtomic(donorHashesPath, map[string]ModuleBaseline{
+		"Demo.A":         {OleanExportHash: "donor-a", CleanGitHead: head},
+		"Demo.Donor":     {OleanExportHash: "donor-only", CleanGitHead: head},
+		"Demo.StaleHead": {OleanExportHash: "donor-stale", CleanGitHead: "0000000000000000000000000000000000000000"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mixed := store.Load(layout)
+	if _, ok := mixed["Demo.Donor"]; ok {
+		t.Fatalf("unexpectedly inherited partial donor baseline with stale head: %+v", mixed)
+	}
+	if err := fsutil.WriteJSONAtomic(donorHashesPath, map[string]ModuleBaseline{
+		"Demo.A":     {OleanExportHash: "donor-a", CleanGitHead: head},
+		"Demo.Donor": {OleanExportHash: "donor-only", CleanGitHead: head},
+		"Demo.Dirty": {OleanExportHash: "donor-dirty"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dirty := store.Load(layout)
+	if _, ok := dirty["Demo.Donor"]; ok {
+		t.Fatalf("unexpectedly inherited partial donor baseline with dirty entry: %+v", dirty)
 	}
 }
 

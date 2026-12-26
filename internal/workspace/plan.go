@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/orbitingflea/lean-fast/internal/fsutil"
 	"github.com/orbitingflea/lean-fast/internal/lakefile"
@@ -149,7 +150,8 @@ func PlanCheck(ctx context.Context, cacheRoot string, in CheckPlanInput) (*Check
 		return nil, err
 	}
 	extCache := newExternalImportCache(layout.Toolchain, layout.PackageSearchDirs, digestCache, oleanCache, in.NoCache)
-	if err := computeModuleKeys(layout, nodes, levelNames, extCache); err != nil {
+	extMaxMTime, err := computeModuleKeys(layout, nodes, levelNames, extCache)
+	if err != nil {
 		return nil, err
 	}
 	propagateRuntimeIR(nodes, levelNames)
@@ -157,6 +159,7 @@ func PlanCheck(ctx context.Context, cacheRoot string, in CheckPlanInput) (*Check
 
 	if !in.NoCache {
 		resolved := make(map[string]ResolvedModuleArtifact)
+		donorMTime := make(map[string]time.Time)
 		var donorLoader donorContextLoader
 		for _, names := range levelNames {
 			for _, mod := range names {
@@ -164,7 +167,7 @@ func PlanCheck(ctx context.Context, cacheRoot string, in CheckPlanInput) (*Check
 				if pm.NeedsFailClosedNoCache {
 					continue
 				}
-				classifyCachedOrDonor(ctx, layout, in, &donorLoader, pm, nodes, resolved)
+				classifyCachedOrDonor(ctx, layout, in, &donorLoader, pm, nodes, resolved, extMaxMTime, donorMTime)
 			}
 		}
 	}
@@ -237,6 +240,9 @@ func buildModuleGraph(
 
 	enqueue := func(dt discoveredTarget, isTarget bool) error {
 		if existing, ok := nodes[dt.mod]; ok {
+			if filepath.Clean(existing.AbsFile) != filepath.Clean(dt.absFile) {
+				return fmt.Errorf("duplicate module %q: both %s and %s resolve to the same module name", dt.mod, existing.AbsFile, dt.absFile)
+			}
 			if isTarget {
 				existing.IsTarget = true
 			}
@@ -594,7 +600,8 @@ func computeModuleKeys(
 	nodes map[string]*PlannedModule,
 	levelNames [][]string,
 	extCache *externalImportCache,
-) error {
+) (map[string]time.Time, error) {
+	extMaxMTime := make(map[string]time.Time, len(nodes))
 	for _, names := range levelNames {
 		for _, mod := range names {
 			pm := nodes[mod]
@@ -606,19 +613,22 @@ func computeModuleKeys(
 				}
 			}
 			seeds := collectExternalSeedsForModule(pm, nodes, modLocal)
-			extDig, eErr := extCache.computeDigest(layout.Toolchain, seeds, modLocal)
+			extDig, extMTime, eErr := extCache.computeDigestWithMTime(layout.Toolchain, seeds, modLocal)
 			if eErr != nil {
-				return fmt.Errorf("%s: external import hash: %w", pm.AbsFile, eErr)
+				return nil, fmt.Errorf("%s: external import hash: %w", pm.AbsFile, eErr)
 			}
 			pm.ExternalEnvDigest = extDig
+			if !extMTime.IsZero() {
+				extMaxMTime[mod] = extMTime
+			}
 			oHash, oErr := lakefile.SemanticOptionsHash(pm.SemanticOpts, extDig)
 			if oErr != nil {
-				return fmt.Errorf("%s: %w", pm.AbsFile, oErr)
+				return nil, fmt.Errorf("%s: %w", pm.AbsFile, oErr)
 			}
 			pm.OptsHash = oHash
 		}
 	}
-	return nil
+	return extMaxMTime, nil
 }
 
 // propagateRuntimeIR marks local imports whose runtime IR their importers load, walking the
@@ -756,6 +766,8 @@ func classifyCachedOrDonor(
 	pm *PlannedModule,
 	nodes map[string]*PlannedModule,
 	resolved map[string]ResolvedModuleArtifact,
+	extMaxMTime map[string]time.Time,
+	donorMTime map[string]time.Time,
 ) {
 	if pm.IsVolatile {
 		return
@@ -819,18 +831,27 @@ func classifyCachedOrDonor(
 	if !donorTrackedInputsFresh(layout.ProjectRoot, donorCtx.Layout.ProjectRoot, pm, donorLean, donorBase) {
 		return
 	}
-	oParts, iParts, ok := checkDonorFreshParts(donorBase, pm.Header.IsModule, pm.NeedsRuntimeIR, donorStat, donorCtx.MaxCfgMTime)
+	minFreshMTime := donorCtx.MaxCfgMTime
+	if t := extMaxMTime[pm.Module]; t.After(minFreshMTime) {
+		minFreshMTime = t
+	}
+	for _, d := range pm.LocalDeps {
+		if t := donorMTime[d]; t.After(minFreshMTime) {
+			minFreshMTime = t
+		}
+	}
+	oParts, iParts, maxPartMTime, ok := checkDonorFreshParts(donorBase, pm.Header.IsModule, pm.NeedsRuntimeIR, donorStat, minFreshMTime)
 	if !ok {
 		return
 	}
 	traceInfo := parseDonorLakeTraceInfo(donorTraceSpec{
-		donorBase:    donorBase,
-		projectRoot:  layout.ProjectRoot,
-		donorRoot:    layout.DonorRoot,
-		modAbsFile:   pm.AbsFile,
-		wantIsModule: pm.Header.IsModule,
-		maxCfgMTime:  donorCtx.MaxCfgMTime,
-		srcDirs:      layout.SrcDirs,
+		donorBase:     donorBase,
+		projectRoot:   layout.ProjectRoot,
+		donorRoot:     layout.DonorRoot,
+		modAbsFile:    pm.AbsFile,
+		wantIsModule:  pm.Header.IsModule,
+		minFreshMTime: minFreshMTime,
+		srcDirs:       layout.SrcDirs,
 	})
 	if traceInfo.RejectPlan {
 		return
@@ -864,6 +885,7 @@ func classifyCachedOrDonor(
 	}
 	pm.PreResolved = &art
 	resolved[pm.Module] = art
+	donorMTime[pm.Module] = maxPartMTime
 }
 
 // computeTopoLevelsAndDetectCycles assigns 0-based topological wave levels and rejects import cycles.

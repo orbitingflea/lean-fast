@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/orbitingflea/lean-fast/internal/fsutil"
 	"github.com/orbitingflea/lean-fast/internal/lakefile"
+	"github.com/orbitingflea/lean-fast/internal/leanlex"
 	"github.com/orbitingflea/lean-fast/internal/toolchain"
 )
 
@@ -974,4 +976,302 @@ func TestDonorToolchainDigestReuseAndMismatch(t *testing.T) {
 			t.Fatalf("expected toolchain.Resolve to hash repointed sysroot %s, got %d PrefetchDir calls", canonRealB, spy.prefetchCount(canonRealB))
 		}
 	})
+}
+
+func TestDonorTransitiveFreshness(t *testing.T) {
+	tcID := mockTestToolchain(t)
+	ctx := context.Background()
+
+	origToml := "name = \"demo\"\n[[lean_lib]]\nname = \"Demo\"\n"
+	baseSrc := "module\nimport ExtA\npublic def baseVal : Nat := 1\n"
+	midSrc := "module\npublic import Demo.Base\npublic def midVal : Nat := baseVal + 1\n"
+	clientSrc := "module\npublic import Demo.Mid\npublic def clientVal : Nat := midVal + 1\n"
+
+	cacheRoot, donor, wt := setupUnit2DonorAndWorktree(t, tcID, origToml, baseSrc, clientSrc)
+	manifestJSON := `{"version":"1.1.0","name":"demo","lakeDir":".lake","packagesDir":".lake/packages","fixedToolchain":false,"packages":[{"name":"ext","type":"git","rev":"abc123"}]}`
+	tCfg := time.Now().Add(-60 * time.Second)
+	tExt := time.Now().Add(-50 * time.Second)
+	tBase := time.Now().Add(-40 * time.Second)
+	tMid := time.Now().Add(-30 * time.Second)
+
+	for _, dir := range []string{donor, wt} {
+		mustWriteFile(t, filepath.Join(dir, "lake-manifest.json"), manifestJSON)
+		mustWriteFile(t, filepath.Join(dir, "Demo", "Mid.lean"), midSrc)
+		for _, rel := range []string{"lean-toolchain", "lakefile.toml", "lake-manifest.json", filepath.Join("Demo", "Base.lean"), filepath.Join("Demo", "Mid.lean")} {
+			_ = os.Chtimes(filepath.Join(dir, rel), tCfg, tCfg)
+		}
+	}
+
+	extLib := filepath.Join(donor, ".lake", "packages", "ext", ".lake", "build", "lib", "lean")
+	extA := filepath.Join(extLib, "ExtA.olean")
+	extUnrelated := filepath.Join(extLib, "ExtOther.olean")
+	mustWriteFile(t, extA, "fake-ext-a")
+	mustWriteFile(t, extUnrelated, "fake-ext-other")
+	_ = os.Chtimes(extA, tExt, tExt)
+	_ = os.Chtimes(extUnrelated, tExt, tExt)
+
+	demoLib := filepath.Join(donor, ".lake", "build", "lib", "lean", "Demo")
+	baseParts := []string{"Base.olean", "Base.olean.server", "Base.olean.private", "Base.ir", "Base.ir.sig", "Base.trace"}
+	midParts := []string{"Mid.olean", "Mid.olean.server", "Mid.olean.private", "Mid.ir", "Mid.ir.sig", "Mid.trace"}
+	for _, name := range midParts {
+		body := "fake-" + name
+		if strings.HasSuffix(name, ".trace") {
+			body = `{"schemaVersion":"2025-09-10","synthetic":false,"outputs":{"m":true},"log":[]}`
+		}
+		mustWriteFile(t, filepath.Join(demoLib, name), body)
+	}
+	setTimes := func(names []string, ts time.Time) {
+		for _, name := range names {
+			_ = os.Chtimes(filepath.Join(demoLib, name), ts, ts)
+		}
+	}
+	setTimes(baseParts, tBase)
+	setTimes(midParts, tMid)
+
+	clientPath := filepath.Join(wt, "Demo", "Client.lean")
+	planOK, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{WorktreeDir: wt, Targets: []string{clientPath}})
+	if err != nil {
+		t.Fatalf("baseline PlanCheck: %v", err)
+	}
+	if pm := planModuleByName(t, planOK, "Demo.Base"); pm.InitialPlan != PlanLinkDonor || pm.PreResolved == nil || !pm.PreResolved.DonorTraceLoaded {
+		t.Fatalf("expected fresh Demo.Base PlanLinkDonor with trace, got %+v", pm)
+	}
+	if pm := planModuleByName(t, planOK, "Demo.Mid"); pm.InitialPlan != PlanLinkDonor || pm.PreResolved == nil || !pm.PreResolved.DonorTraceLoaded {
+		t.Fatalf("expected fresh Demo.Mid PlanLinkDonor with trace, got %+v", pm)
+	}
+
+	t.Run("stale_downstream_olean_rejected_when_upstream_newer", func(t *testing.T) {
+		newerBase := tMid.Add(5 * time.Second)
+		setTimes(baseParts, newerBase)
+		defer setTimes(baseParts, tBase)
+
+		plan, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{WorktreeDir: wt, Targets: []string{clientPath}})
+		if err != nil {
+			t.Fatalf("PlanCheck: %v", err)
+		}
+		if pm := planModuleByName(t, plan, "Demo.Base"); pm.InitialPlan != PlanLinkDonor {
+			t.Fatalf("expected Demo.Base PlanLinkDonor, got %v", pm.InitialPlan)
+		}
+		if pm := planModuleByName(t, plan, "Demo.Mid"); pm.InitialPlan != PlanElaborate {
+			t.Fatalf("expected stale Demo.Mid PlanElaborate, got %v", pm.InitialPlan)
+		}
+	})
+
+	t.Run("stale_downstream_trace_rejected_when_upstream_newer", func(t *testing.T) {
+		newerBase := tMid.Add(5 * time.Second)
+		newerMidOlean := newerBase.Add(5 * time.Second)
+		setTimes(baseParts, newerBase)
+		setTimes(midParts[:len(midParts)-1], newerMidOlean)
+		defer func() {
+			setTimes(baseParts, tBase)
+			setTimes(midParts, tMid)
+		}()
+
+		plan, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{WorktreeDir: wt, Targets: []string{clientPath}})
+		if err != nil {
+			t.Fatalf("PlanCheck: %v", err)
+		}
+		pm := planModuleByName(t, plan, "Demo.Mid")
+		if pm.InitialPlan != PlanLinkDonor || pm.PreResolved == nil {
+			t.Fatalf("expected fresh Demo.Mid .olean to link donor, got %+v", pm)
+		}
+		if pm.PreResolved.DonorTraceLoaded || pm.PreResolved.DonorRemoteCacheLoaded {
+			t.Fatalf("expected stale Demo.Mid .trace to be rejected, got %+v", pm.PreResolved)
+		}
+	})
+
+	t.Run("touched_external_olean_rejects_stale_donor_while_unrelated_ignored", func(t *testing.T) {
+		newerExt := tMid.Add(5 * time.Second)
+		_ = os.Chtimes(extUnrelated, newerExt, newerExt)
+		defer func() { _ = os.Chtimes(extUnrelated, tExt, tExt) }()
+
+		planUnrelated, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{WorktreeDir: wt, Targets: []string{clientPath}})
+		if err != nil {
+			t.Fatalf("PlanCheck unrelated external: %v", err)
+		}
+		if pm := planModuleByName(t, planUnrelated, "Demo.Base"); pm.InitialPlan != PlanLinkDonor {
+			t.Fatalf("unrelated external .olean should not invalidate Demo.Base, got %v", pm.InitialPlan)
+		}
+
+		_ = os.Chtimes(extA, newerExt, newerExt)
+		defer func() { _ = os.Chtimes(extA, tExt, tExt) }()
+
+		planStale, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{WorktreeDir: wt, Targets: []string{clientPath}})
+		if err != nil {
+			t.Fatalf("PlanCheck touched external: %v", err)
+		}
+		if pm := planModuleByName(t, planStale, "Demo.Base"); pm.InitialPlan != PlanElaborate {
+			t.Fatalf("expected Demo.Base PlanElaborate when touched ExtA.olean is newer, got %v", pm.InitialPlan)
+		}
+		if pm := planModuleByName(t, planStale, "Demo.Mid"); pm.InitialPlan != PlanElaborate {
+			t.Fatalf("expected Demo.Mid PlanElaborate when Demo.Base is stale, got %v", pm.InitialPlan)
+		}
+
+		newerBaseOlean := newerExt.Add(5 * time.Second)
+		setTimes(baseParts[:len(baseParts)-1], newerBaseOlean)
+		defer setTimes(baseParts, tBase)
+
+		planStaleTrace, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{WorktreeDir: wt, Targets: []string{clientPath}})
+		if err != nil {
+			t.Fatalf("PlanCheck stale trace vs external: %v", err)
+		}
+		pmBase := planModuleByName(t, planStaleTrace, "Demo.Base")
+		if pmBase.InitialPlan != PlanLinkDonor || pmBase.PreResolved == nil {
+			t.Fatalf("expected fresh Demo.Base .olean to link donor, got %+v", pmBase)
+		}
+		if pmBase.PreResolved.DonorTraceLoaded || pmBase.PreResolved.DonorRemoteCacheLoaded {
+			t.Fatalf("expected stale Demo.Base .trace older than ExtA.olean to be rejected, got %+v", pmBase.PreResolved)
+		}
+
+		extHash := extA + ".hash"
+		mustWriteFile(t, extHash, "0123456789abcdef\n")
+		defer func() { _ = os.Remove(extHash) }()
+		_ = os.Chtimes(extA, tExt, tExt)
+		_ = os.Chtimes(extHash, newerExt, newerExt)
+		setTimes(baseParts, tBase)
+
+		planHardlink, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{WorktreeDir: wt, Targets: []string{clientPath}})
+		if err != nil {
+			t.Fatalf("PlanCheck hardlinked external .hash: %v", err)
+		}
+		if pm := planModuleByName(t, planHardlink, "Demo.Base"); pm.InitialPlan != PlanElaborate {
+			t.Fatalf("expected Demo.Base PlanElaborate when ExtA.olean.hash is newer, got %v", pm.InitialPlan)
+		}
+	})
+}
+
+func TestDonorBaselineInheritedWithoutLibLean(t *testing.T) {
+	cacheDir := t.TempDir()
+	donor := t.TempDir()
+	mustWriteFile(t, filepath.Join(donor, "lean-toolchain"), "tc\n")
+	mustWriteFile(t, filepath.Join(donor, "Base.lean"), "module\npublic def baseVal : Nat := 1\n")
+	mustWriteFile(t, filepath.Join(donor, "User.lean"), "module\npublic import Base\npublic def userVal : Nat := baseVal\n")
+	runGit(t, donor, "init")
+	runGit(t, donor, "add", ".")
+	runGit(t, donor, "commit", "-m", "c1")
+
+	wtParent := t.TempDir()
+	wt := filepath.Join(wtParent, "wt")
+	runGit(t, donor, "worktree", "add", "-b", "feat/child", wt)
+	defer func() {
+		_ = exec.Command("git", "-C", donor, "worktree", "remove", "--force", wt).Run()
+	}()
+
+	donorOv, donorOvLib, _, err := overlayPaths(cacheDir, donor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childOv, _, _, err := overlayPaths(cacheDir, wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	donorLayout := &ProjectLayout{ProjectRoot: donor, OverlayRoot: donorOv}
+	plan := &CheckPlan{
+		Levels: [][]PlannedModule{{{Module: "Base", IsTarget: true, HasAnalysis: true}}},
+		Layout: donorLayout,
+	}
+	waveV1 := map[string]ResolvedModuleArtifact{"Base": {OleanExportHash: "v1"}}
+	store := NewBaselineStore()
+	store.Update(donorLayout, plan, map[string]bool{"Base": true}, waveV1)
+
+	if isDir(string(donorOvLib)) {
+		t.Fatalf("unexpected lib/lean directory at %s", donorOvLib)
+	}
+
+	chosen, _, _, ol, _, err := resolveDonorAndPackages(cacheDir, wt, wt, Toolchain{RawID: "tc"}, nil, "", "", "", donor)
+	if err != nil {
+		t.Fatalf("resolveDonorAndPackages: %v", err)
+	}
+	if chosen != mustEvalSymlinks(t, donor) {
+		t.Fatalf("expected donor %q chosen from baseline alone, got %q", donor, chosen)
+	}
+	if ol == "" {
+		t.Fatal("expected non-empty DonorOverlayLib when donor last_hashes.json exists without lib/lean")
+	}
+
+	childLayout := &ProjectLayout{ProjectRoot: wt, OverlayRoot: childOv, DonorOverlayLib: ol}
+	inherited := store.Load(childLayout)
+	if inherited["Base"].OleanExportHash != "v1" {
+		t.Fatalf("expected inherited Base baseline hash v1, got %+v", inherited)
+	}
+
+	rev := buildTestRevDepsFromHeaders(map[string]ParsedHeader{
+		"Base": {IsModule: true},
+		"User": {IsModule: true, Imports: []leanlex.ImportSpec{{Module: "Base", IsExported: true}}},
+	}, nil)
+	_, promoted, err := NextRippleTargets(plan, inherited, waveV1, &rev, nil, nil)
+	if err != nil {
+		t.Fatalf("NextRippleTargets same head: %v", err)
+	}
+	if len(promoted) != 0 {
+		t.Fatalf("expected no ripple with matching clean donor baseline, got %v", promoted)
+	}
+
+	mustWriteFile(t, filepath.Join(donor, "Base.lean"), "module\npublic def baseVal : String := \"v2\"\n")
+	waveV2 := map[string]ResolvedModuleArtifact{"Base": {OleanExportHash: "v2"}}
+	store.Update(donorLayout, plan, map[string]bool{"Base": true}, waveV2)
+	if got := store.Load(childLayout); len(got) != 0 {
+		t.Fatalf("expected dirty donor baseline not to be inherited, got %+v", got)
+	}
+
+	runGit(t, donor, "add", ".")
+	runGit(t, donor, "commit", "-m", "c2")
+	store.Update(donorLayout, plan, map[string]bool{"Base": true}, waveV2)
+	diverged := store.Load(childLayout)
+	if len(diverged) != 0 {
+		t.Fatalf("expected diverged donor commit baseline not to be inherited, got %+v", diverged)
+	}
+	_, promotedDiverged, err := NextRippleTargets(plan, diverged, waveV2, &rev, nil, nil)
+	if err != nil {
+		t.Fatalf("NextRippleTargets diverged head: %v", err)
+	}
+	if !slices.Equal(promotedDiverged, []string{"User"}) {
+		t.Fatalf("expected User rippled when donor commit diverged, got %v", promotedDiverged)
+	}
+
+	wtC2 := filepath.Join(wtParent, "wt-c2")
+	runGit(t, donor, "worktree", "add", "--detach", wtC2, "HEAD")
+	defer func() {
+		_ = exec.Command("git", "-C", donor, "worktree", "remove", "--force", wtC2).Run()
+	}()
+	wtC2Ov, _, _, err := overlayPaths(cacheDir, wtC2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userPlan := &CheckPlan{
+		Levels: [][]PlannedModule{{{Module: "User", IsTarget: true, HasAnalysis: true}}},
+		Layout: donorLayout,
+	}
+	runGit(t, donor, "checkout", "HEAD~1")
+	store.Update(donorLayout, userPlan, map[string]bool{"User": true}, map[string]ResolvedModuleArtifact{"User": {OleanExportHash: "u1"}})
+	runGit(t, donor, "checkout", "-")
+	store.Update(donorLayout, plan, map[string]bool{"Base": true}, waveV2)
+	mixedLayout := &ProjectLayout{ProjectRoot: wtC2, OverlayRoot: wtC2Ov, DonorOverlayLib: ol}
+	if got := store.Load(mixedLayout); len(got) != 0 {
+		t.Fatalf("expected mixed-HEAD donor baseline not to be partially inherited, got %+v", got)
+	}
+	_, promotedMixed, err := NextRippleTargets(plan, store.Load(mixedLayout), waveV2, &rev, nil, nil)
+	if err != nil {
+		t.Fatalf("NextRippleTargets mixed donor baseline: %v", err)
+	}
+	if !slices.Equal(promotedMixed, []string{"User"}) {
+		t.Fatalf("expected User rippled when donor baseline has mixed commits, got %v", promotedMixed)
+	}
+
+	recorded := t.TempDir()
+	mustWriteFile(t, filepath.Join(recorded, "lean-toolchain"), "tc\n")
+	recOv, _, _, err := overlayPaths(cacheDir, recorded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Update(&ProjectLayout{OverlayRoot: recOv}, plan, map[string]bool{"Base": true}, waveV1)
+	mustWriteFile(t, filepath.Join(donor, ".lake", "packages", "ext", ".lake", "build", "lib", "lean", "Ext.olean"), "ext")
+	chosenWithPkgs, _, _, _, _, err := resolveDonorAndPackages(cacheDir, wt, wt, Toolchain{RawID: "tc"}, nil, "", "", recorded, donor)
+	if err != nil {
+		t.Fatalf("resolveDonorAndPackages recorded baseline vs primary packages: %v", err)
+	}
+	if chosenWithPkgs != mustEvalSymlinks(t, donor) {
+		t.Fatalf("expected primary checkout with packages %q over baseline-only recorded donor, got %q", donor, chosenWithPkgs)
+	}
 }
