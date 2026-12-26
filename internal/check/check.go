@@ -506,6 +506,9 @@ func (r *checkRun) execute(ctx context.Context) abstract.CheckResult {
 	}
 	if prog.allOK && prog.firstFailure == nil {
 		rip.commitBaselines()
+		if f := failureFromContext(ctx); f != nil {
+			prog.fail(f)
+		}
 	}
 
 	if r.vin.exportOleanDir != "" && prog.allOK && prog.firstFailure == nil {
