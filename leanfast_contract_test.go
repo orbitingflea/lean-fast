@@ -1043,3 +1043,52 @@ func releaseAfterQueuedTicket(ticketsDir, prefix string, release func() error) <
 	}()
 	return done
 }
+
+func TestExecNestedCacheOperations(t *testing.T) {
+	ctx := t.Context()
+	if os.Getenv("TEST_NESTED_CACHE") == "1" {
+		cfg := abstract.Config{ProjectDir: ".", MaxQueueWait: 100 * time.Millisecond}
+		check := abstract.CheckRequest{CheckAll: true}
+		clean := abstract.CleanRequest{RemoveModules: true}
+		if r := leanfast.Check(ctx, cfg, check); r.Failure == nil || r.Failure.Kind != abstract.ErrRecursiveExec || r.Failure.Retryable || r.QueueWait != 0 {
+			t.Errorf("same-cache check = %+v, wait %v", r.Failure, r.QueueWait)
+		}
+		if f := leanfast.Clean(ctx, cfg, clean).Failure; f == nil || f.Kind != abstract.ErrRecursiveExec || f.Retryable {
+			t.Errorf("same-cache clean = %+v", f)
+		}
+		if f := leanfast.Clean(ctx, cfg, abstract.CleanRequest{RemoveModules: true, DryRun: true}).Failure; f != nil {
+			t.Errorf("dry run = %+v", f)
+		}
+		cfg.CacheDir = "other"
+		lease, _, fail := tickets.AcquireExclusive(ctx, string(cfg.CacheDir), 0)
+		if fail != nil {
+			t.Fatal(fail)
+		}
+		defer lease.Release()
+		if f := leanfast.Check(ctx, cfg, check).Failure; f == nil || f.Kind != abstract.ErrQueueTimedOut {
+			t.Errorf("check behind unrelated lock = %+v", f)
+		}
+		if f := leanfast.Clean(ctx, cfg, clean).Failure; f == nil || f.Kind != abstract.ErrQueueTimedOut {
+			t.Errorf("clean behind unrelated lock = %+v", f)
+		}
+		return
+	}
+
+	dir := t.TempDir()
+	if err := os.Symlink("cache", filepath.Join(dir, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LEAN_FAST_CACHE_DIR", filepath.Join(dir, "cache"))
+	res := leanfast.Exec(ctx, abstract.Config{ProjectDir: abstract.DirPath(dir)}, abstract.ExecRequest{
+		Command: bin, Args: []string{"-test.run=^TestExecNestedCacheOperations$"},
+		ExtraEnv:      map[string]string{"TEST_NESTED_CACHE": "1", "LEAN_FAST_CACHE_DIR": "alias", "LEAN_FAST_EXEC_CACHE_DIR": "other"},
+		CaptureOutput: true, Timeout: 10 * time.Second,
+	})
+	if res.Failure != nil || res.ExitCode != 0 {
+		t.Fatalf("exec failed (%d): %+v\n%s%s", res.ExitCode, res.Failure, res.Stdout, res.Stderr)
+	}
+}
