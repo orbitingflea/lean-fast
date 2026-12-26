@@ -861,7 +861,7 @@ func TestBaselineStoreCacheNoopAndInvalidation(t *testing.T) {
 	runGit(t, repoDir, "init")
 	runGit(t, repoDir, "add", ".")
 	runGit(t, repoDir, "commit", "-m", "init")
-	head := gitHeadCommit(repoDir)
+	head := gitHeadCommit(t.Context(), repoDir)
 	layout.ProjectRoot = repoDir
 	donorHashesPath := filepath.Join(donorDir, "last_hashes.json")
 	if err := fsutil.WriteJSONAtomic(donorHashesPath, map[string]ModuleBaseline{
@@ -1228,4 +1228,15 @@ func TestBaselineCleanCommitMatchesPlannedSources(t *testing.T) {
 	plan.Levels[0][0].Source = []byte("def a := 3\n")
 	runGit(t, repo, "restore", "project/A.lean")
 	check("")
+}
+
+func TestBaselineGitCancellation(t *testing.T) {
+	root := t.TempDir()
+	runGit(t, root, "init")
+	runGit(t, root, "commit", "--allow-empty", "-m", "seed")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if head := gitHeadCommit(ctx, root); head != "" {
+		t.Fatalf("canceled Git lookup returned %q", head)
+	}
 }

@@ -236,7 +236,7 @@ func discoverProjectWithOptions(ctx context.Context, cacheRoot, worktreeOrFile, 
 	srcDirs := buildProjectSrcDirs(projRoot, canonicalWT, cfg)
 
 	donorRoot, pkgDirs, donorLocalBuild, donorOverlayLib, missingPkgs, err := resolveDonorAndPackages(
-		resolvedCache, canonicalWT, projRoot, tc, wtManifest, explicitDonor, envDonor, recordedDonor, commondirDonor,
+		ctx, resolvedCache, canonicalWT, projRoot, tc, wtManifest, explicitDonor, envDonor, recordedDonor, commondirDonor,
 	)
 	if err != nil {
 		return nil, err

@@ -1179,7 +1179,7 @@ func TestDonorBaselineInheritedWithoutLibLean(t *testing.T) {
 		t.Fatalf("unexpected lib/lean directory at %s", donorOvLib)
 	}
 
-	chosen, _, _, ol, _, err := resolveDonorAndPackages(cacheDir, wt, wt, Toolchain{RawID: "tc"}, nil, "", "", "", donor)
+	chosen, _, _, ol, _, err := resolveDonorAndPackages(t.Context(), cacheDir, wt, wt, Toolchain{RawID: "tc"}, nil, "", "", "", donor)
 	if err != nil {
 		t.Fatalf("resolveDonorAndPackages: %v", err)
 	}
@@ -1267,7 +1267,7 @@ func TestDonorBaselineInheritedWithoutLibLean(t *testing.T) {
 	}
 	store.Update(&ProjectLayout{OverlayRoot: recOv}, plan, map[string]bool{"Base": true}, waveV1)
 	mustWriteFile(t, filepath.Join(donor, ".lake", "packages", "ext", ".lake", "build", "lib", "lean", "Ext.olean"), "ext")
-	chosenWithPkgs, _, _, _, _, err := resolveDonorAndPackages(cacheDir, wt, wt, Toolchain{RawID: "tc"}, nil, "", "", recorded, donor)
+	chosenWithPkgs, _, _, _, _, err := resolveDonorAndPackages(t.Context(), cacheDir, wt, wt, Toolchain{RawID: "tc"}, nil, "", "", recorded, donor)
 	if err != nil {
 		t.Fatalf("resolveDonorAndPackages recorded baseline vs primary packages: %v", err)
 	}
@@ -1305,7 +1305,7 @@ func TestChooseDonorSkipsUnusableRecordedBaseline(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mustWriteFile(t, baseline(recorded), tc.data)
-			got, _, _, _, _, err := resolveDonorAndPackages(cache, wt, wt, Toolchain{RawID: "tc"}, nil, "", "", recorded, primary)
+			got, _, _, _, _, err := resolveDonorAndPackages(t.Context(), cache, wt, wt, Toolchain{RawID: "tc"}, nil, "", "", recorded, primary)
 			if err != nil || got != mustEvalSymlinks(t, tc.want) {
 				t.Fatalf("donor = %q, %v, want %q", got, err, tc.want)
 			}

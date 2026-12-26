@@ -122,12 +122,13 @@ func hasDonorBaseline(ovDir OverlayDir) bool {
 		return false
 	}
 	st, err := os.Stat(filepath.Join(string(ovDir), "last_hashes.json"))
-	return err == nil && !st.IsDir()
+	return err == nil && st.Mode().IsRegular()
 }
 
 // resolveDonorAndPackages chooses the verified donor directory (writing zero bytes to it) and resolves
 // read-only search paths for external Lake dependencies.
 func resolveDonorAndPackages(
+	ctx context.Context,
 	cacheRoot string,
 	canonicalWT string,
 	projRoot string,
@@ -150,7 +151,7 @@ func resolveDonorAndPackages(
 		addCand(projRoot, false)
 	}
 
-	chosenDonor, donorManifest, err := chooseDonor(cacheRoot, canonicalWT, projRoot, tc, cands)
+	chosenDonor, donorManifest, err := chooseDonor(ctx, cacheRoot, canonicalWT, projRoot, tc, cands)
 	if err != nil {
 		return "", nil, "", "", nil, err
 	}
@@ -182,12 +183,17 @@ func resolveDonorAndPackages(
 // chooseDonor returns the first usable candidate (canonicalized) and its manifest, or "" if
 // none qualifies. A strict candidate that fails validation is an error; others are skipped.
 func chooseDonor(
+	ctx context.Context,
 	cacheRoot, canonicalWT, projRoot string,
 	tc Toolchain,
 	cands []donorCandidate,
 ) (string, *manifestInfo, error) {
-	var baselineFallback string
-	var baselineFallbackManifest *manifestInfo
+	type fallback struct {
+		root     string
+		overlay  OverlayDir
+		manifest *manifestInfo
+	}
+	var fallbacks []fallback
 	seenCand := make(map[string]bool)
 	for _, c := range cands {
 		realD, err := toolchain.CanonicalPathAllowMissingTail(c.path)
@@ -228,13 +234,18 @@ func chooseDonor(
 			return realD, dm, nil
 		}
 		candOvDir, _, _, ovErr := overlayPaths(cacheRoot, realD)
-		if baselineFallback == "" && ovErr == nil && realD != canonicalWT && hasDonorBaseline(candOvDir) {
-			baselineFallback = realD
-			baselineFallbackManifest = dm
+		if ovErr == nil && realD != canonicalWT && hasDonorBaseline(candOvDir) {
+			fallbacks = append(fallbacks, fallback{realD, candOvDir, dm})
 		}
 	}
-	if baselineFallback != "" {
-		return baselineFallback, baselineFallbackManifest, nil
+	if len(fallbacks) != 0 {
+		head := gitHeadCommit(ctx, projRoot)
+		store := NewBaselineStoreWithContext(ctx)
+		for _, f := range fallbacks {
+			if len(store.donorBaseline(string(f.overlay), head)) != 0 {
+				return f.root, f.manifest, nil
+			}
+		}
 	}
 	return "", nil, nil
 }

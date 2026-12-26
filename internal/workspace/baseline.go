@@ -3,8 +3,10 @@ package workspace
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"os"
@@ -44,23 +46,29 @@ func hasGitMarker(dir string) bool {
 	}
 }
 
-func gitHeadCommit(dir string) string {
+func baselineGit(ctx context.Context, dir string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", "-C", dir}, args...)...)
+	cmd.WaitDelay = time.Second
+	return cmd
+}
+
+func gitHeadCommit(ctx context.Context, dir string) string {
 	if strings.TrimSpace(dir) == "" || !hasGitMarker(dir) {
 		return ""
 	}
-	out, err := exec.Command("git", "--no-optional-locks", "-C", dir, "rev-parse", "--verify", "HEAD").Output()
+	out, err := baselineGit(ctx, dir, "rev-parse", "--verify", "HEAD").Output()
 	if err != nil {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
 }
 
-func gitCleanHeadCommit(dir string) string {
-	head := gitHeadCommit(dir)
+func gitCleanHeadCommit(ctx context.Context, dir string, plan *CheckPlan) string {
+	head := gitHeadCommit(ctx, dir)
 	if head == "" {
 		return ""
 	}
-	out, err := exec.Command("git", "--no-optional-locks", "-C", dir, "status", "--porcelain=v1", "-z", "--untracked-files=all").Output()
+	out, err := baselineGit(ctx, dir, "status", "--porcelain=v1", "-z", "--untracked-files=all").Output()
 	if err != nil {
 		return ""
 	}
@@ -81,7 +89,36 @@ func gitCleanHeadCommit(dir string) string {
 			}
 		}
 	}
+	if !plannedSourcesMatchCommit(ctx, dir, head, plan) {
+		return ""
+	}
 	return head
+}
+
+func plannedSourcesMatchCommit(ctx context.Context, dir, head string, plan *CheckPlan) bool {
+	var requests strings.Builder
+	planned, committed := sha256.New(), sha256.New()
+	for _, level := range plan.Levels {
+		for _, pm := range level {
+			if pm.AbsFile == "" && pm.Source == nil {
+				continue
+			}
+			rel, err := filepath.Rel(dir, pm.AbsFile)
+			if err != nil || ctx.Err() != nil || strings.ContainsAny(rel, "\r\n") {
+				return false
+			}
+			fmt.Fprintf(&requests, "%s:./%s\n", head, filepath.ToSlash(rel))
+			fmt.Fprintf(planned, "blob %d\n", len(pm.Source))
+			planned.Write(pm.Source)
+			planned.Write([]byte{'\n'})
+		}
+	}
+	if requests.Len() == 0 {
+		return true
+	}
+	cmd := baselineGit(ctx, dir, "cat-file", "--batch=%(objecttype) %(objectsize)")
+	cmd.Stdin, cmd.Stdout = strings.NewReader(requests.String()), committed
+	return cmd.Run() == nil && bytes.Equal(planned.Sum(nil), committed.Sum(nil))
 }
 
 // effectivePrivateExportHash returns the private export hash when present, falling back to OleanExportHash.
@@ -102,6 +139,7 @@ type cachedBaselineFile struct {
 // serially); Update serializes concurrent writers to the same baseline file
 // across stores and processes via an advisory file lock.
 type BaselineStore struct {
+	ctx   context.Context
 	files map[string]cachedBaselineFile
 }
 
@@ -110,8 +148,8 @@ var (
 	baselineFallbackMu  sync.Mutex
 )
 
-func lockBaselinePath(p string) (func(), bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), baselineLockTimeout)
+func lockBaselinePath(ctx context.Context, p string) (func(), bool) {
+	ctx, cancel := context.WithTimeout(ctx, baselineLockTimeout)
 	defer cancel()
 	unlock, err := fsutil.AcquireFileLock(ctx, p+".lock")
 	if err == nil {
@@ -126,7 +164,11 @@ func lockBaselinePath(p string) (func(), bool) {
 
 // NewBaselineStore initializes a BaselineStore.
 func NewBaselineStore() *BaselineStore {
-	return &BaselineStore{}
+	return NewBaselineStoreWithContext(context.Background())
+}
+
+func NewBaselineStoreWithContext(ctx context.Context) *BaselineStore {
+	return &BaselineStore{ctx: ctx}
 }
 
 func (b *BaselineStore) putCache(p string, stamp fsutil.StrictFileStamp, data map[string]ModuleBaseline) {
@@ -138,7 +180,7 @@ func (b *BaselineStore) putCache(p string, stamp fsutil.StrictFileStamp, data ma
 
 func (b *BaselineStore) readPath(p string) (map[string]ModuleBaseline, bool) {
 	st, err := os.Stat(p)
-	if err != nil {
+	if err != nil || !st.Mode().IsRegular() {
 		delete(b.files, p)
 		return nil, false
 	}
@@ -171,36 +213,36 @@ func (b *BaselineStore) readPath(p string) (map[string]ModuleBaseline, bool) {
 	return m, true
 }
 
+func (b *BaselineStore) donorBaseline(root, head string) map[string]ModuleBaseline {
+	if head == "" {
+		return nil
+	}
+	data, _ := b.readPath(filepath.Join(root, "last_hashes.json"))
+	for _, mb := range data {
+		if mb.CleanGitHead != head {
+			return nil
+		}
+	}
+	return data
+}
+
 // Load merges the donor worktree baseline (if compatible) with the current worktree's baseline.
 func (b *BaselineStore) Load(layout *ProjectLayout) map[string]ModuleBaseline {
 	if layout == nil {
 		return make(map[string]ModuleBaseline)
 	}
 	wtRootDir := string(layout.OverlayRoot)
-	var rawDonor, wt map[string]ModuleBaseline
+	var donor, wt map[string]ModuleBaseline
 	if layout.DonorOverlayLib != "" {
-		if donorRootDir := filepath.Dir(filepath.Dir(string(layout.DonorOverlayLib))); donorRootDir != "" && donorRootDir != wtRootDir {
-			rawDonor, _ = b.readPath(filepath.Join(donorRootDir, "last_hashes.json"))
+		if root := filepath.Dir(filepath.Dir(string(layout.DonorOverlayLib))); root != wtRootDir {
+			donor = b.donorBaseline(root, gitHeadCommit(b.ctx, layout.ProjectRoot))
 		}
 	}
 	if wtRootDir != "" {
 		wt, _ = b.readPath(filepath.Join(wtRootDir, "last_hashes.json"))
 	}
-	out := make(map[string]ModuleBaseline, max(len(rawDonor), len(wt)))
-	if len(rawDonor) > 0 {
-		if wtHead := gitHeadCommit(layout.ProjectRoot); wtHead != "" {
-			allMatch := true
-			for _, mb := range rawDonor {
-				if mb.CleanGitHead != wtHead {
-					allMatch = false
-					break
-				}
-			}
-			if allMatch {
-				maps.Copy(out, rawDonor)
-			}
-		}
-	}
+	out := make(map[string]ModuleBaseline, max(len(donor), len(wt)))
+	maps.Copy(out, donor)
 	maps.Copy(out, wt)
 	return out
 }
@@ -298,9 +340,9 @@ func (b *BaselineStore) Update(
 	if !hasCandidate {
 		return
 	}
-	cleanHead := gitCleanHeadCommit(layout.ProjectRoot)
+	cleanHead := gitCleanHeadCommit(b.ctx, layout.ProjectRoot, plan)
 	p := filepath.Join(wtRootDir, "last_hashes.json")
-	unlock, ok := lockBaselinePath(p)
+	unlock, ok := lockBaselinePath(b.ctx, p)
 	if !ok {
 		return
 	}

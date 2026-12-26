@@ -496,7 +496,7 @@ func (r *checkRun) execute(ctx context.Context) abstract.CheckResult {
 
 	rip := rippleState{
 		targets:   append([]string(nil), r.vin.targets...),
-		baselines: workspace.NewBaselineStore(),
+		baselines: workspace.NewBaselineStoreWithContext(ctx),
 		promoted:  make(map[string]bool),
 	}
 	for wave := 0; ; wave++ {
