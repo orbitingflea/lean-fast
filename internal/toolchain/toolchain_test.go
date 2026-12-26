@@ -78,6 +78,33 @@ func TestResolveMockToolchainStrictTree(t *testing.T) {
 	if tc1.Digest == tc2.Digest {
 		t.Fatal("expected toolchain digest to change when bin/lean changes")
 	}
+
+	// Nested Init.olean must remain part of the sysroot tree digest (only top-level
+	// lib/lean/Init.olean is hashed separately via initFile).
+	nestedInit := filepath.Join(sys, "lib", "lean", "Sub", "Init.olean")
+	if err := os.MkdirAll(filepath.Dir(nestedInit), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nestedInit, []byte("nested-v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tc3, err := Resolve(context.Background(), proj, ResolveOptions{ClientEnv: env, BypassCache: true})
+	if err != nil {
+		t.Fatalf("Resolve 3: %v", err)
+	}
+	if tc3.Digest == tc2.Digest {
+		t.Fatal("expected toolchain digest to include nested lib/lean/Sub/Init.olean")
+	}
+	if err := os.WriteFile(nestedInit, []byte("nested-v2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tc4, err := Resolve(context.Background(), proj, ResolveOptions{ClientEnv: env, BypassCache: true})
+	if err != nil {
+		t.Fatalf("Resolve 4: %v", err)
+	}
+	if tc4.Digest == tc3.Digest {
+		t.Fatal("expected toolchain digest to change when nested lib/lean/Sub/Init.olean changes")
+	}
 }
 
 type mockToolchainCache struct {

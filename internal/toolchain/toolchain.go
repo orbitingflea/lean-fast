@@ -164,7 +164,7 @@ func computeToolchainDigest(rawID, realSys string, sys SysrootDir, hashOpts fsut
 		}()
 	}
 	sysEntries, err := fsutil.CollectDirTree(libLeanDir, func(rel string, _ fs.DirEntry) (bool, error) {
-		return filepath.Join(libLeanDir, filepath.FromSlash(rel)) == initOlean, nil
+		return rel == "Init.olean", nil
 	})
 	prefetchWG.Wait()
 	if err != nil {
