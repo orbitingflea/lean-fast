@@ -3234,7 +3234,11 @@ func TestLazyReverseDepGraphSkipsScanWhenUnchangedAndUsesCacheOnRipple(t *testin
 		t.Fatalf("export-changing ripple should reuse cached file_stamps for workspace files, got %+v", mRipple)
 	}
 
-	userPath := filepath.Clean(filepath.Join(projDir, "Demo", "User.lean"))
+	userPath, err := filepath.EvalSymlinks(filepath.Join(projDir, "Demo", "User.lean"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	userPath = filepath.Clean(userPath)
 	st, err := store.Open(cacheDir)
 	if err != nil {
 		t.Fatal(err)
