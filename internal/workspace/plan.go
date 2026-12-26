@@ -778,11 +778,10 @@ func classifyCachedOrDonor(
 	}
 
 	if layout.CacheRoot != "" {
-		casKey := ComputeModuleCASKeyForModule(layout.Toolchain.Digest, layout.PackageName, *pm, resolved)
-		if art, ok := MatchCASArtifactWithKey(layout.CacheRoot, casKey, *pm, resolved); ok {
+		if art, matchedKey, ok := MatchCASArtifactAndKey(layout.CacheRoot, layout.Toolchain.Digest, layout.PackageName, *pm, resolved); ok {
 			pm.InitialPlan = PlanSkipOverlay
 			pm.PreResolved = &art
-			pm.PreResolvedCASKey = casKey
+			pm.PreResolvedCASKey = matchedKey
 			resolved[pm.Module] = art
 			return
 		}

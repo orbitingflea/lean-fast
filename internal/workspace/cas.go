@@ -563,9 +563,71 @@ func ModuleCASOverlayLib(cacheRoot, casKey string) OverlayLibDir {
 	return OverlayLibDir(filepath.Join(cacheRoot, "modules", casKey[:2], casKey, "lib", "lean"))
 }
 
-// MatchCASArtifact is the single unified CAS probe used by PlanCheck and one-shot
-// check runs. It probes strictly under `<cacheRoot>/modules` and enforces `LFMODCAS6` +
-// `FastModuleMeta` + theorem-stubbing and backend-compilation gates.
+type casStrengthFlags struct {
+	needsRuntimeIR      bool
+	needsBackendCompile bool
+	requireUnstubbed    bool
+}
+
+var casStrengthOrder = [...]casStrengthFlags{
+	{needsRuntimeIR: true, needsBackendCompile: true, requireUnstubbed: true},
+	{needsRuntimeIR: false, needsBackendCompile: true, requireUnstubbed: true},
+	{needsRuntimeIR: true, needsBackendCompile: true, requireUnstubbed: false},
+	{needsRuntimeIR: false, needsBackendCompile: true, requireUnstubbed: false},
+	{needsRuntimeIR: true, needsBackendCompile: false, requireUnstubbed: true},
+	{needsRuntimeIR: false, needsBackendCompile: false, requireUnstubbed: true},
+	{needsRuntimeIR: true, needsBackendCompile: false, requireUnstubbed: false},
+}
+
+func forEachStrongerCASFlag(pm PlannedModule, fn func(PlannedModule) bool) {
+	for _, cand := range casStrengthOrder {
+		if pm.NeedsRuntimeIR && !cand.needsRuntimeIR {
+			continue
+		}
+		if pm.NeedsBackendCompile && !cand.needsBackendCompile {
+			continue
+		}
+		if pm.RequireUnstubbed && !cand.requireUnstubbed {
+			continue
+		}
+		if cand.needsRuntimeIR == pm.NeedsRuntimeIR &&
+			cand.needsBackendCompile == pm.NeedsBackendCompile &&
+			cand.requireUnstubbed == pm.RequireUnstubbed {
+			continue
+		}
+		stronger := pm
+		stronger.NeedsRuntimeIR = cand.needsRuntimeIR
+		stronger.NeedsBackendCompile = cand.needsBackendCompile
+		stronger.RequireUnstubbed = cand.requireUnstubbed
+		if fn(stronger) {
+			return
+		}
+	}
+}
+
+// IsCompatibleStrongerModuleCASKey reports whether casKey matches a strictly stronger LFMODCAS6 key for pm.
+func IsCompatibleStrongerModuleCASKey(
+	tcDigest Hash256,
+	pkgName string,
+	pm PlannedModule,
+	resolved map[string]ResolvedModuleArtifact,
+	casKey string,
+) bool {
+	if len(casKey) < 2 || pm.IsVolatile {
+		return false
+	}
+	matched := false
+	forEachStrongerCASFlag(pm, func(stronger PlannedModule) bool {
+		if ComputeModuleCASKeyForModule(tcDigest, pkgName, stronger, resolved) == casKey {
+			matched = true
+			return true
+		}
+		return false
+	})
+	return matched
+}
+
+// MatchCASArtifact probes `<cacheRoot>/modules` for pm's exact LFMODCAS6 key and compatible stronger keys on a miss.
 func MatchCASArtifact(
 	cacheRoot string,
 	tcDigest Hash256,
@@ -573,11 +635,54 @@ func MatchCASArtifact(
 	pm PlannedModule,
 	resolved map[string]ResolvedModuleArtifact,
 ) (ResolvedModuleArtifact, bool) {
+	art, _, ok := MatchCASArtifactAndKey(cacheRoot, tcDigest, pkgName, pm, resolved)
+	return art, ok
+}
+
+// MatchCASArtifactAndKey probes pm's exact LFMODCAS6 key and compatible stronger keys on a miss, returning the matched physical key.
+func MatchCASArtifactAndKey(
+	cacheRoot string,
+	tcDigest Hash256,
+	pkgName string,
+	pm PlannedModule,
+	resolved map[string]ResolvedModuleArtifact,
+) (ResolvedModuleArtifact, string, bool) {
 	if cacheRoot == "" || pm.IsVolatile {
-		return ResolvedModuleArtifact{}, false
+		return ResolvedModuleArtifact{}, "", false
 	}
-	casKey := ComputeModuleCASKeyForModule(tcDigest, pkgName, pm, resolved)
-	return MatchCASArtifactWithKey(cacheRoot, casKey, pm, resolved)
+	exactKey := ComputeModuleCASKeyForModule(tcDigest, pkgName, pm, resolved)
+	return MatchCASArtifactWithExactKey(cacheRoot, tcDigest, pkgName, pm, resolved, exactKey)
+}
+
+// MatchCASArtifactWithExactKey probes exactKey first and compatible stronger LFMODCAS6 keys on a miss, returning the matched physical key.
+func MatchCASArtifactWithExactKey(
+	cacheRoot string,
+	tcDigest Hash256,
+	pkgName string,
+	pm PlannedModule,
+	resolved map[string]ResolvedModuleArtifact,
+	exactKey string,
+) (ResolvedModuleArtifact, string, bool) {
+	if cacheRoot == "" || len(exactKey) < 2 || pm.IsVolatile {
+		return ResolvedModuleArtifact{}, "", false
+	}
+	if art, ok := MatchCASArtifactWithKey(cacheRoot, exactKey, pm, resolved); ok {
+		return art, exactKey, true
+	}
+	var matchedArt ResolvedModuleArtifact
+	var matchedKey string
+	var found bool
+	forEachStrongerCASFlag(pm, func(stronger PlannedModule) bool {
+		candKey := ComputeModuleCASKeyForModule(tcDigest, pkgName, stronger, resolved)
+		if art, ok := MatchCASArtifactWithKey(cacheRoot, candKey, pm, resolved); ok {
+			matchedArt = art
+			matchedKey = candKey
+			found = true
+			return true
+		}
+		return false
+	})
+	return matchedArt, matchedKey, found
 }
 
 // MatchCASArtifactWithKey probes `<cacheRoot>/modules` using a precomputed

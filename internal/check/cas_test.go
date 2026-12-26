@@ -84,6 +84,35 @@ func TestFastModuleMetaUpstreamAxiomDigests(t *testing.T) {
 	}
 }
 
+func TestFastModuleMetaWroteIRReflectsBackendCompile(t *testing.T) {
+	base := checkedModule{
+		pm: workspace.PlannedModule{
+			Module: "Demo.A",
+		},
+		resp: workerCheckResp{
+			OleanExportHash:      "exp-a",
+			ModuleAutomationHash: "auto-a",
+			AxiomDigest:          "ax-a",
+			OleanParts:           []string{"Demo/A.olean"},
+		},
+	}
+	if m := base.fastModuleMeta(nil, nil); m.WroteIR {
+		t.Fatalf("expected WroteIR=false when NeedsRuntimeIR=false, NeedsBackendCompile=false, and IRParts empty")
+	}
+
+	backendCompiled := base
+	backendCompiled.pm.NeedsBackendCompile = true
+	if m := backendCompiled.fastModuleMeta(nil, nil); !m.WroteIR {
+		t.Fatalf("expected WroteIR=true when NeedsBackendCompile=true even with empty IRParts")
+	}
+
+	withIRParts := base
+	withIRParts.resp.IRParts = []string{"Demo/A.ir.sig", "Demo/A.ir"}
+	if m := withIRParts.fastModuleMeta(nil, nil); !m.WroteIR {
+		t.Fatalf("expected WroteIR=true when resp.IRParts is non-empty")
+	}
+}
+
 func findModuleFastMetaFiles(t testing.TB, cacheDir string) map[string]string {
 	t.Helper()
 	out := make(map[string]string)
