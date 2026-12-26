@@ -28,10 +28,11 @@ type Toolchain struct {
 
 // ResolveOptions configures toolchain lookup.
 type ResolveOptions struct {
-	ClientEnv    map[string]string
-	FallbackDirs []string
-	DigestCache  fsutil.FileDigestCache
-	BypassCache  bool
+	ClientEnv      map[string]string
+	FallbackDirs   []string
+	DigestCache    fsutil.FileDigestCache
+	BypassCache    bool
+	ReuseToolchain *Toolchain
 }
 
 // SanitizeToolchainID normalizes an elan toolchain identifier into its directory name.
@@ -63,7 +64,7 @@ func Resolve(ctx context.Context, startPath string, opts ResolveOptions) (Toolch
 		if fbErr != nil {
 			return Toolchain{}, fmt.Errorf("no lean-toolchain file found from %q and elan fallback failed: %w", startPath, fbErr)
 		}
-		return finalizeToolchain(fbID, SanitizeToolchainID(fbID), sysroot, "", hashOpts)
+		return finalizeToolchain(fbID, SanitizeToolchainID(fbID), sysroot, "", hashOpts, opts.ReuseToolchain)
 	}
 
 	sanitized := SanitizeToolchainID(rawID)
@@ -71,7 +72,7 @@ func Resolve(ctx context.Context, startPath string, opts ResolveOptions) (Toolch
 	if err == nil && elanHome != "" {
 		cand := filepath.Join(elanHome, "toolchains", sanitized)
 		if info, statErr := os.Stat(cand); statErr == nil && info.IsDir() {
-			return finalizeToolchain(rawID, sanitized, cand, srcFile, hashOpts)
+			return finalizeToolchain(rawID, sanitized, cand, srcFile, hashOpts, opts.ReuseToolchain)
 		}
 	}
 
@@ -79,15 +80,24 @@ func Resolve(ctx context.Context, startPath string, opts ResolveOptions) (Toolch
 	if fbErr != nil {
 		return Toolchain{}, fmt.Errorf("lean toolchain %q (dir %q) not installed under elan: %w", rawID, sanitized, fbErr)
 	}
-	return finalizeToolchain(rawID, sanitized, sysroot, srcFile, hashOpts)
+	return finalizeToolchain(rawID, sanitized, sysroot, srcFile, hashOpts, opts.ReuseToolchain)
 }
 
-func finalizeToolchain(rawID, sanitized, rawSysroot, srcFile string, hashOpts fsutil.HashOptions) (Toolchain, error) {
-	realSys, err := filepath.EvalSymlinks(rawSysroot)
-	if err != nil {
+func finalizeToolchain(rawID, sanitized, rawSysroot, srcFile string, hashOpts fsutil.HashOptions, reuse *Toolchain) (Toolchain, error) {
+	realSys, evalErr := filepath.EvalSymlinks(rawSysroot)
+	if evalErr != nil {
 		realSys = filepath.Clean(rawSysroot)
 	}
 	sys := SysrootDir(realSys)
+	if evalErr == nil && !hashOpts.NoCache && canReuseToolchainDigest(rawID, realSys, reuse) {
+		return Toolchain{
+			RawID:      rawID,
+			Sanitized:  sanitized,
+			Sysroot:    sys,
+			Digest:     reuse.Digest,
+			SourceFile: srcFile,
+		}, nil
+	}
 	digest, err := computeToolchainDigest(rawID, realSys, sys, hashOpts)
 	if err != nil {
 		return Toolchain{}, err
@@ -99,6 +109,14 @@ func finalizeToolchain(rawID, sanitized, rawSysroot, srcFile string, hashOpts fs
 		Digest:     digest,
 		SourceFile: srcFile,
 	}, nil
+}
+
+func canReuseToolchainDigest(rawID, realSys string, reuse *Toolchain) bool {
+	if reuse == nil || rawID == "" || reuse.RawID != rawID || reuse.Digest.IsZero() || reuse.Sysroot == "" {
+		return false
+	}
+	reuseReal, err := filepath.EvalSymlinks(string(reuse.Sysroot))
+	return err == nil && reuseReal == realSys
 }
 
 func computeToolchainDigest(rawID, realSys string, sys SysrootDir, hashOpts fsutil.HashOptions) (fsutil.Hash256, error) {
