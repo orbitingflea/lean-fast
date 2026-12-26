@@ -1,0 +1,533 @@
+package worker
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/orbitingflea/lean-fast/internal/toolchain"
+)
+
+type workerCheckResp struct {
+	Op            string `json:"op"`
+	ReqID         int    `json:"req_id"`
+	OK            bool   `json:"ok"`
+	Cancelled     bool   `json:"cancelled"`
+	TheoremsTotal int    `json:"theorems_total"`
+	TheoremHits   int    `json:"theorem_hits"`
+	TheoremMisses int    `json:"theorem_misses"`
+	StoredProofs  []struct {
+		Key     string `json:"key"`
+		Payload string `json:"payload"`
+	} `json:"stored_proofs"`
+	Diags []struct {
+		Severity string `json:"severity"`
+		Message  string `json:"message"`
+	} `json:"diags"`
+}
+
+func runWorkerCheckWithProofCache(
+	t *testing.T,
+	ctx context.Context,
+	binPath string,
+	tc toolchain.Toolchain,
+	proofs map[string]string,
+	semOpts []map[string]any,
+	content string,
+) workerCheckResp {
+	t.Helper()
+	if semOpts == nil {
+		semOpts = []map[string]any{}
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outR.Close()
+
+	cmd := exec.CommandContext(ctx, binPath, "--sysroot", tc.Sysroot.String(), "--out-fd", "3", "--proof-cache-rpc")
+	cmd.Env = toolchain.StripUnsafeToolchainEnv(nil, toolchain.SanitizeClientEnv(os.Environ(), nil, nil))
+	cmd.ExtraFiles = []*os.File{outW}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		outW.Close()
+		t.Fatal(err)
+	}
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		outW.Close()
+		t.Fatalf("start worker: %v", err)
+	}
+	_ = outW.Close()
+
+	var writeMu sync.Mutex
+	sendJSON := func(v any) {
+		b, mErr := json.Marshal(v)
+		if mErr != nil {
+			t.Fatalf("marshal frame: %v", mErr)
+		}
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if _, wErr := stdin.Write(append(b, '\n')); wErr != nil {
+			t.Fatalf("write frame: %v", wErr)
+		}
+	}
+
+	sendJSON(map[string]any{
+		"op":                  "init",
+		"toolchain_digest":    tc.Digest.Hex(),
+		"external_env_digest": "test-ext",
+		"is_module":           false,
+		"prelude":             false,
+		"imports":             []any{},
+		"local_arts":          []any{},
+		"semantic_opts":       semOpts,
+	})
+
+	scanner := bufio.NewScanner(outR)
+	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
+
+	var resp workerCheckResp
+	gotCheck := false
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		var hdr struct {
+			Op      string `json:"op"`
+			OK      bool   `json:"ok"`
+			Fatal   string `json:"fatal_err"`
+			ID      int    `json:"id"`
+			Key     string `json:"key"`
+		}
+		if err := json.Unmarshal(line, &hdr); err != nil {
+			t.Fatalf("decode worker frame %q: %v", string(line), err)
+		}
+		switch hdr.Op {
+		case "init_ack":
+			if !hdr.OK {
+				t.Fatalf("worker init failed: %s (stderr: %s)", hdr.Fatal, stderr.String())
+			}
+			sendJSON(map[string]any{
+				"op":            "check",
+				"req_id":        1,
+				"module":        "TestMod",
+				"file_name":     "TestMod.lean",
+				"content":       content,
+				"local_modules": []string{},
+			})
+		case "proof_get":
+			payload, found := proofs[hdr.Key]
+			sendJSON(map[string]any{
+				"op":      "proof_get_resp",
+				"id":      hdr.ID,
+				"found":   found,
+				"payload": payload,
+			})
+		case "check_resp":
+			if err := json.Unmarshal(line, &resp); err != nil {
+				t.Fatalf("decode check_resp: %v", err)
+			}
+			gotCheck = true
+			sendJSON(map[string]any{"op": "shutdown"})
+		}
+	}
+	_ = stdin.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("worker wait: %v (stderr: %s)", err, stderr.String())
+	}
+	if !gotCheck {
+		t.Fatalf("worker exited without check_resp (stderr: %s)", stderr.String())
+	}
+	for _, sp := range resp.StoredProofs {
+		proofs[sp.Key] = sp.Payload
+	}
+	return resp
+}
+
+func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping live Lean worker soundness tests in -short mode")
+	}
+	projDir := t.TempDir()
+	const tcID = "leanprover/lean4:v4.36.0"
+	if err := os.WriteFile(filepath.Join(projDir, "lean-toolchain"), []byte(tcID+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	tc, err := toolchain.Resolve(ctx, projDir, toolchain.ResolveOptions{})
+	if err != nil {
+		skipWithoutLean(t, "skipping live Lean worker soundness test: %s not available: %v", tcID, err)
+	}
+	binPath, err := EnsureWorkerBinary(ctx, t.TempDir(), tc)
+	if err != nil {
+		t.Fatalf("EnsureWorkerBinary: %v", err)
+	}
+
+	t.Run("unattributed_rfl_to_by_rfl_invalidates_downstream", func(t *testing.T) {
+		proofs := make(map[string]string)
+		v1 := strings.Join([]string{
+			"def f (x : Nat) : Nat := x + 1",
+			"theorem h (x : Nat) : f x = x + 1 := rfl",
+			"theorem useH (x : Nat) : f x = x + 1 := by dsimp [h]",
+			"",
+		}, "\n")
+		r1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, v1)
+		if !r1.OK || len(proofs) == 0 {
+			t.Fatalf("v1 should pass and store proofs, ok=%v stored=%d diags=%+v", r1.OK, len(proofs), r1.Diags)
+		}
+		v2 := strings.Join([]string{
+			"def f (x : Nat) : Nat := x + 1",
+			"theorem h (x : Nat) : f x = x + 1 := by rfl",
+			"theorem useH (x : Nat) : f x = x + 1 := by dsimp [h]",
+			"",
+		}, "\n")
+		r2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, v2)
+		if r2.OK {
+			t.Fatalf("v2 must fail when unattributed rfl becomes by rfl, got ok=true hits=%d", r2.TheoremHits)
+		}
+	})
+
+	t.Run("tactic_erased_plain_value_decl_invalidates_cached_theorem", func(t *testing.T) {
+		proofs := make(map[string]string)
+		v1 := strings.Join([]string{
+			"def anchor : Nat := 0",
+			"def cfg : Nat := 1",
+			"theorem useCfg : True := by",
+			"  have : cfg = 1 := rfl",
+			"  trivial",
+			"",
+		}, "\n")
+		r1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, v1)
+		if !r1.OK || len(proofs) == 0 {
+			t.Fatalf("v1 should pass and store proofs, ok=%v stored=%d diags=%+v", r1.OK, len(proofs), r1.Diags)
+		}
+		v2 := strings.Join([]string{
+			"def anchor : Nat := 0",
+			"def cfg : Nat := 2",
+			"theorem useCfg : True := by",
+			"  have : cfg = 1 := rfl",
+			"  trivial",
+			"",
+		}, "\n")
+		r2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, v2)
+		if r2.OK {
+			t.Fatalf("v2 must fail when tactic-erased plainValueDecl cfg changes, got ok=true hits=%d", r2.TheoremHits)
+		}
+	})
+
+	t.Run("decl_namespace_shadowing_invalidates_cached_theorem", func(t *testing.T) {
+		proofs := make(map[string]string)
+		v1 := strings.Join([]string{
+			"def cfg : Nat := 1",
+			"theorem N.useCfg : True := by",
+			"  have : cfg = 1 := rfl",
+			"  trivial",
+			"",
+		}, "\n")
+		r1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, v1)
+		if !r1.OK || len(proofs) == 0 {
+			t.Fatalf("v1 should pass and store proofs, ok=%v stored=%d diags=%+v", r1.OK, len(proofs), r1.Diags)
+		}
+		v2 := strings.Join([]string{
+			"def cfg : Nat := 1",
+			"def N.cfg : Nat := 2",
+			"theorem N.useCfg : True := by",
+			"  have : cfg = 1 := rfl",
+			"  trivial",
+			"",
+		}, "\n")
+		r2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, v2)
+		if r2.OK {
+			t.Fatalf("v2 must fail when N.cfg shadows global cfg in N.useCfg, got ok=true hits=%d", r2.TheoremHits)
+		}
+	})
+
+	t.Run("guard_msgs_print_disables_stub_replay", func(t *testing.T) {
+		proofs := make(map[string]string)
+		v1 := strings.Join([]string{
+			"def anchor : Nat := 0",
+			"theorem simple : True := True.intro",
+			"/--",
+			"info: theorem simple : True :=",
+			"sorry",
+			"-/",
+			"#guard_msgs in",
+			"#print simple",
+			"def tailEdit := 1",
+			"",
+		}, "\n")
+		r1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, v1)
+		if r1.OK {
+			t.Fatalf("v1 must fail because #print simple outputs True.intro, not sorry")
+		}
+		v2 := strings.Replace(v1, "def tailEdit := 1", "def tailEdit := 2", 1)
+		r2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, v2)
+		if r2.OK || r2.TheoremHits != 0 {
+			t.Fatalf("v2 must still fail with zero stub hits, got ok=%v hits=%d", r2.OK, r2.TheoremHits)
+		}
+	})
+
+	t.Run("backward_dsimp_useDefEqAttr_false_gates_stubbing", func(t *testing.T) {
+		proofs := make(map[string]string)
+		v1 := strings.Join([]string{
+			"def anchor : Nat := 0",
+			"theorem eq1 : 1 + 1 = 2 := by exact Eq.refl 2",
+			"theorem useEq1 : 1 + 1 = 2 := by dsimp [eq1]",
+			"def tail := 1",
+			"",
+		}, "\n")
+		opts := []map[string]any{
+			{"name": "backward.dsimp.useDefEqAttr", "value": false},
+		}
+		r1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, opts, v1)
+		if !r1.OK {
+			t.Fatalf("v1 with -Dbackward.dsimp.useDefEqAttr=false should pass, diags=%+v", r1.Diags)
+		}
+		v2 := strings.Replace(v1, "def tail := 1", "def tail := 2", 1)
+		r2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, opts, v2)
+		if !r2.OK || r2.TheoremHits != 0 {
+			t.Fatalf("v2 with -Dbackward.dsimp.useDefEqAttr=false must pass without stubbing, got ok=%v hits=%d diags=%+v", r2.OK, r2.TheoremHits, r2.Diags)
+		}
+
+		proofs2 := make(map[string]string)
+		v1Inline := strings.Join([]string{
+			"def anchor : Nat := 0",
+			"theorem eq1 : 1 + 1 = 2 := by exact Eq.refl 2",
+			"set_option backward.dsimp.useDefEqAttr false",
+			"theorem useEq1 : 1 + 1 = 2 := by dsimp [eq1]",
+			"def tail := 1",
+			"",
+		}, "\n")
+		r1i := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs2, nil, v1Inline)
+		if !r1i.OK {
+			t.Fatalf("v1Inline should pass, diags=%+v", r1i.Diags)
+		}
+		v2Inline := strings.Replace(v1Inline, "def tail := 1", "def tail := 2", 1)
+		r2i := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs2, nil, v2Inline)
+		if !r2i.OK || r2i.TheoremHits != 0 {
+			t.Fatalf("v2Inline must pass without stubbing, got ok=%v hits=%d diags=%+v", r2i.OK, r2i.TheoremHits, r2i.Diags)
+		}
+	})
+
+	t.Run("mutual_cycle_does_not_poison_merkle_memo", func(t *testing.T) {
+		buildDir := t.TempDir()
+		pkgDir := filepath.Join(buildDir, "Worker")
+		if err := os.MkdirAll(pkgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, mod := range []string{"Crypto", "Hashing"} {
+			src, rErr := embeddedWorkerFS.ReadFile("src/Worker/" + mod + ".lean")
+			if rErr != nil {
+				t.Fatal(rErr)
+			}
+			if wErr := os.WriteFile(filepath.Join(pkgDir, mod+".lean"), src, 0o600); wErr != nil {
+				t.Fatal(wErr)
+			}
+		}
+		cSupportFile := filepath.Join(buildDir, "worker_io.c")
+		if err := os.WriteFile(cSupportFile, embeddedWorkerCSupport, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fixtureSrc := strings.Join([]string{
+			"def acyc : Nat := 1",
+			"mutual",
+			"  unsafe def mA : Nat → Nat",
+			"    | 0 => 1",
+			"    | n + 1 => mB n",
+			"  unsafe def mB : Nat → Nat",
+			"    | 0 => 0",
+			"    | n + 1 => mA n",
+			"end",
+			"",
+		}, "\n")
+		fixtureLean := filepath.Join(buildDir, "CycleFixture.lean")
+		if err := os.WriteFile(fixtureLean, []byte(fixtureSrc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		driverSrc := strings.Join([]string{
+			"import Lean",
+			"import Worker.Crypto",
+			"import Worker.Hashing",
+			"",
+			"open Lean LeanFastWorker",
+			"",
+			"def main (args : List String) : IO Unit := do",
+			"  let [sysroot, searchDir] := args | throw <| IO.userError \"expected <sysroot> <searchDir>\"",
+			"  Lean.initSearchPath sysroot [searchDir]",
+			"  let env ← importModules #[{ module := `CycleFixture }] {}",
+			"  let some idx := env.getModuleIdx? `CycleFixture | throw <| IO.userError \"missing CycleFixture\"",
+			"  let localMods : Std.HashSet ModuleIdx := ({} : Std.HashSet ModuleIdx).insert idx",
+			"  let envPriv := env.setExporting false",
+			"  let envPub := env.setExporting true",
+			"  let sharedMemo ← IO.mkRef ({} : MerkleState)",
+			"  let freshMemo ← IO.mkRef ({} : MerkleState)",
+			"  let some _ ← computeMerkleConstSig envPriv envPub localMods sharedMemo `acyc | throw <| IO.userError \"missing acyc\"",
+			"  let some _ ← computeMerkleConstSig envPriv envPub localMods sharedMemo `mA | throw <| IO.userError \"missing mA\"",
+			"  let stAfterA ← sharedMemo.get",
+			"  if !stAfterA.memo.contains `acyc then throw <| IO.userError \"expected acyc memoized\"",
+			"  if stAfterA.memo.contains `mA || stAfterA.memo.contains `mB then",
+			"    throw <| IO.userError \"cycle-truncated mutual constant was memoized\"",
+			"  let some dBShared ← computeMerkleConstSig envPriv envPub localMods sharedMemo `mB | throw <| IO.userError \"missing mB shared\"",
+			"  let some dBFresh ← computeMerkleConstSig envPriv envPub localMods freshMemo `mB | throw <| IO.userError \"missing mB fresh\"",
+			"  if dBShared != dBFresh then",
+			"    throw <| IO.userError s!\"shared memo diverged from fresh: {bytesToHex dBShared} != {bytesToHex dBFresh}\"",
+			"",
+		}, "\n")
+		driverLean := filepath.Join(buildDir, "Main.lean")
+		if err := os.WriteFile(driverLean, []byte(driverSrc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cleanEnv := workerBuildEnv(os.Environ(), buildDir)
+		fixCmd := exec.CommandContext(ctx, tc.Sysroot.BinLean(), "-R", buildDir, "-o", filepath.Join(buildDir, "CycleFixture.olean"), fixtureLean)
+		fixCmd.Dir = buildDir
+		fixCmd.Env = cleanEnv
+		if out, err := fixCmd.CombinedOutput(); err != nil {
+			t.Fatalf("compile CycleFixture.lean: %v\n%s", err, string(out))
+		}
+		var cFiles []string
+		cFiles = append(cFiles, cSupportFile)
+		for _, spec := range []struct{ src, olean, c string }{
+			{filepath.Join(pkgDir, "Crypto.lean"), filepath.Join(pkgDir, "Crypto.olean"), filepath.Join(pkgDir, "Crypto.c")},
+			{filepath.Join(pkgDir, "Hashing.lean"), filepath.Join(pkgDir, "Hashing.olean"), filepath.Join(pkgDir, "Hashing.c")},
+			{driverLean, filepath.Join(buildDir, "Main.olean"), filepath.Join(buildDir, "Main.c")},
+		} {
+			cmd := exec.CommandContext(ctx, tc.Sysroot.BinLean(), "-R", buildDir, "-Dweak.compiler.postponeCompile=false", "-o", spec.olean, "-c", spec.c, spec.src)
+			cmd.Dir = buildDir
+			cmd.Env = cleanEnv
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("compile %s: %v\n%s", filepath.Base(spec.src), err, string(out))
+			}
+			cFiles = append(cFiles, spec.c)
+		}
+		driverBin := filepath.Join(buildDir, "cycle-driver")
+		if runtime.GOOS == "windows" {
+			driverBin += ".exe"
+		}
+		libDir := string(tc.Sysroot.LibLeanDir())
+		leancArgs := append([]string{"-O3"}, cFiles...)
+		leancArgs = append(leancArgs, "-L"+libDir, "-lleanshared", "-Wl,-rpath,"+libDir)
+		switch runtime.GOOS {
+		case "darwin":
+			leancArgs = append(leancArgs, "-Wl,-export_dynamic")
+		case "windows":
+		default:
+			leancArgs = append(leancArgs, "-Wl,--export-dynamic")
+		}
+		leancArgs = append(leancArgs, "-o", driverBin)
+		linkCmd := exec.CommandContext(ctx, tc.Sysroot.BinLeanc(), leancArgs...)
+		linkCmd.Dir = buildDir
+		linkCmd.Env = cleanEnv
+		if out, err := linkCmd.CombinedOutput(); err != nil {
+			t.Fatalf("link cycle-driver: %v\n%s", err, string(out))
+		}
+		runCmd := exec.CommandContext(ctx, driverBin, tc.Sysroot.String(), buildDir)
+		runCmd.Env = cleanEnv
+		if out, err := runCmd.CombinedOutput(); err != nil {
+			t.Fatalf("cycle-driver failed: %v\n%s", err, string(out))
+		}
+	})
+
+	t.Run("stdin_eof_triggers_active_cancels", func(t *testing.T) {
+		outR, outW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer outR.Close()
+
+		cmd := exec.CommandContext(ctx, binPath, "--sysroot", tc.Sysroot.String(), "--out-fd", "3")
+		cmd.Env = toolchain.StripUnsafeToolchainEnv(nil, toolchain.SanitizeClientEnv(os.Environ(), nil, nil))
+		cmd.ExtraFiles = []*os.File{outW}
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			outW.Close()
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			outW.Close()
+			t.Fatalf("start worker: %v", err)
+		}
+		_ = outW.Close()
+
+		initMsg := `{"op":"init","is_module":false,"prelude":false,"imports":[{"module":"Lean"}],"local_arts":[],"semantic_opts":[]}` + "\n"
+		if _, err := io.WriteString(stdin, initMsg); err != nil {
+			t.Fatal(err)
+		}
+		scanner := bufio.NewScanner(outR)
+		if !scanner.Scan() {
+			t.Fatal("missing init_ack")
+		}
+
+		slowSrc := strings.Join([]string{
+			"import Lean",
+			"open Lean Elab Tactic in",
+			"theorem slow : True := by",
+			"  run_tac do",
+			"    for _ in [0:10000] do",
+			"      Core.checkInterrupted",
+			"      IO.sleep 10",
+			"  trivial",
+			"",
+		}, "\n")
+		checkPayload, err := json.Marshal(map[string]any{
+			"op":            "check",
+			"req_id":        1,
+			"module":        "SlowMod",
+			"file_name":     "SlowMod.lean",
+			"content":       slowSrc,
+			"local_modules": []string{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stdin.Write(append(checkPayload, '\n')); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(150 * time.Millisecond)
+		startClose := time.Now()
+		_ = stdin.Close()
+
+		type eofResult struct {
+			resp    workerCheckResp
+			gotResp bool
+			err     error
+		}
+		done := make(chan eofResult, 1)
+		go func() {
+			var res eofResult
+			for scanner.Scan() {
+				var frame workerCheckResp
+				if jErr := json.Unmarshal(scanner.Bytes(), &frame); jErr == nil && frame.Op == "check_resp" {
+					res.resp = frame
+					res.gotResp = true
+				}
+			}
+			res.err = cmd.Wait()
+			done <- res
+		}()
+		select {
+		case res := <-done:
+			if res.err != nil {
+				t.Fatalf("worker exited with error on stdin EOF: %v", res.err)
+			}
+			if !res.gotResp || !res.resp.Cancelled || res.resp.OK {
+				t.Fatalf("expected cancelled check_resp on stdin EOF, got gotResp=%v resp=%+v", res.gotResp, res.resp)
+			}
+			if elapsed := time.Since(startClose); elapsed > 10*time.Second {
+				t.Fatalf("worker took too long (%v) to cancel on stdin EOF", elapsed)
+			}
+		case <-time.After(15 * time.Second):
+			_ = cmd.Process.Kill()
+			t.Fatal("worker did not cancel in-flight check on stdin EOF")
+		}
+	})
+}

@@ -60,21 +60,29 @@ func (a SourceAnalysis) NeedsDirectNoCache() bool {
 
 var ambientIOTokens = []string{
 	"FS.Handle.mk", "FS.Handle.lock", "FS.Handle.tryLock", "FS.Handle.unlock",
+	"FS.Handle.read", "FS.Handle.readToEnd", "FS.Handle.readBinToEnd", "FS.Handle.readBinToEndInto",
+	"FS.Handle.getLine", "FS.Handle.lines", "FS.Handle.write", "FS.Handle.truncate", "FS.Handle.isTty",
 	"FS.readFile", "FS.lines", "FS.readBinFile", "FS.writeFile", "FS.writeBinFile",
 	"FS.createDir", "FS.createDirAll", "FS.removeFile", "FS.removeDir", "FS.removeDirAll",
 	"FS.rename", "FS.realPath", "FS.dirExists", "FS.fileExists", "FS.pathExists",
 	"FS.isDir", "FS.walkDir", "FS.readDir", "FS.withFile",
 	"FS.createTempFile", "FS.withTempFile", "FS.createTempDir", "FS.withTempDir", "FS.hardLink",
-	"Process.run", "Process.output", "Process.spawn", "Process.exit",
+	"Process.run", "Process.output", "Process.spawn", "Process.exit", "Process.forceExit",
 	"Process.getCurrentDir", "Process.setCurrentDir", "Process.getPID",
 	"IO.currentDir", "realPathNormalized", "IO.appPath", "IO.appDir", "IO.realPath",
-	"IO.setEnv", "IO.setAccessRights", "IO.getStdin",
+	"IO.setEnv", "IO.setAccessRights", "IO.getStdin", "IO.getTID",
 	"IO.rand", "IO.getRandomBytes", "IO.monoMsNow", "IO.monoNanosNow",
+	"IO.Prim.getEnv", "IO.Prim.Handle.mk", "IO.Prim.readDir", "IO.Prim.realPath",
+	"IO.Prim.getRandomBytes", "IO.Prim.monoMsNow", "IO.Prim.monoNanosNow", "IO.Prim.setAccessRights",
+	"IO.Prim.currentDir", "IO.Prim.appPath", "IO.Prim.removeFile", "IO.Prim.removeDir",
+	"IO.Prim.createDir", "IO.Prim.rename", "IO.Prim.hardLink", "IO.Prim.createTempFile",
+	"IO.Prim.createTempDir", "IO.Prim.metadata", "IO.Prim.symlinkMetadata",
 	"Timestamp.now", "PlainDateTime.now", "PlainDate.now", "ZonedDateTime.now", "DateTime.now",
 	"System.FilePath.readDir", "System.FilePath.walkDir", "System.FilePath.pathExists",
-	"System.FilePath.isDir", "System.FilePath.metadata",
+	"System.FilePath.isDir", "System.FilePath.metadata", "System.FilePath.symlinkMetadata",
 	"FilePath.readDir", "FilePath.walkDir", "FilePath.pathExists", "FilePath.isDir", "FilePath.metadata",
-	".pathExists", ".readDir", ".walkDir", ".isDir", ".metadata",
+	"FilePath.symlinkMetadata",
+	".pathExists", ".readDir", ".walkDir", ".isDir", ".metadata", ".symlinkMetadata",
 	"unsafeIO", "unsafeBaseIO", "unsafeEIO",
 }
 
@@ -108,17 +116,34 @@ var minImportsTokens = []string{"minImports", "min_imports", "import_bumps", "li
 var (
 	openedIOFSBareTokens = []string{
 		"Handle.mk", "Handle.lock", "Handle.tryLock", "Handle.unlock",
+		"Handle.read", "Handle.readToEnd", "Handle.readBinToEnd", "Handle.readBinToEndInto",
+		"Handle.getLine", "Handle.lines", "Handle.write", "Handle.truncate", "Handle.isTty",
 		"readFile", "lines", "readBinFile", "writeFile", "writeBinFile",
 		"createDir", "createDirAll", "removeFile", "removeDir", "removeDirAll",
 		"rename", "realPath", "dirExists", "fileExists", "pathExists",
 		"isDir", "walkDir", "readDir", "withFile",
 		"createTempFile", "withTempFile", "createTempDir", "withTempDir", "hardLink",
 	}
-	openedIOProcessBareTokens = []string{"run", "output", "spawn", "exit", "getCurrentDir", "setCurrentDir", "getPID"}
-	openedFilePathBareTokens  = []string{"readDir", "walkDir", "pathExists", "isDir", "metadata"}
+	openedIOFSHandleBareTokens = []string{
+		"mk", "lock", "tryLock", "unlock",
+		"readToEnd", "readBinToEnd", "readBinToEndInto", "truncate", "isTty",
+	}
+	openedIOPrimBareTokens = []string{
+		"getEnv", "Handle.mk", "readDir", "realPath", "getRandomBytes", "monoMsNow",
+		"monoNanosNow", "setAccessRights", "currentDir", "appPath", "removeFile",
+		"removeDir", "createDir", "rename", "hardLink", "createTempFile",
+		"createTempDir", "metadata", "symlinkMetadata",
+	}
+	openedIOProcessBareTokens = []string{"run", "output", "spawn", "exit", "forceExit", "getCurrentDir", "setCurrentDir", "getPID"}
+	openedFilePathBareTokens  = []string{"readDir", "walkDir", "pathExists", "isDir", "metadata", "symlinkMetadata"}
 	openedIOBareTokens        = []string{
 		"currentDir", "appPath", "appDir", "realPath", "setEnv", "setAccessRights",
-		"getStdin", "rand", "getRandomBytes", "monoMsNow", "monoNanosNow",
+		"getStdin", "getTID", "rand", "getRandomBytes", "monoMsNow", "monoNanosNow",
+		"Prim.getEnv", "Prim.Handle.mk", "Prim.readDir", "Prim.realPath",
+		"Prim.getRandomBytes", "Prim.monoMsNow", "Prim.monoNanosNow", "Prim.setAccessRights",
+		"Prim.currentDir", "Prim.appPath", "Prim.removeFile", "Prim.removeDir",
+		"Prim.createDir", "Prim.rename", "Prim.hardLink", "Prim.createTempFile",
+		"Prim.createTempDir", "Prim.metadata", "Prim.symlinkMetadata",
 	}
 )
 
@@ -440,41 +465,52 @@ func containsKeyword(masked, kw string) bool {
 	return found
 }
 
+func containsAnyKeyword(masked string, tokens []string) bool {
+	for _, tok := range tokens {
+		if containsKeyword(masked, tok) {
+			return true
+		}
+	}
+	return false
+}
+
 func hasOpenedAmbientNamespaceCall(masked string) bool {
 	openedIO := hasOpenNamespace(masked, "IO")
 	openedSys := hasOpenNamespace(masked, "System")
 	openedFS := hasOpenNamespace(masked, "IO.FS") || (openedIO && hasOpenNamespace(masked, "FS"))
+	openedFSHandle := hasOpenNamespace(masked, "IO.FS.Handle") ||
+		(openedIO && hasOpenNamespace(masked, "FS.Handle")) ||
+		(openedFS && hasOpenNamespace(masked, "Handle"))
+	openedPrim := hasOpenNamespace(masked, "IO.Prim") || (openedIO && hasOpenNamespace(masked, "Prim"))
+	openedPrimHandle := hasOpenNamespace(masked, "IO.Prim.Handle") ||
+		(openedIO && hasOpenNamespace(masked, "Prim.Handle")) ||
+		(openedPrim && hasOpenNamespace(masked, "Handle"))
 	openedProc := hasOpenNamespace(masked, "IO.Process") || (openedIO && hasOpenNamespace(masked, "Process"))
 	openedPath := hasOpenNamespace(masked, "System.FilePath") || (openedSys && hasOpenNamespace(masked, "FilePath"))
 	if openedFS && containsAnyToken(masked, openedIOFSBareTokens) {
 		return true
 	}
-	if openedProc {
-		for _, tok := range openedIOProcessBareTokens {
-			if containsKeyword(masked, tok) {
-				return true
-			}
-		}
+	if (openedFSHandle || openedPrimHandle) && containsAnyKeyword(masked, openedIOFSHandleBareTokens) {
+		return true
 	}
-	if openedPath {
-		for _, tok := range openedFilePathBareTokens {
-			if containsKeyword(masked, tok) {
-				return true
-			}
-		}
+	if openedPrim && containsAnyKeyword(masked, openedIOPrimBareTokens) {
+		return true
 	}
-	if openedIO {
-		for _, tok := range openedIOBareTokens {
-			if containsKeyword(masked, tok) {
-				return true
-			}
-		}
+	if openedProc && containsAnyKeyword(masked, openedIOProcessBareTokens) {
+		return true
+	}
+	if openedPath && containsAnyKeyword(masked, openedFilePathBareTokens) {
+		return true
+	}
+	if openedIO && containsAnyKeyword(masked, openedIOBareTokens) {
+		return true
 	}
 	return false
 }
 
 func hasOpenNamespace(masked, ns string) bool {
 	found := false
+	rootNS := "_root_." + ns
 	forEachKeywordPos(masked, "open", func(start, end int) bool {
 		p := end
 		if p >= len(masked) || (masked[p] != ' ' && masked[p] != '\t' && masked[p] != '\r' && masked[p] != '\n') {
@@ -486,7 +522,7 @@ func hasOpenNamespace(masked, ns string) bool {
 		if inIdx := indexKeyword(clause, "in"); inIdx >= 0 {
 			clause = clause[:inIdx]
 		}
-		if containsKeyword(clause, ns) {
+		if containsKeyword(clause, ns) || containsKeyword(clause, rootNS) {
 			found = true
 			return false
 		}
@@ -795,8 +831,6 @@ func classifySingleInit(masked string, kwStart, kwEnd int) (pure, opaque bool) {
 	return false, true
 }
 
-// isDeterministicLinterOrNoopInit allows only `initialize [Lean.Elab.Command.]add(Module)Linter <name>`
-// or `initialize pure ()` to remain non-opaque (still flagged HasImpureInit + DefinesIOMetaprogram).
 func isDeterministicLinterOrNoopInit(masked string, p, indent int) bool {
 	if strings.HasPrefix(masked[p:], "pure") && (p+4 < len(masked) && isASCIIWS(masked[p+4])) {
 		q := skipWS(masked, p+4)
@@ -806,8 +840,7 @@ func isDeterministicLinterOrNoopInit(masked string, p, indent int) bool {
 	}
 	fn := readQualIdent(masked, p)
 	switch fn {
-	case "addLinter", "Lean.Elab.Command.addLinter", "Elab.Command.addLinter", "Command.addLinter",
-		"addModuleLinter", "Lean.Elab.Command.addModuleLinter", "Elab.Command.addModuleLinter", "Command.addModuleLinter":
+	case "addLinter", "Lean.Elab.Command.addLinter", "Elab.Command.addLinter", "Command.addLinter":
 		q := skipWS(masked, p+len(fn))
 		if arg := readQualIdent(masked, q); arg != "" {
 			return isCleanDeclEnd(masked, q+len(arg), indent)

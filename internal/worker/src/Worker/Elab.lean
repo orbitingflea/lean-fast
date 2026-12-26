@@ -511,6 +511,7 @@ def buildTheoremCacheRecord?
     (addedTop : Array AsyncConstantInfo)
     (addedFull : Array ConstantInfo)
     (sorryOwners : Array Name)
+    (surfaceConsts : Array Name)
     (localModIdxs : Std.HashSet ModuleIdx)
     (memoRef : IO.Ref MerkleState)
     (localAxiomOverlay : NameMap (Array Name))
@@ -532,7 +533,7 @@ def buildTheoremCacheRecord?
     }
 
   let newNames : NameSet := addedFull.foldl (fun s c => s.insert c.name) topNames
-  let mut usedAll : Array Name := #[]
+  let mut usedAll : Array Name := surfaceConsts
   for ci in addedFull do
     if ci.type.hasSorry && topNames.contains ci.name then
       return none
@@ -887,11 +888,12 @@ structure WarmState where
 
 
 structure DeferredMiss where
-  keyHex     : String
-  anchorByte : Nat
-  clampedEnd : Nat
-  preEnv     : Environment
-  postEnv    : Environment
+  keyHex        : String
+  anchorByte    : Nat
+  clampedEnd    : Nat
+  preEnv        : Environment
+  postEnv       : Environment
+  surfaceConsts : Array Name
 
 inductive CmdPayload where
   | terminal (raw : RawCmdRun)

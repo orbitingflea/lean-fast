@@ -179,3 +179,141 @@ exit "$status"
 func shSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
+
+func TestWorkerBuildEnvScrubsHostVarsAndForcesEmptyLakeCacheDir(t *testing.T) {
+	environ := []string{
+		"PATH=/usr/bin:/bin",
+		"HOME=/tmp/host-home",
+		"LAKE_CACHE_DIR=/tmp/host-lake-cache",
+		"LEAN_PATH=/evil/lean-path",
+		"LEAN_SRC_PATH=/evil/src-path",
+		"LEAN_SYSROOT=/evil/sysroot",
+		"LAKE=/evil/lake",
+		"LAKE_CONFIG=/evil/lakefile",
+		"LEAN_FAST_DONOR=/tmp/donor",
+		"LEAN_FAST_CACHE_DIR=/tmp/cache",
+		"CFLAGS=-O0 -DPOISON",
+		"LD_PRELOAD=/evil/preload.so",
+		"UNRELATED_HOST_VAR=leak",
+		"MY_SECRET_TOKEN=topsecret",
+	}
+	got := workerBuildEnv(environ, "/tmp/worker-build")
+	envMap := make(map[string]string, len(got))
+	for _, kv := range got {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok {
+			envMap[k] = v
+		}
+	}
+	if envMap["PATH"] != "/usr/bin:/bin" || envMap["HOME"] != "/tmp/host-home" {
+		t.Fatalf("expected allowlisted env vars preserved, got %v", envMap)
+	}
+	if val, ok := envMap["LAKE_CACHE_DIR"]; !ok || val != "" {
+		t.Fatalf("expected LAKE_CACHE_DIR=\"\", got ok=%v val=%q", ok, val)
+	}
+	if envMap["LEAN_PATH"] != "/tmp/worker-build" {
+		t.Fatalf("expected LEAN_PATH=/tmp/worker-build, got %q", envMap["LEAN_PATH"])
+	}
+	for _, forbidden := range []string{
+		"LEAN_SRC_PATH",
+		"LEAN_SYSROOT",
+		"LAKE",
+		"LAKE_CONFIG",
+		"LEAN_FAST_DONOR",
+		"LEAN_FAST_CACHE_DIR",
+		"CFLAGS",
+		"LD_PRELOAD",
+		"UNRELATED_HOST_VAR",
+		"MY_SECRET_TOKEN",
+	} {
+		if _, exists := envMap[forbidden]; exists {
+			t.Fatalf("expected %q stripped from workerBuildEnv, got %v", forbidden, envMap)
+		}
+	}
+}
+
+func TestEnsureWorkerBinaryScrubsChildEnv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell wrapper test")
+	}
+	fakeSysroot := t.TempDir()
+	binDir := filepath.Join(fakeSysroot, "bin")
+	libDir := filepath.Join(fakeSysroot, "lib", "lean")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(libDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	envDump := filepath.Join(t.TempDir(), "lean-env.txt")
+	fakeLean := fmt.Sprintf(`#!/bin/sh
+env > %s
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o|-c)
+      : > "$2"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+`, shSingleQuote(envDump))
+	fakeLeanc := `#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o)
+      out="$2"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+printf '#!/bin/sh\nexit 0\n' > "$out"
+chmod +x "$out"
+`
+	if err := os.WriteFile(filepath.Join(binDir, "lean"), []byte(fakeLean), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "leanc"), []byte(fakeLeanc), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("LAKE_CACHE_DIR", "/tmp/poison-lake-cache")
+	t.Setenv("CFLAGS", "-DPOISON_HOST_FLAG")
+	t.Setenv("UNRELATED_HOST_VAR", "should-not-leak")
+	t.Setenv("MY_SECRET_TOKEN", "secret-val")
+	t.Setenv("LEAN_FAST_DONOR", "/tmp/donor")
+
+	tc := toolchain.Toolchain{
+		RawID:     "fake/lean4:env-test",
+		Sanitized: "fake--lean4---env-test",
+		Digest:    fsutil.Hash256{9, 8, 7},
+		Sysroot:   toolchain.SysrootDir(fakeSysroot),
+	}
+	if _, err := EnsureWorkerBinary(context.Background(), t.TempDir(), tc); err != nil {
+		t.Fatalf("EnsureWorkerBinary: %v", err)
+	}
+	raw, err := os.ReadFile(envDump)
+	if err != nil {
+		t.Fatalf("read env dump: %v", err)
+	}
+	gotEnv := make(map[string]string)
+	for _, line := range strings.Split(string(raw), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			gotEnv[k] = v
+		}
+	}
+	if v, ok := gotEnv["LAKE_CACHE_DIR"]; !ok || v != "" {
+		t.Fatalf("expected LAKE_CACHE_DIR=\"\", got ok=%v v=%q", ok, v)
+	}
+	for _, forbidden := range []string{"CFLAGS", "UNRELATED_HOST_VAR", "MY_SECRET_TOKEN", "LEAN_FAST_DONOR"} {
+		if _, exists := gotEnv[forbidden]; exists {
+			t.Fatalf("expected host var %q scrubbed from EnsureWorkerBinary child env", forbidden)
+		}
+	}
+}
