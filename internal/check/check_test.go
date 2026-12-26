@@ -2450,14 +2450,19 @@ exit 0
 					if !sleepChild && !spiked.Load() {
 						// Synchronize on the shell stub completing its log and JSON output
 						// before reporting the RAM spike.
+						synced := false
 						deadline := time.Now().Add(5 * time.Second)
 						for time.Now().Before(deadline) {
 							if _, err := os.Stat(evalDone); err == nil {
 								if runtime.GOOS != "linux" || !isPIDAlive(pid) {
+									synced = true
 									break
 								}
 							}
 							time.Sleep(5 * time.Millisecond)
+						}
+						if !synced {
+							t.Errorf("timed out waiting for lakefile evaluator %d to complete before RAM spike", pid)
 						}
 					}
 					spiked.Store(true)
@@ -2560,14 +2565,6 @@ func readProcStatDetails(pid int) (ppid, pgrp int, startTime string, ok bool) {
 	return ppid, pgrp, fields[19], ppid > 0 && pgrp > 0
 }
 
-func readProcComm(pid int) string {
-	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(raw))
-}
-
 func readPIDFile(pidFile string) (int, bool) {
 	raw, err := os.ReadFile(pidFile)
 	if err != nil {
@@ -2617,23 +2614,12 @@ func (g *testPIDGuard) killBestEffort() {
 	g.mu.Lock()
 	pid, wantStart := g.pid, g.startTime
 	g.mu.Unlock()
-	if pid <= 0 {
-		var ok bool
-		pid, ok = readPIDFile(g.pidFile)
-		if !ok {
-			return
-		}
+	if pid <= 0 || wantStart == "" {
+		return
 	}
 	if runtime.GOOS == "linux" {
-		if wantStart != "" {
-			if _, _, curStart, ok := readProcStatDetails(pid); !ok || curStart != wantStart {
-				return
-			}
-		} else {
-			comm := readProcComm(pid)
-			if comm != "sleep" && comm != "sh" {
-				return
-			}
+		if _, _, curStart, ok := readProcStatDetails(pid); !ok || curStart != wantStart {
+			return
 		}
 	}
 	if proc, err := os.FindProcess(pid); err == nil {
@@ -2705,12 +2691,11 @@ func TestDynamicLakefileEvalWatchdogKillsSeparateProcessGroupDescendant(t *testi
 			}
 			checkedDesc.Do(func() {
 				ppid, descPGID, descStart, statOK := readProcStatDetails(descPID)
-				if statOK {
-					descGuard.record(descPID, descStart)
-				}
 				if !statOK || ppid != pid || descPGID == pgid {
 					t.Errorf("expected descendant %d to be child of %d in separate pgid (got ppid=%d descPGID=%d evalPGID=%d ok=%v)",
 						descPID, pid, ppid, descPGID, pgid, statOK)
+				} else {
+					descGuard.record(descPID, descStart)
 				}
 				if anon := readProcessTreeAnonBytesWithGroup(pid, pgid, false); anon <= 0 {
 					t.Errorf("expected readProcessTreeAnonBytesWithGroup(%d, %d, false) > 0, got %d", pid, pgid, anon)

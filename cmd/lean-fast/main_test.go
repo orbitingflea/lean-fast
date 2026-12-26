@@ -71,6 +71,20 @@ func TestVersionAndHelp(t *testing.T) {
 						}
 					}
 				}
+				switch sub {
+				case "status":
+					if !strings.Contains(text, "unused by status") || !strings.Contains(text, "status takes no lock") {
+						t.Fatalf("run(%v) help missing status shared-flag notes: %s", args, text)
+					}
+				case "fetch-deps":
+					if !strings.Contains(text, "unused by fetch-deps") || !strings.Contains(text, "fetch-deps takes no lock") {
+						t.Fatalf("run(%v) help missing fetch-deps shared-flag notes: %s", args, text)
+					}
+				case "clean":
+					if !strings.Contains(text, "unused by clean") {
+						t.Fatalf("run(%v) help missing clean shared-flag notes: %s", args, text)
+					}
+				}
 			}
 		}
 

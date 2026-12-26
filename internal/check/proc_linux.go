@@ -81,7 +81,10 @@ func killProcessTreePidfd(rootPID, selfPID int) error {
 }
 
 func killSubtreePidfd(curPID, curFD, depth, selfPID int, visited map[int]struct{}) error {
-	if pidfdSendSignalFn(curFD, 0) != nil {
+	if err := pidfdSendSignalFn(curFD, 0); err != nil {
+		if errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EPERM) {
+			return errPidfdFallback
+		}
 		return nil
 	}
 	children, rErr := readProcChildrenChecked(curPID)
@@ -96,10 +99,15 @@ func killSubtreePidfd(curPID, curFD, depth, selfPID int, visited map[int]struct{
 			continue
 		}
 		if depth >= maxPidfdDepth {
-			if pidfdSendSignalFn(curFD, 0) != nil {
+			if err := pidfdSendSignalFn(curFD, 0); err != nil {
+				if errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EPERM) {
+					return errPidfdFallback
+				}
 				break
 			}
-			killSubtreeProcVerified(child, curPID, selfPID, visited)
+			if sErr := killSubtreeProcVerified(child, curPID, selfPID, visited); sErr != nil {
+				return errPidfdFallback
+			}
 			continue
 		}
 		childFD, cErr := pidfdOpenFn(child)
@@ -114,7 +122,12 @@ func killSubtreePidfd(curPID, curFD, depth, selfPID int, visited map[int]struct{
 			_ = pidfdCloseFn(childFD)
 			return errPidfdFallback
 		}
-		if !ok || ppid != curPID || pidfdSendSignalFn(curFD, 0) != nil {
+		probeErr := pidfdSendSignalFn(curFD, 0)
+		if errors.Is(probeErr, syscall.ENOSYS) || errors.Is(probeErr, syscall.EPERM) {
+			_ = pidfdCloseFn(childFD)
+			return errPidfdFallback
+		}
+		if !ok || ppid != curPID || probeErr != nil {
 			_ = pidfdCloseFn(childFD)
 			continue
 		}
@@ -133,42 +146,71 @@ func killSubtreePidfd(curPID, curFD, depth, selfPID int, visited map[int]struct{
 }
 
 func killProcessTreeProc(rootPID, selfPID int) error {
-	_, rootStart, hasRootStat, _ := readProcStatPPIDAndStart(rootPID)
+	_, rootStart, ok, statErr := readProcStatPPIDAndStart(rootPID)
+	if statErr != nil {
+		return statErr
+	}
+	if !ok {
+		return syscall.ESRCH
+	}
 	visited := map[int]struct{}{rootPID: {}}
-	killChildrenProc(rootPID, rootStart, hasRootStat, selfPID, visited)
-	return syscall.Kill(rootPID, syscall.SIGKILL)
+	childErr := killChildrenProc(rootPID, rootStart, selfPID, visited)
+	if _, curStart, ok, sErr := readProcStatPPIDAndStart(rootPID); sErr != nil {
+		return sErr
+	} else if !ok || curStart != rootStart {
+		if childErr != nil {
+			return childErr
+		}
+		return syscall.ESRCH
+	}
+	if kErr := syscall.Kill(rootPID, syscall.SIGKILL); kErr != nil {
+		return kErr
+	}
+	return childErr
 }
 
-func killChildrenProc(parentPID int, parentStart uint64, hasParentStart bool, selfPID int, visited map[int]struct{}) {
-	for _, child := range readProcChildren(parentPID) {
+func killChildrenProc(parentPID int, parentStart uint64, selfPID int, visited map[int]struct{}) error {
+	children, firstErr := readProcChildrenChecked(parentPID)
+	for _, child := range children {
 		if child <= 0 || child == selfPID {
 			continue
 		}
 		if _, seen := visited[child]; seen {
 			continue
 		}
-		if hasParentStart {
-			_, curStart, ok, _ := readProcStatPPIDAndStart(parentPID)
-			if !ok || curStart != parentStart {
-				return
-			}
+		_, curStart, ok, statErr := readProcStatPPIDAndStart(parentPID)
+		if statErr != nil && firstErr == nil {
+			firstErr = statErr
 		}
-		killSubtreeProcVerified(child, parentPID, selfPID, visited)
+		if !ok || curStart != parentStart {
+			return firstErr
+		}
+		if err := killSubtreeProcVerified(child, parentPID, selfPID, visited); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
+	return firstErr
 }
 
-func killSubtreeProcVerified(pid, expectedPPID, selfPID int, visited map[int]struct{}) {
-	ppid, startTime, ok, _ := readProcStatPPIDAndStart(pid)
+func killSubtreeProcVerified(pid, expectedPPID, selfPID int, visited map[int]struct{}) error {
+	ppid, startTime, ok, statErr := readProcStatPPIDAndStart(pid)
+	if statErr != nil {
+		return statErr
+	}
 	if !ok || ppid != expectedPPID {
-		return
+		return nil
 	}
 	visited[pid] = struct{}{}
-	killChildrenProc(pid, startTime, true, selfPID, visited)
-	curPPID, curStart, ok, _ := readProcStatPPIDAndStart(pid)
+	firstErr := killChildrenProc(pid, startTime, selfPID, visited)
+	curPPID, curStart, ok, sErr := readProcStatPPIDAndStart(pid)
+	if sErr != nil && firstErr == nil {
+		firstErr = sErr
+	}
 	if !ok || curPPID != expectedPPID || curStart != startTime {
-		return
+		return firstErr
 	}
 	_ = syscall.Kill(pid, syscall.SIGKILL)
+	return firstErr
 }
 
 func pidfdOpen(pid int) (int, error) {

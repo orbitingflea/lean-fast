@@ -502,12 +502,35 @@ func flagVisited(fs *flag.FlagSet, name string) bool {
 	return found
 }
 
-const sharedFlagsUsage = `  --project-dir <dir>        Project directory (default ".")
-  --cache-dir <dir>          Cache directory override
-  --dep-cache-dir <dir>      Dependency archive cache directory override
-  --max-queue-wait <dur>     Maximum wait for a lock slot (default 0, wait indefinitely)
-  --json                     Emit structured JSON output on stdout
-`
+type sharedNotes struct {
+	unusedProject  bool
+	unusedCache    bool
+	unusedDepCache bool
+	queueWait      string
+}
+
+func writeSharedFlags(w io.Writer, heading, sub string, n sharedNotes) {
+	unused := func(flag bool, def string) string {
+		if flag {
+			return fmt.Sprintf("Accepted for consistency (unused by %s)", sub)
+		}
+		return def
+	}
+	qw := n.queueWait
+	if qw == "" {
+		qw = "Maximum wait for a lock slot (default 0, wait indefinitely)"
+	}
+	_, _ = fmt.Fprintf(w, "%s\n", heading)
+	for _, row := range [5][2]string{
+		{"--project-dir <dir>", unused(n.unusedProject, `Project directory (default ".")`)},
+		{"--cache-dir <dir>", unused(n.unusedCache, "Cache directory override")},
+		{"--dep-cache-dir <dir>", unused(n.unusedDepCache, "Dependency archive cache directory override")},
+		{"--max-queue-wait <dur>", qw},
+		{"--json", "Emit structured JSON output on stdout"},
+	} {
+		_, _ = fmt.Fprintf(w, "  %-24s %s\n", row[0], row[1])
+	}
+}
 
 func writeRootUsage(w io.Writer) {
 	_, _ = fmt.Fprint(w, `lean-fast `+version+`
@@ -524,11 +547,12 @@ Commands:
   help        Show help for lean-fast or a subcommand
   version     Print version
 
-Shared flags (accepted before or after a command):
-`+sharedFlagsUsage+`
+`)
+	writeSharedFlags(w, "Shared flags (accepted before or after a command):", "", sharedNotes{})
+	_, _ = fmt.Fprint(w, `
 General flags:
-  -h, --help                 Show this help message
-  -v, --version              Show version
+  -h, --help               Show this help message
+  -v, --version            Show version
 
 Exit codes:
   0      Success (for exec, wrapped command exited 0)
@@ -542,11 +566,13 @@ Exit codes:
 type subUsage struct {
 	body       string
 	withShared bool
+	notes      sharedNotes
 }
 
 var subUsages = map[string]subUsage{
 	"check": {
 		withShared: true,
+		notes:      sharedNotes{unusedDepCache: true},
 		body: `Usage: lean-fast check [flags] [targets...]
 
 Kernel-check and lint Lean 4 files using one-shot workers.
@@ -567,6 +593,7 @@ Flags:
 	},
 	"exec": {
 		withShared: true,
+		notes:      sharedNotes{unusedDepCache: true, queueWait: "Maximum wait for an exclusive lock slot"},
 		body: `Usage: lean-fast exec [flags] [--] <command> [args...]
 
 Wait for active checks to drain under an exclusive lock and run one command tree
@@ -584,6 +611,7 @@ Flags:
 	},
 	"fetch-deps": {
 		withShared: true,
+		notes:      sharedNotes{unusedCache: true, queueWait: "Accepted for consistency (fetch-deps takes no lock)"},
 		body: `Usage: lean-fast fetch-deps [flags] [targets...]
 
 Materialize dependencies via lake and fetch only the remote cache slice
@@ -596,6 +624,7 @@ Flags:
 	},
 	"status": {
 		withShared: true,
+		notes:      sharedNotes{unusedProject: true, queueWait: "Accepted for consistency (status takes no lock and does not wait)"},
 		body: `Usage: lean-fast status [flags]
 
 Report live ticket reservations, host limits, and cache disk usage read-only.
@@ -603,32 +632,27 @@ Report live ticket reservations, host limits, and cache disk usage read-only.
 	},
 	"clean": {
 		withShared: true,
+		notes:      sharedNotes{unusedProject: true, queueWait: "Maximum wait for an exclusive lock slot"},
 		body: `Usage: lean-fast clean [flags]
 
 Reclaim requested cache and dependency archive disk space under an exclusive lock.
 At least one action flag is required.
 
 Flags:
-  --proofs                   Remove cached theorem proofs
-  --modules                  Remove cached compiled module bundles
-  --dead-worktrees           Remove cache entries for deleted git worktrees
-  --compact                  Compact cache SQLite storage via VACUUM
-  --all                      Enable --proofs, --modules, --dead-worktrees, and --compact
-  --trim-dep-cache-mb <MiB>  Trim dependency archive cache to <= MiB (oldest mtime first)
-  --dry-run                  Preview files removed and reclaimed MiB without modifying disk
+  --proofs                  Remove cached theorem proofs
+  --modules                 Remove cached compiled module bundles
+  --dead-worktrees          Remove cache entries for deleted git worktrees
+  --compact                 Compact cache SQLite storage via VACUUM
+  --all                     Enable --proofs, --modules, --dead-worktrees, and --compact
+  --trim-dep-cache-mb <MiB> Trim dependency archive cache to <= MiB (oldest mtime first)
+  --dry-run                 Preview files removed and reclaimed MiB without modifying disk
 `,
 	},
 	"help": {
-		body: `Usage: lean-fast help [command]
-
-Show usage text for lean-fast or a specific command.
-`,
+		body: "Usage: lean-fast help [command]\n\nShow usage text for lean-fast or a specific command.\n",
 	},
 	"version": {
-		body: `Usage: lean-fast version
-
-Print the lean-fast version string.
-`,
+		body: "Usage: lean-fast version\n\nPrint the lean-fast version string.\n",
 	},
 }
 
@@ -639,7 +663,8 @@ func writeSubUsage(w io.Writer, sub string) bool {
 	}
 	_, _ = fmt.Fprint(w, u.body)
 	if u.withShared {
-		_, _ = fmt.Fprint(w, "\nShared flags:\n"+sharedFlagsUsage)
+		_, _ = fmt.Fprintln(w)
+		writeSharedFlags(w, "Shared flags:", sub, u.notes)
 	}
 	return true
 }
