@@ -3,16 +3,20 @@ package leanfast_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 
 	leanfast "github.com/orbitingflea/lean-fast"
 	"github.com/orbitingflea/lean-fast/abstract"
@@ -493,6 +497,134 @@ func TestStatusLiveTicketsAndErrors(t *testing.T) {
 		}
 		if _, err := os.Stat(envCache); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("Status created env cache dir %q", envCache)
+		}
+	})
+}
+
+func TestStatusPopulatedParityAndPreservedErrors(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cacheDir := filepath.Join(tmp, "cache")
+	depDir := filepath.Join(tmp, "dep")
+	if err := os.MkdirAll(depDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(depDir, "dep.ltar"), bytes.Repeat([]byte("d"), 2*1024*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(cacheDir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := st.PutProof(ctx, "proof-"+string(rune('a'+i)), bytes.Repeat([]byte("p"), 4096)); err != nil {
+			t.Fatalf("PutProof: %v", err)
+		}
+	}
+	modDir := filepath.Join(cacheDir, store.ModulesDirName, "aa", "mod1")
+	if err := os.MkdirAll(modDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	modBlob := bytes.Repeat([]byte("m"), 2*1024*1024)
+	if err := os.WriteFile(filepath.Join(modDir, "Mod.olean"), modBlob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RegisterModule(ctx, "mod-1", "aa/mod1", int64(len(modBlob))); err != nil {
+		t.Fatalf("RegisterModule: %v", err)
+	}
+	stamps := []store.FileStamp{
+		{Path: "/proj/A.olean", SizeBytes: 100, MtimeNS: 1000, Ino: 1, SHA256: bytes.Repeat([]byte{1}, 32), ImportsJSON: `["Init"]`},
+		{Path: "/proj/B.olean", SizeBytes: 200, MtimeNS: 2000, Ino: 2, SHA256: bytes.Repeat([]byte{2}, 32), ImportsJSON: `["Init","A"]`},
+		{Path: "/proj/C.olean", SizeBytes: 300, MtimeNS: 3000, Ino: 3, SHA256: bytes.Repeat([]byte{3}, 32), ImportsJSON: `["Init","B"]`},
+	}
+	if err := st.UpsertFileStamps(ctx, stamps); err != nil {
+		t.Fatalf("UpsertFileStamps: %v", err)
+	}
+	liveStats, err := st.Stats(ctx)
+	if err != nil {
+		t.Fatalf("st.Stats: %v", err)
+	}
+	if liveStats.CachedFileStamps != len(stamps) {
+		t.Fatalf("st.Stats().CachedFileStamps = %d, want %d", liveStats.CachedFileStamps, len(stamps))
+	}
+	dbPath := st.DBPath()
+	if err := st.Close(); err != nil {
+		t.Fatalf("st.Close: %v", err)
+	}
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `UPDATE eviction_counters SET evicted_total = 7, evicted_under_24h = 3 WHERE id = 1`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("update eviction_counters: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("rawDB.Close: %v", err)
+	}
+
+	offlineStats, err := store.StatsOffline(ctx, cacheDir)
+	if err != nil {
+		t.Fatalf("store.StatsOffline: %v", err)
+	}
+	if offlineStats.CachedFileStamps != len(stamps) {
+		t.Fatalf("store.StatsOffline().CachedFileStamps = %d, want %d", offlineStats.CachedFileStamps, len(stamps))
+	}
+
+	cfg := abstract.Config{
+		CacheDir:    abstract.DirPath(cacheDir),
+		DepCacheDir: abstract.DirPath(depDir),
+	}
+	res := leanfast.Status(ctx, cfg)
+	if res.Failure != nil {
+		t.Fatalf("Status failed: %+v", res.Failure)
+	}
+	const mib = int64(1024 * 1024)
+	wantCacheMiB := abstract.MiB((offlineStats.CacheDiskBytes + mib/2) / mib)
+	if res.CacheDiskMiB != wantCacheMiB ||
+		res.CachedModules != offlineStats.CachedModules ||
+		res.CachedProofs != offlineStats.CachedProofs ||
+		res.EvictedTotal != 7 ||
+		res.EvictedUnder24h != 3 ||
+		res.DepCacheDiskMiB != 2 {
+		t.Fatalf("Status mismatch: got %+v, want CacheDiskMiB=%d CachedModules=%d CachedProofs=%d EvictedTotal=7 EvictedUnder24h=3 DepCacheDiskMiB=2",
+			res, wantCacheMiB, offlineStats.CachedModules, offlineStats.CachedProofs)
+	}
+
+	t.Run("unreadable_worktrees_dir_fails", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("requires non-root POSIX permissions")
+		}
+		wtDir := filepath.Join(cacheDir, store.WorktreesDirName)
+		if err := os.Chmod(wtDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(wtDir, 0o700)
+		})
+		errRes := leanfast.Status(ctx, cfg)
+		if errRes.Failure == nil || errRes.Failure.Kind != abstract.ErrOther {
+			t.Fatalf("Status on unreadable worktrees dir = %+v, want ErrOther", errRes.Failure)
+		}
+	})
+
+	t.Run("missing_file_stamps_table_fails", func(t *testing.T) {
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("sql.Open: %v", err)
+		}
+		if _, err := rawDB.ExecContext(ctx, `DROP TABLE file_stamps`); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("DROP TABLE file_stamps: %v", err)
+		}
+		if err := rawDB.Close(); err != nil {
+			t.Fatalf("rawDB.Close: %v", err)
+		}
+		errRes := leanfast.Status(ctx, cfg)
+		if errRes.Failure == nil || errRes.Failure.Kind != abstract.ErrOther || !strings.Contains(errRes.Failure.Message, "file_stamps") {
+			t.Fatalf("Status on DB missing file_stamps = %+v, want ErrOther mentioning file_stamps", errRes.Failure)
 		}
 	})
 }

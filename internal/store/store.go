@@ -195,6 +195,16 @@ type StoreStats struct {
 	JournalMode      string
 }
 
+// StatusStats holds the read-only cache size and counter snapshot needed by
+// status queries without scanning file_stamps rows.
+type StatusStats struct {
+	CacheDiskBytes  int64
+	CachedModules   int
+	CachedProofs    int
+	EvictedTotal    int
+	EvictedUnder24h int
+}
+
 // Store provides concurrency-safe SQLite-backed storage for cached theorem
 // proofs, compiled module metadata, tracked worktrees, and LRU disk-budget GC.
 type Store struct {
@@ -697,6 +707,23 @@ func StatsOffline(ctx context.Context, cacheDir string) (StoreStats, error) {
 	return s.Stats(ctx)
 }
 
+// StatusStatsOffline returns the read-only StatusStats snapshot for an existing
+// <cacheDir>/cache.sqlite without scanning file_stamps rows. It retains the
+// worktrees directory check, file_stamps table validation, and schema/PRAGMA
+// checks so unreadable directories and incomplete databases fail identically to
+// StatsOffline. Returns os.ErrNotExist when cache.sqlite is absent.
+func StatusStatsOffline(ctx context.Context, cacheDir string) (StatusStats, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s, err := OpenReadOnly(ctx, cacheDir)
+	if err != nil {
+		return StatusStats{}, err
+	}
+	defer func() { _ = s.Close() }()
+	return s.statusStats(ctx)
+}
+
 // DryRunCleanOffline previews Clean with DryRun forced on against an existing
 // <cacheDir>/cache.sqlite using a strictly read-only SQLite connection (no
 // directory creation, no chmod, no writer pool, no migration).
@@ -924,24 +951,68 @@ func (s *Store) Stats(ctx context.Context) (StoreStats, error) {
 	}
 	defer s.opMu.RUnlock()
 
-	return s.readStatsLocked(ctx)
+	out, tx, err := s.beginStatsTxLocked(ctx)
+	if err != nil {
+		return StoreStats{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM file_stamps`).Scan(&out.CachedFileStamps); err != nil {
+		return StoreStats{}, err
+	}
+	return out, nil
 }
 
-func (s *Store) readStatsLocked(ctx context.Context) (StoreStats, error) {
+func (s *Store) statusStats(ctx context.Context) (StatusStats, error) {
+	if err := ctx.Err(); err != nil {
+		return StatusStats{}, err
+	}
+	if err := s.rlock(); err != nil {
+		return StatusStats{}, err
+	}
+	defer s.opMu.RUnlock()
+
+	full, tx, err := s.beginStatsTxLocked(ctx)
+	if err != nil {
+		return StatusStats{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Compile without executing so missing file_stamps tables still fail
+	// without scanning any file_stamps B-tree pages.
+	stmt, err := tx.PrepareContext(ctx, `SELECT 1 FROM file_stamps`)
+	if err != nil {
+		return StatusStats{}, err
+	}
+	_ = stmt.Close()
+
+	return StatusStats{
+		CacheDiskBytes:  full.CacheDiskBytes,
+		CachedModules:   full.CachedModules,
+		CachedProofs:    full.CachedProofs,
+		EvictedTotal:    full.EvictedTotal,
+		EvictedUnder24h: full.EvictedUnder24h,
+	}, nil
+}
+
+// beginStatsTxLocked computes disk footprints and reads all shared stats and
+// PRAGMA checks inside a read-only snapshot transaction, leaving file_stamps
+// handling to the caller. On error, the transaction is rolled back.
+func (s *Store) beginStatsTxLocked(ctx context.Context) (StoreStats, *sql.Tx, error) {
 	var out StoreStats
 
 	seen := make(map[inodeKey]struct{}, 8)
 	dbBytes, err := computeAllocBytesInto(seen, s.dbPath, s.dbPath+"-wal", s.dbPath+"-shm")
 	if err != nil {
-		return StoreStats{}, err
+		return StoreStats{}, nil, err
 	}
 	modBytes, err := computeAllocBytesInto(seen, s.modulesDir)
 	if err != nil {
-		return StoreStats{}, err
+		return StoreStats{}, nil, err
 	}
 	wtBytes, err := ComputeAllocBytes(s.worktreesDir)
 	if err != nil {
-		return StoreStats{}, err
+		return StoreStats{}, nil, err
 	}
 	out.DBBytes = dbBytes
 	out.ModulesBytes = modBytes
@@ -950,37 +1021,40 @@ func (s *Store) readStatsLocked(ctx context.Context) (StoreStats, error) {
 
 	tx, err := s.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return StoreStats{}, err
+		return StoreStats{}, nil, err
 	}
-	defer func() { _ = tx.Rollback() }()
+	rollback := true
+	defer func() {
+		if rollback {
+			_ = tx.Rollback()
+		}
+	}()
 
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM modules`).Scan(&out.CachedModules); err != nil {
-		return StoreStats{}, err
+		return StoreStats{}, nil, err
 	}
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM proofs`).Scan(&out.CachedProofs); err != nil {
-		return StoreStats{}, err
-	}
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM file_stamps`).Scan(&out.CachedFileStamps); err != nil {
-		return StoreStats{}, err
+		return StoreStats{}, nil, err
 	}
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM worktrees`).Scan(&out.TrackedWorktrees); err != nil {
-		return StoreStats{}, err
+		return StoreStats{}, nil, err
 	}
 	if err := tx.QueryRowContext(ctx,
 		`SELECT evicted_total, evicted_under_24h FROM eviction_counters WHERE id = 1`,
 	).Scan(&out.EvictedTotal, &out.EvictedUnder24h); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return StoreStats{}, err
+		return StoreStats{}, nil, err
 	}
 	if err := tx.QueryRowContext(ctx, `SELECT version FROM schema_meta WHERE id = 1`).Scan(&out.SchemaVersion); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return StoreStats{}, err
+		return StoreStats{}, nil, err
 	}
 	if err := tx.QueryRowContext(ctx, `PRAGMA auto_vacuum;`).Scan(&out.AutoVacuum); err != nil {
-		return StoreStats{}, err
+		return StoreStats{}, nil, err
 	}
 	if err := tx.QueryRowContext(ctx, `PRAGMA journal_mode;`).Scan(&out.JournalMode); err != nil {
-		return StoreStats{}, err
+		return StoreStats{}, nil, err
 	}
-	return out, nil
+	rollback = false
+	return out, tx, nil
 }
 
 func shouldTouch(nowUnix, lastUsedUnix int64, interval time.Duration) bool {

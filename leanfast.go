@@ -292,7 +292,7 @@ func runStatus(ctx context.Context, cfg abstract.Config) abstract.StatusResult {
 		return abstract.StatusResult{Failure: fail}
 	}
 
-	stStats, err := store.StatsOffline(ctx, cacheDir)
+	stStats, err := store.StatusStatsOffline(ctx, cacheDir)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			return abstract.StatusResult{Failure: classifyStoreError(ctx, "status", err)}

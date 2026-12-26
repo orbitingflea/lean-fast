@@ -2644,3 +2644,159 @@ func TestRecordWorktreeZeroTouchInterval(t *testing.T) {
 		t.Fatalf("next-second last_used_unix = %d, want 2000001", lastUsed)
 	}
 }
+
+func TestStatusStatsOfflineSkipsFileStampsScanAndPreservesContracts(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("matches_stats_except_file_stamps_and_avoids_btree_scan", func(t *testing.T) {
+		dir := t.TempDir()
+		s, err := Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PutProof(ctx, "p1", makeBlob(1, 4096)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PutProof(ctx, "p2", makeBlob(2, 4096)); err != nil {
+			t.Fatal(err)
+		}
+		alloc := writeModuleBundle(t, s, "ab/mod1", 3, 8192)
+		if err := s.RegisterModule(ctx, "mod1", "ab/mod1", alloc); err != nil {
+			t.Fatal(err)
+		}
+		wtPath := filepath.Join(t.TempDir(), "wt")
+		if err := os.MkdirAll(wtPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.RecordWorktree(ctx, "wt1", wtPath); err != nil {
+			t.Fatal(err)
+		}
+		const stampCount = 12
+		stamps := make([]FileStamp, stampCount)
+		for i := range stamps {
+			sum := sha256.Sum256([]byte(fmt.Sprintf("file-%d", i)))
+			stamps[i] = FileStamp{
+				Path:        fmt.Sprintf("/repo/Foo/Mod%02d.olean", i),
+				SizeBytes:   int64(1024 + i),
+				MtimeNS:     int64(1_700_000_000 + i),
+				Ino:         uint64(100 + i),
+				SHA256:      sum[:],
+				ImportsJSON: `["Init","Lean"]`,
+			}
+		}
+		if err := s.UpsertFileStamps(ctx, stamps); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.writeDB.ExecContext(ctx, `UPDATE eviction_counters SET evicted_total = 5, evicted_under_24h = 2 WHERE id = 1`); err != nil {
+			t.Fatal(err)
+		}
+
+		live, err := s.Stats(ctx)
+		if err != nil {
+			t.Fatalf("Stats: %v", err)
+		}
+		if live.CachedFileStamps != stampCount {
+			t.Fatalf("Stats.CachedFileStamps = %d, want %d", live.CachedFileStamps, stampCount)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		offline, err := StatsOffline(ctx, dir)
+		if err != nil {
+			t.Fatalf("StatsOffline: %v", err)
+		}
+		if offline.CachedFileStamps != stampCount {
+			t.Fatalf("StatsOffline.CachedFileStamps = %d, want %d", offline.CachedFileStamps, stampCount)
+		}
+
+		statusStats, err := StatusStatsOffline(ctx, dir)
+		if err != nil {
+			t.Fatalf("StatusStatsOffline: %v", err)
+		}
+		want := StatusStats{
+			CacheDiskBytes:  offline.CacheDiskBytes,
+			CachedModules:   offline.CachedModules,
+			CachedProofs:    offline.CachedProofs,
+			EvictedTotal:    offline.EvictedTotal,
+			EvictedUnder24h: offline.EvictedUnder24h,
+		}
+		if statusStats != want {
+			t.Fatalf("StatusStatsOffline = %+v, want %+v", statusStats, want)
+		}
+	})
+
+	t.Run("absent_and_canceled", func(t *testing.T) {
+		absent := filepath.Join(t.TempDir(), "absent")
+		if _, err := StatusStatsOffline(ctx, absent); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("StatusStatsOffline(absent) err = %v, want os.ErrNotExist", err)
+		}
+		cctx, cancel := context.WithCancel(ctx)
+		cancel()
+		if _, err := StatusStatsOffline(cctx, t.TempDir()); !errors.Is(err, context.Canceled) {
+			t.Fatalf("StatusStatsOffline(canceled) err = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("missing_file_stamps_table_errors_identically", func(t *testing.T) {
+		dir := t.TempDir()
+		s, err := Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dbPath := s.DBPath()
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		rawDB, err := sql.Open("sqlite", buildDSN(dbPath, false, false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rawDB.ExecContext(ctx, `DROP TABLE file_stamps`); err != nil {
+			_ = rawDB.Close()
+			t.Fatal(err)
+		}
+		if err := rawDB.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		_, fullErr := StatsOffline(ctx, dir)
+		_, statusErr := StatusStatsOffline(ctx, dir)
+		if fullErr == nil || statusErr == nil {
+			t.Fatalf("expected both to fail when file_stamps is missing: fullErr=%v statusErr=%v", fullErr, statusErr)
+		}
+		if fullErr.Error() != statusErr.Error() {
+			t.Fatalf("missing file_stamps error mismatch:\n  StatsOffline:       %v\n  StatusStatsOffline: %v", fullErr, statusErr)
+		}
+	})
+
+	t.Run("unreadable_worktrees_dir_errors_identically", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("requires non-root POSIX permissions")
+		}
+		dir := t.TempDir()
+		s, err := Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wtDir := s.WorktreesDir()
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(wtDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(wtDir, 0o700)
+		})
+
+		_, fullErr := StatsOffline(ctx, dir)
+		_, statusErr := StatusStatsOffline(ctx, dir)
+		if !errors.Is(fullErr, os.ErrPermission) || !errors.Is(statusErr, os.ErrPermission) {
+			t.Fatalf("expected permission errors: fullErr=%v statusErr=%v", fullErr, statusErr)
+		}
+		if fullErr.Error() != statusErr.Error() {
+			t.Fatalf("unreadable worktrees error mismatch:\n  StatsOffline:       %v\n  StatusStatsOffline: %v", fullErr, statusErr)
+		}
+	})
+}
