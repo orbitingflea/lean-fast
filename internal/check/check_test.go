@@ -1788,6 +1788,96 @@ func TestRippleFailureDoesNotCommitUpstreamBaseline(t *testing.T) {
 	}
 }
 
+func TestLaterWaveDependencyChangePreservesEarlierWaveBaseline(t *testing.T) {
+	projDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{
+		"Demo/A.lean": "def a : Nat := 1\n",
+		"Demo/B.lean": "import Demo.A\ndef b : Nat := a + 1\n",
+		"Demo/C.lean": "import Demo.A\ndef c : Nat := a + 2\n",
+	})
+	cfg := abstract.Config{ProjectDir: abstract.DirPath(projDir), CacheDir: abstract.DirPath(cacheDir)}
+	aPath := filepath.Join(projDir, "Demo", "A.lean")
+	hashFor := func(mod, content string) string {
+		sum := sha256.Sum256([]byte(mod + ":" + content))
+		return hex.EncodeToString(sum[:])
+	}
+
+	okBin := makeFakeWorker(t, fakeWorkerSpec{})
+	if rInit := Check(context.Background(), cfg, abstract.CheckRequest{CheckAll: true},
+		WithBaseEnv(baseEnv), withWorkerBinary(okBin)); !rInit.Passed || len(rInit.Modules) != 3 {
+		t.Fatalf("initial CheckAll failed: %+v", rInit)
+	}
+
+	v1Src := "def a : Nat := 2\n"
+	v2Src := "def a : Bool := true\n"
+	if err := os.WriteFile(aPath, []byte(v1Src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mutated := false
+	rMid := Check(context.Background(), cfg, abstract.CheckRequest{
+		Targets: []abstract.FilePath{"Demo/B.lean"},
+	}, WithBaseEnv(baseEnv), withWorkerBinary(okBin), withClaimObserver(func(mod string, _ abstract.MiB, _ bool) {
+		if mod == "Demo.B" && !mutated {
+			mutated = true
+			if err := os.WriteFile(aPath, []byte(v2Src), 0o644); err != nil {
+				t.Errorf("mutate Demo/A.lean between waves: %v", err)
+			}
+		}
+	}))
+	if !mutated {
+		t.Fatal("expected Demo.B worker run in wave 0 to trigger mid-ripple edit")
+	}
+	if !rMid.Passed || rMid.Failure != nil {
+		t.Fatalf("mid-ripple check failed: %+v", rMid)
+	}
+
+	matches, err := filepath.Glob(filepath.Join(cacheDir, "worktrees", "*", "last_hashes.json"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("expected 1 last_hashes.json, got %v err=%v", matches, err)
+	}
+	raw, err := os.ReadFile(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved map[string]workspace.ModuleBaseline
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatalf("unmarshal last_hashes.json: %v", err)
+	}
+	wantV1 := hashFor("Demo.A", v1Src)
+	wantV2 := hashFor("Demo.A", v2Src)
+	if got := saved["Demo.A"].OleanExportHash; got != wantV2 {
+		t.Fatalf("Demo.A baseline hash = %q, want v2 %q", got, wantV2)
+	}
+	if got := saved["Demo.C"].UpstreamExportHashes["Demo.A"]; got != wantV2 {
+		t.Fatalf("Demo.C baseline upstream Demo.A = %q, want v2 %q", got, wantV2)
+	}
+	if got := saved["Demo.B"].UpstreamExportHashes["Demo.A"]; got != wantV1 {
+		t.Fatalf("Demo.B baseline upstream Demo.A = %q, want v1 %q (not overwritten by wave 1)", got, wantV1)
+	}
+
+	breakBBin := makeFakeWorker(t, fakeWorkerSpec{
+		FailModules: map[string]bool{"Demo.B": true},
+		DiagsByMod: map[string][]workerDiagJSON{
+			"Demo.B": {{File: "Demo/B.lean", Line: 2, Col: 0, Severity: "error", Message: "broken against Demo.A v2"}},
+		},
+	})
+	rNext := Check(context.Background(), cfg, abstract.CheckRequest{
+		Targets: []abstract.FilePath{"Demo/A.lean"},
+	}, WithBaseEnv(baseEnv), withWorkerBinary(breakBBin))
+	if rNext.Passed || rNext.Failure != nil {
+		t.Fatalf("expected subsequent check of Demo/A.lean to ripple to broken Demo.B and fail, got %+v", rNext)
+	}
+	sawBFail := false
+	for _, m := range rNext.Modules {
+		if m.Module == "Demo.B" && !m.Passed {
+			sawBFail = true
+		}
+	}
+	if !sawBFail {
+		t.Fatalf("expected Demo.B failure in ripple results, got %+v", rNext.Modules)
+	}
+}
+
 func TestRamKillRecordsClaimFloorOnLowSample(t *testing.T) {
 	st, err := store.Open(t.TempDir())
 	if err != nil {

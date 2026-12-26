@@ -360,6 +360,211 @@ func TestPublishStagedCASAtomicAndNonDestructive(t *testing.T) {
 	}
 }
 
+func TestPublishStagedCASReplacesCorruptAndIncompleteBundles(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("corrupt_fastmeta_and_missing_olean", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		pm := workspace.PlannedModule{Module: "Demo.A"}
+		casKey := workspace.ComputeModuleCASKeyForModule(workspace.Hash256{}, "demo", pm, nil)
+		targetLib := workspace.ModuleCASOverlayLib(cacheDir, casKey)
+		targetOlean := workspace.ModuleArtifactBase(string(targetLib), pm.Module)
+		metaPath := workspace.ModuleMetaPath(targetLib, pm.Module)
+
+		makeStage := func(body string) (string, string, checkedModule) {
+			root := filepath.Join(cacheDir, store.ModulesDirName, fmt.Sprintf("tmp.test.%d", runScratchSeq.Add(1)))
+			lib := filepath.Join(root, "lib", "lean")
+			ol := workspace.ModuleArtifactBase(lib, pm.Module)
+			if err := os.MkdirAll(filepath.Dir(ol), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(ol, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return root, lib, checkedModule{
+				pm:   pm,
+				resp: workerCheckResp{OleanExportHash: "exp-a", AxiomDigest: "ax-a", OleanParts: []string{ol}},
+			}
+		}
+
+		if err := os.MkdirAll(filepath.Dir(targetOlean), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(targetOlean, []byte("stale-olean"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(metaPath, []byte("{corrupt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		sr1, sl1, cm1 := makeStage("repaired-corrupt-meta")
+		job := &moduleJob{
+			w:                &waveExecContext{cacheDir: cacheDir},
+			layout:           &workspace.ProjectLayout{},
+			pm:               &pm,
+			casKey:           casKey,
+			stageRoot:        sr1,
+			stageLib:         sl1,
+			targetOverlayLib: targetLib,
+		}
+		if _, pub, _, cons := job.publishStagedCAS(ctx, cm1, cm1.resolvedArtifact()); !pub || !cons {
+			t.Fatalf("expected corrupt .fastmeta bundle to be replaced, got pub=%v cons=%v", pub, cons)
+		}
+		if raw, err := os.ReadFile(targetOlean); err != nil || string(raw) != "repaired-corrupt-meta" {
+			t.Fatalf("repaired olean = (%q, %v), want repaired-corrupt-meta", raw, err)
+		}
+		if _, _, ok := job.matchCAS(ctx, false); !ok {
+			t.Fatal("expected matchCAS hit after replacing corrupt .fastmeta")
+		}
+
+		if err := os.Remove(targetOlean); err != nil {
+			t.Fatal(err)
+		}
+		sr2, sl2, cm2 := makeStage("repaired-missing-olean")
+		job.stageRoot, job.stageLib = sr2, sl2
+		if _, pub, _, cons := job.publishStagedCAS(ctx, cm2, cm2.resolvedArtifact()); !pub || !cons {
+			t.Fatalf("expected missing-.olean bundle to be replaced, got pub=%v cons=%v", pub, cons)
+		}
+		if raw, err := os.ReadFile(targetOlean); err != nil || string(raw) != "repaired-missing-olean" {
+			t.Fatalf("repaired olean = (%q, %v), want repaired-missing-olean", raw, err)
+		}
+		if _, _, ok := job.matchCAS(ctx, false); !ok {
+			t.Fatal("expected matchCAS hit after replacing missing-.olean bundle")
+		}
+	})
+
+	t.Run("missing_required_ir_part", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		pm := workspace.PlannedModule{
+			Module:         "Demo.M",
+			Header:         workspace.ParsedHeader{IsModule: true},
+			NeedsRuntimeIR: true,
+		}
+		casKey := workspace.ComputeModuleCASKeyForModule(workspace.Hash256{}, "demo", pm, nil)
+		targetLib := workspace.ModuleCASOverlayLib(cacheDir, casKey)
+		targetOlean := workspace.ModuleArtifactBase(string(targetLib), pm.Module)
+		targetStem := strings.TrimSuffix(targetOlean, ".olean")
+		if err := os.MkdirAll(filepath.Dir(targetOlean), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		oldOleanParts := []string{targetOlean, targetOlean + ".server", targetOlean + ".private"}
+		for _, p := range oldOleanParts {
+			if err := os.WriteFile(p, []byte("old"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		oldIRParts := []string{targetStem + ".ir.sig", targetStem + ".ir"}
+		if err := os.WriteFile(oldIRParts[1], []byte("old-ir"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		oldChecked := checkedModule{
+			pm: pm,
+			resp: workerCheckResp{
+				OleanExportHash: "exp-m",
+				AxiomDigest:     "ax-m",
+				OleanParts:      oldOleanParts,
+				IRParts:         oldIRParts,
+			},
+		}
+		if err := workspace.SaveFastModuleMeta(targetLib, oldChecked.fastModuleMeta(nil, nil)); err != nil {
+			t.Fatal(err)
+		}
+
+		root := filepath.Join(cacheDir, store.ModulesDirName, fmt.Sprintf("tmp.test.%d", runScratchSeq.Add(1)))
+		lib := filepath.Join(root, "lib", "lean")
+		ol := workspace.ModuleArtifactBase(lib, pm.Module)
+		stem := strings.TrimSuffix(ol, ".olean")
+		if err := os.MkdirAll(filepath.Dir(ol), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		newOleanParts := []string{ol, ol + ".server", ol + ".private"}
+		newIRParts := []string{stem + ".ir.sig", stem + ".ir"}
+		for _, p := range append(append([]string(nil), newOleanParts...), newIRParts...) {
+			if err := os.WriteFile(p, []byte("repaired-ir"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cm := checkedModule{
+			pm: pm,
+			resp: workerCheckResp{
+				OleanExportHash: "exp-m",
+				AxiomDigest:     "ax-m",
+				OleanParts:      newOleanParts,
+				IRParts:         newIRParts,
+			},
+		}
+		job := &moduleJob{
+			w:                &waveExecContext{cacheDir: cacheDir},
+			layout:           &workspace.ProjectLayout{},
+			pm:               &pm,
+			casKey:           casKey,
+			stageRoot:        root,
+			stageLib:         lib,
+			targetOverlayLib: targetLib,
+		}
+		if _, pub, _, cons := job.publishStagedCAS(ctx, cm, cm.resolvedArtifact()); !pub || !cons {
+			t.Fatalf("expected missing-.ir.sig bundle to be replaced, got pub=%v cons=%v", pub, cons)
+		}
+		if _, _, ok := job.matchCAS(ctx, false); !ok {
+			t.Fatal("expected matchCAS hit after replacing missing-.ir.sig bundle")
+		}
+	})
+
+	t.Run("end_to_end_check_repairs_corrupt_and_missing_artifacts", func(t *testing.T) {
+		for _, breakMode := range []string{"corrupt_meta", "missing_olean"} {
+			t.Run(breakMode, func(t *testing.T) {
+				projDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{
+					"Demo/A.lean": "def a : Nat := 1\n",
+				})
+				cfg := abstract.Config{ProjectDir: abstract.DirPath(projDir), CacheDir: abstract.DirPath(cacheDir)}
+				bin := makeFakeWorker(t, fakeWorkerSpec{ExportHash: "exp-a"})
+				req := abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/A.lean"}, SkipReverseDeps: true}
+
+				cold := Check(ctx, cfg, req, WithBaseEnv(baseEnv), withWorkerBinary(bin))
+				if !cold.Passed || len(cold.Modules) != 1 || cold.Modules[0].ModuleCacheHit {
+					t.Fatalf("cold check failed: %+v", cold)
+				}
+
+				var metaPath, oleanPath string
+				_ = filepath.WalkDir(filepath.Join(cacheDir, store.ModulesDirName), func(p string, d fs.DirEntry, wErr error) error {
+					if wErr != nil || d.IsDir() {
+						return nil
+					}
+					if strings.HasSuffix(p, ".fastmeta") {
+						metaPath = p
+					}
+					if strings.HasSuffix(p, ".olean") {
+						oleanPath = p
+					}
+					return nil
+				})
+				if metaPath == "" || oleanPath == "" {
+					t.Fatalf("missing CAS files: meta=%q olean=%q", metaPath, oleanPath)
+				}
+				if breakMode == "corrupt_meta" {
+					if err := os.WriteFile(metaPath, []byte("not-json"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if err := os.Remove(oleanPath); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				repair := Check(ctx, cfg, req, WithBaseEnv(baseEnv), withWorkerBinary(bin))
+				if !repair.Passed || len(repair.Modules) != 1 || repair.Modules[0].ModuleCacheHit {
+					t.Fatalf("repair check failed: %+v", repair)
+				}
+
+				warm := Check(ctx, cfg, req, WithBaseEnv(baseEnv), withWorkerBinary(bin))
+				if !warm.Passed || len(warm.Modules) != 1 || !warm.Modules[0].ModuleCacheHit {
+					t.Fatalf("expected warm CAS hit after repair, got %+v", warm)
+				}
+			})
+		}
+	})
+}
+
 func BenchmarkCheckWarmAllDeepGraph(b *testing.B) {
 	setupChain := func(b *testing.B, count int) (string, string, []string, string, int64) {
 		b.Helper()
