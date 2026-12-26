@@ -1,16 +1,10 @@
 import Lean
 import Worker.Crypto
-import Worker.Hashing
+import Worker.SyntaxHash
 
 namespace LeanFastWorker
 
 open Lean Elab Command
-
-structure LinterBaseline where
-  coreCmdLinters    : NameSet
-  initCmdLinters    : NameSet
-  initStatefulCount : Nat
-  initModLinters    : NameSet
 
 private def isStubSafeModuleLinter (n : Name) : Bool :=
   let u := (Lean.privateToUserName? n).getD n
@@ -58,65 +52,79 @@ private def auditedPureCommandLinters : NameSet :=
     `Mathlib.Linter.CountHeartbeats.countHeartbeatsLinter
   ].foldl (fun s n => s.insert n) {}
 
-structure LinterAuditResult where
-  bypassProofCache  : Bool := false
-  detectedExclusive : Bool := false
-  addedAfterInit    : Bool := false
-  notices           : Array String := #[]
+def isMinImportsActive (env : Environment) (opts : Options) : Bool :=
+  let lo : Linter.LinterOptions := {
+    toOptions := opts
+    linterSets := (Linter.linterSetsExt.getState env).merged
+  }
+  Linter.getLinterValue { name := `linter.minImports, defValue := false } lo
 
-def auditRuntimeLinters
-    (warm : LinterBaseline) (env : Environment) (opts : Options) : IO LinterAuditResult := do
-  let cmdLinters ← Command.lintersRef.get
-  let statefulLinters ← Command.statefulLintersRef.get
-  let modLinters ← Command.moduleLintersRef.get
-  let mut bypass := false
-  let mut exclusive := false
-  let mut addedAfter := false
-  let mut unknownCmdNames : Array String := #[]
-  let mut unknownSeen : NameSet := {}
-  let mut unsafeModNames : Array String := #[]
-  for l in cmdLinters do
+private def isTaintingKeywordAtom (v : String) : Bool :=
+  v == "initialize" ||
+  v == "builtin_initialize" ||
+  v == "register_option" ||
+  v == "register_builtin_option" ||
+  v == "register_linter_set" ||
+  v == "register_simp_attr" ||
+  v == "register_label_attr" ||
+  v == "#reset_min_imports" ||
+  v == "#import_bumps"
+
+-- These mutate or accumulate process-global `IO.Ref` state that outlives snapshots
+-- (including `linter.minImports` via `register_linter_set` aliases).
+partial def cmdTouchesProcessGlobalRefs
+    (env : Environment) (opts : Options) (stx : Syntax) : Bool := Id.run do
+  if stx.isOfKind ``Parser.Command.in && stx.getNumArgs == 3 then
+    let c1 := stx[0]
+    let c2 := stx[2]
+    if c1.isOfKind ``Parser.Command.set_option then
+      let opts' := applySetOptionStx opts c1
+      return isMinImportsActive env opts' || cmdTouchesProcessGlobalRefs env opts' c2
+    return cmdTouchesProcessGlobalRefs env opts c1 || cmdTouchesProcessGlobalRefs env opts c2
+  if stx.isOfKind ``Parser.Command.withExporting && stx.getNumArgs >= 2 then
+    return cmdTouchesProcessGlobalRefs env opts stx[1]
+  if stx.isOfKind ``Parser.Command.set_option then
+    return isMinImportsActive env (applySetOptionStx opts stx)
+  if (stx.find? fun s =>
+      (s.isOfKind ``Parser.Term.set_option || s.isOfKind ``Parser.Tactic.set_option) &&
+      isMinImportsActive env (applySetOptionStx opts s)).isSome then
+    return true
+  let ks := stx.getKind.toString
+  if ks.endsWith ".initialize" ||
+     ks.endsWith ".register_option" ||
+     ks.endsWith ".register_builtin_option" ||
+     ks.endsWith ".register_linter_set" ||
+     ks.endsWith ".register_simp_attr" ||
+     ks.endsWith ".register_label_attr" then
+    return true
+  for a in stx.getArgs do
+    match a with
+    | .atom _ v =>
+      if isTaintingKeywordAtom v then return true
+    | .node _ nk nargs =>
+      if nk != ``Parser.Command.declModifiers then
+        for na in nargs do
+          if let .atom _ v := na then
+            if isTaintingKeywordAtom v then return true
+    | _ => pure ()
+  return false
+
+def shouldBypassProofCache
+    (coreCmdLinters : NameSet) (env : Environment) (opts : Options) : IO Bool := do
+  for l in (← Command.lintersRef.get) do
     let canon := canonicalLinterName l.name
-    if warm.coreCmdLinters.contains canon || auditedPureCommandLinters.contains canon then
+    if coreCmdLinters.contains canon || auditedPureCommandLinters.contains canon then
       pure ()
     else if canon == `Mathlib.Linter.MinImports.minImportsLinter then
       if isMinImportsActive env opts then
-        bypass := true
+        return true
     else
-      bypass := true
-      exclusive := true
-      if !warm.initCmdLinters.contains canon then
-        addedAfter := true
-      if !unknownSeen.contains canon then
-        unknownSeen := unknownSeen.insert canon
-        unknownCmdNames := unknownCmdNames.push canon.toString
-  let hasStateful := !statefulLinters.isEmpty
-  if hasStateful then
-    bypass := true
-    exclusive := true
-    if statefulLinters.size > warm.initStatefulCount then
-      addedAfter := true
-  let mut modSeen : NameSet := {}
-  for m in modLinters do
+      return true
+  if !(← Command.statefulLintersRef.get).isEmpty then
+    return true
+  for m in (← Command.moduleLintersRef.get) do
     if !isStubSafeModuleLinter m.name then
-      bypass := true
-      exclusive := true
-      if !warm.initModLinters.contains m.name then
-        addedAfter := true
-      let cn := canonicalLinterName m.name
-      if !modSeen.contains cn then
-        modSeen := modSeen.insert cn
-        unsafeModNames := unsafeModNames.push cn.toString
-  let mut notices : Array String := #[]
-  if !unknownCmdNames.isEmpty then
-    let joined := ", ".intercalate (unknownCmdNames.qsort (· < ·)).toList
-    notices := notices.push s!"unrecognized Lean command linter(s) disabled theorem proof-cache skipping: {joined}"
-  if hasStateful then
-    notices := notices.push "stateful Lean command linter(s) disabled theorem proof-cache skipping"
-  if !unsafeModNames.isEmpty then
-    let joined := ", ".intercalate (unsafeModNames.qsort (· < ·)).toList
-    notices := notices.push s!"unrecognized Lean module linter(s) disabled theorem proof-cache skipping: {joined}"
-  return { bypassProofCache := bypass, detectedExclusive := exclusive, addedAfterInit := addedAfter, notices }
-
+      return true
+  return false
 
 end LeanFastWorker

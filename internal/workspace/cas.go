@@ -208,8 +208,6 @@ type FastModuleMeta struct {
 	ModuleAutomationHash string                       `json:"module_automation_hash"`
 	AxiomDigest          string                       `json:"axiom_digest,omitempty"`
 	UpstreamAxiomDigests map[string]string            `json:"upstream_axiom_digests,omitempty"`
-	DetectedExclusive    bool                         `json:"detected_exclusive,omitempty"`
-	Notices              []string                     `json:"notices,omitempty"`
 	Unstubbed            bool                         `json:"unstubbed,omitempty"`
 	BackendCompiled      bool                         `json:"backend_compiled,omitempty"`
 	TrackedAssets        map[string]TrackedAssetStamp `json:"tracked_assets,omitempty"`
@@ -277,8 +275,6 @@ type ResolvedModuleArtifact struct {
 	PrivateExportHash       string             `json:"private_export_hash,omitempty"`
 	ModuleAutomationHash    string             `json:"module_automation_hash"`
 	AxiomDigest             string             `json:"axiom_digest,omitempty"`
-	DetectedExclusive       bool               `json:"detected_exclusive,omitempty"`
-	Notices                 []string           `json:"notices,omitempty"`
 	Unstubbed               bool               `json:"unstubbed,omitempty"`
 	BackendCompiled         bool               `json:"backend_compiled,omitempty"`
 	HasStubbedTheorems      bool               `json:"has_stubbed_theorems,omitempty"`
@@ -715,10 +711,6 @@ func MatchCASArtifactWithKey(
 	if len(meta.SorryDecls) > 0 {
 		sorryDecls = append([]string(nil), meta.SorryDecls...)
 	}
-	var notices []string
-	if len(meta.Notices) > 0 {
-		notices = append([]string(nil), meta.Notices...)
-	}
 	var diags []CachedModuleDiag
 	if len(meta.Diagnostics) > 0 {
 		diags = append([]CachedModuleDiag(nil), meta.Diagnostics...)
@@ -735,8 +727,6 @@ func MatchCASArtifactWithKey(
 		PrivateExportHash:    meta.PrivateExportHash,
 		ModuleAutomationHash: meta.ModuleAutomationHash,
 		AxiomDigest:          meta.AxiomDigest,
-		DetectedExclusive:    meta.DetectedExclusive,
-		Notices:              notices,
 		Unstubbed:            meta.Unstubbed,
 		BackendCompiled:      meta.BackendCompiled,
 		HasStubbedTheorems:   meta.HasStubbedTheorems,

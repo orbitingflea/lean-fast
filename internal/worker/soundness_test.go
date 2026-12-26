@@ -24,7 +24,6 @@ type workerCheckResp struct {
 	Cancelled     bool   `json:"cancelled"`
 	TheoremsTotal int    `json:"theorems_total"`
 	TheoremHits   int    `json:"theorem_hits"`
-	TheoremMisses int    `json:"theorem_misses"`
 	StoredProofs  []struct {
 		Key     string `json:"key"`
 		Payload string `json:"payload"`
@@ -231,6 +230,8 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 	const opened = alias + "def Foo.other := 5\nopen Foo\n"
 	const competing = opened + "def Bar.other := 5\nopen Bar\ndef Foo.Count.plusOne (n : Count) := n + 2\n"
 	const optional = alias + "axiom counter (α : Type := Count) : α\n"
+	const aliasOptional = alias + "abbrev CounterFn := optParam Unit () → Count\naxiom counter : CounterFn\n"
+	const overloadBase = "def A.Nat.pick : Nat := 1\nopen A B\n"
 	const hierarchy = "structure Base where\n  x : Nat\nstructure Mid extends Base\nstructure Child extends Mid\n" +
 		"def Base.plusOne (b : Base) := b.x + 1\n"
 	for _, test := range []struct {
@@ -243,6 +244,12 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		{"removed_competing_method", competing + "def Bar.Count.plusOne (n : Count) := n + 3\n", competing, countProof},
 		{"optional_arg_shadow", optional, optional + "def Count.plusOne (n : Count) := n + 2\n",
 			"theorem useDot : counter + 1 > counter := by\n  change counter.plusOne > counter\n  exact Nat.lt_succ_self counter\n"},
+		{"alias_optional_arg_shadow", aliasOptional, aliasOptional + "def Count.plusOne (n : Count) := n + 2\n",
+			"theorem useDot : counter () + 1 > counter () := by\n  change counter.plusOne > counter ()\n  exact Nat.lt_succ_self (counter ())\n"},
+		{"competing_overload_type_change",
+			"def B.Nat.pick : Bool := true\n" + overloadBase,
+			"def B.Nat.pick : Nat := 2\n" + overloadBase,
+			"theorem useDot : True := by\n  have : (.pick : Nat) = 1 := rfl\n  trivial\n"},
 		{"parent_shadow", hierarchy, hierarchy + "def Mid.plusOne (b : Mid) := b.x + 2\n",
 			"theorem useDot (b : Child) : b.x + 1 > b.x := by\n  change b.plusOne > b.x\n  exact Nat.lt_succ_self b.x\n"},
 		{"expected_type_shadow", alias, alias + "def Count.zero : Count := 2\n",
@@ -359,13 +366,50 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		}
 	})
 
-	t.Run("mutual_cycle_does_not_poison_merkle_memo", func(t *testing.T) {
+	t.Run("nested_where_and_let_rec_attrs_invalidate_downstream", func(t *testing.T) {
+		for _, tcCase := range []struct {
+			name, before, after, tail string
+		}{
+			{
+				name:   "def_where_simp",
+				before: "def anchor := 0\ndef f (n : Nat) : Nat := helper n\nwhere\n  @[simp] helper (k : Nat) : Nat := k + 1\n",
+				after:  "def anchor := 0\ndef f (n : Nat) : Nat := helper n\nwhere\n  helper (k : Nat) : Nat := k + 1\n",
+				tail:   "theorem useHelper (n : Nat) : f.helper n = n + 1 := by simp\n",
+			},
+			{
+				name:   "def_let_rec_simp",
+				before: "def anchor := 0\ndef f (n : Nat) : Nat :=\n  let rec @[simp] helper (k : Nat) : Nat := k + 1\n  helper n\n",
+				after:  "def anchor := 0\ndef f (n : Nat) : Nat :=\n  let rec helper (k : Nat) : Nat := k + 1\n  helper n\n",
+				tail:   "theorem useHelper (n : Nat) : f.helper n = n + 1 := by simp\n",
+			},
+			{
+				name:   "theorem_where_simp",
+				before: "opaque g : Nat → Nat\naxiom hg (k : Nat) : g k = k\nset_option Elab.async false in\ntheorem t (n : Nat) : g n = n := helper n\nwhere\n  @[simp] helper (k : Nat) : g k = k := hg k\n",
+				after:  "opaque g : Nat → Nat\naxiom hg (k : Nat) : g k = k\nset_option Elab.async false in\ntheorem t (n : Nat) : g n = n := helper n\nwhere\n  helper (k : Nat) : g k = k := hg k\n",
+				tail:   "theorem useHelper (n : Nat) : g n = n := by simp\n",
+			},
+		} {
+			t.Run(tcCase.name, func(t *testing.T) {
+				proofs := make(map[string]string)
+				r1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, tcCase.before+tcCase.tail)
+				if !r1.OK || len(proofs) == 0 {
+					t.Fatalf("v1 should pass and store proofs, ok=%v stored=%d diags=%+v", r1.OK, len(proofs), r1.Diags)
+				}
+				r2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, tcCase.after+tcCase.tail)
+				if r2.OK || r2.TheoremHits != 0 {
+					t.Fatalf("v2 must fail without stale cache hit after removing nested @[simp], got ok=%v hits=%d", r2.OK, r2.TheoremHits)
+				}
+			})
+		}
+	})
+
+	t.Run("mutual_cycle_does_not_poison_merkle_or_axiom_memo_and_private_dot_zero", func(t *testing.T) {
 		buildDir := t.TempDir()
 		pkgDir := filepath.Join(buildDir, "Worker")
 		if err := os.MkdirAll(pkgDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		for _, mod := range []string{"Crypto", "Hashing"} {
+		for _, mod := range []string{"Crypto", "EnvHash", "Elab", "ProofCache"} {
 			src, rErr := embeddedWorkerFS.ReadFile("src/Worker/" + mod + ".lean")
 			if rErr != nil {
 				t.Fatal(rErr)
@@ -379,10 +423,12 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 			t.Fatal(err)
 		}
 		fixtureSrc := strings.Join([]string{
-			"def acyc : Nat := 1",
+			"noncomputable section",
+			"axiom myAx : Nat",
+			"def acyc : Nat := myAx",
 			"mutual",
 			"  unsafe def mA : Nat → Nat",
-			"    | 0 => 1",
+			"    | 0 => myAx",
 			"    | n + 1 => mB n",
 			"  unsafe def mB : Nat → Nat",
 			"    | 0 => 0",
@@ -397,13 +443,16 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		driverSrc := strings.Join([]string{
 			"import Lean",
 			"import Worker.Crypto",
-			"import Worker.Hashing",
+			"import Worker.EnvHash",
+			"import Worker.Elab",
+			"import Worker.ProofCache",
 			"",
 			"open Lean LeanFastWorker",
 			"",
-			"def main (args : List String) : IO Unit := do",
+			"unsafe def main (args : List String) : IO Unit := do",
 			"  let [sysroot, searchDir] := args | throw <| IO.userError \"expected <sysroot> <searchDir>\"",
 			"  Lean.initSearchPath sysroot [searchDir]",
+			"  Lean.enableInitializersExecution",
 			"  let env ← importModules #[{ module := `CycleFixture }] {}",
 			"  let some idx := env.getModuleIdx? `CycleFixture | throw <| IO.userError \"missing CycleFixture\"",
 			"  let localMods : Std.HashSet ModuleIdx := ({} : Std.HashSet ModuleIdx).insert idx",
@@ -421,6 +470,31 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 			"  let some dBFresh ← computeMerkleConstSig envPriv envPub localMods freshMemo `mB | throw <| IO.userError \"missing mB fresh\"",
 			"  if dBShared != dBFresh then",
 			"    throw <| IO.userError s!\"shared memo diverged from fresh: {bytesToHex dBShared} != {bytesToHex dBFresh}\"",
+			"  -- Verify AxiomCollectorState does not memoize cycle-truncated mutual recursion.",
+			"  Lean.enableInitializersExecution",
+			"  let some localEnv ← Elab.runFrontend (← IO.FS.readFile (System.FilePath.mk searchDir / \"CycleFixture.lean\")) {} \"CycleFixture.lean\" `LocalCycle | throw <| IO.userError \"runFrontend failed\"",
+			"  let localPriv := localEnv.setExporting false",
+			"  let axShared ← IO.mkRef ({} : AxiomCollectorState)",
+			"  let axFresh ← IO.mkRef ({} : AxiomCollectorState)",
+			"  let _ ← collectDeclAxiomsMemo localPriv {} axShared `acyc",
+			"  let axA ← collectDeclAxiomsMemo localPriv {} axShared `mA",
+			"  let axSt ← axShared.get",
+			"  if !axSt.memo.contains `acyc then throw <| IO.userError \"expected acyc axiom memoized\"",
+			"  if axSt.memo.contains `mA || axSt.memo.contains `mB then",
+			"    throw <| IO.userError \"cycle-truncated mutual axiom entry was memoized\"",
+			"  let axBShared ← collectDeclAxiomsMemo localPriv {} axShared `mB",
+			"  let axBFresh ← collectDeclAxiomsMemo localPriv {} axFresh `mB",
+			"  if axA != #[`myAx] || axBShared != #[`myAx] || axBShared != axBFresh then",
+			"    throw <| IO.userError s!\"axiom mismatch: A={axA} BShared={axBShared} BFresh={axBFresh}\"",
+			"  -- Verify privateDeclModule? parses from root downward even when the private name ends in .0.",
+			"  let localPrivDotZero := Name.num (Lean.mkPrivateNameCore `MyMod `foo) 0",
+			"  let foreignPrivDotZero := Name.num (Lean.mkPrivateNameCore `OtherMod `foo) 0",
+			"  if privateDeclModule? localPrivDotZero != some `MyMod then",
+			"    throw <| IO.userError s!\"bad privateDeclModule? for local .0: {privateDeclModule? localPrivDotZero}\"",
+			"  if isForeignPrivateDecl `MyMod localPrivDotZero then",
+			"    throw <| IO.userError \"local private name ending in .0 misclassified as foreign\"",
+			"  if !isForeignPrivateDecl `MyMod foreignPrivDotZero then",
+			"    throw <| IO.userError \"foreign private name ending in .0 misclassified as local\"",
 			"",
 		}, "\n")
 		driverLean := filepath.Join(buildDir, "Main.lean")
@@ -438,7 +512,9 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		cFiles = append(cFiles, cSupportFile)
 		for _, spec := range []struct{ src, olean, c string }{
 			{filepath.Join(pkgDir, "Crypto.lean"), filepath.Join(pkgDir, "Crypto.olean"), filepath.Join(pkgDir, "Crypto.c")},
-			{filepath.Join(pkgDir, "Hashing.lean"), filepath.Join(pkgDir, "Hashing.olean"), filepath.Join(pkgDir, "Hashing.c")},
+			{filepath.Join(pkgDir, "EnvHash.lean"), filepath.Join(pkgDir, "EnvHash.olean"), filepath.Join(pkgDir, "EnvHash.c")},
+			{filepath.Join(pkgDir, "Elab.lean"), filepath.Join(pkgDir, "Elab.olean"), filepath.Join(pkgDir, "Elab.c")},
+			{filepath.Join(pkgDir, "ProofCache.lean"), filepath.Join(pkgDir, "ProofCache.olean"), filepath.Join(pkgDir, "ProofCache.c")},
 			{driverLean, filepath.Join(buildDir, "Main.olean"), filepath.Join(buildDir, "Main.c")},
 		} {
 			cmd := exec.CommandContext(ctx, tc.Sysroot.BinLean(), "-R", buildDir, "-Dweak.compiler.postponeCompile=false", "-o", spec.olean, "-c", spec.c, spec.src)
@@ -474,6 +550,100 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		runCmd.Env = cleanEnv
 		if out, err := runCmd.CombinedOutput(); err != nil {
 			t.Fatalf("cycle-driver failed: %v\n%s", err, string(out))
+		}
+	})
+
+	t.Run("cancel_unblocks_inflight_proof_get_rpc", func(t *testing.T) {
+		outR, outW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer outR.Close()
+
+		cmd := exec.CommandContext(ctx, binPath, "--sysroot", tc.Sysroot.String(), "--out-fd", "3", "--proof-cache-rpc")
+		cmd.Env = toolchain.StripUnsafeToolchainEnv(os.Environ(), nil)
+		cmd.ExtraFiles = []*os.File{outW}
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			outW.Close()
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			outW.Close()
+			t.Fatalf("start worker: %v", err)
+		}
+		_ = outW.Close()
+
+		initMsg := `{"op":"init","toolchain_digest":"t","external_env_digest":"e","is_module":false,"prelude":false,"imports":[],"local_arts":[],"semantic_opts":[]}` + "\n"
+		if _, err := io.WriteString(stdin, initMsg); err != nil {
+			t.Fatal(err)
+		}
+		scanner := bufio.NewScanner(outR)
+		if !scanner.Scan() {
+			t.Fatal("missing init_ack")
+		}
+		checkPayload, err := json.Marshal(map[string]any{
+			"op":            "check",
+			"req_id":        7,
+			"module":        "CancelRPCMod",
+			"file_name":     "CancelRPCMod.lean",
+			"content":       "def anchor : Nat := 0\ntheorem t : True := trivial\n",
+			"local_modules": []string{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stdin.Write(append(checkPayload, '\n')); err != nil {
+			t.Fatal(err)
+		}
+		if !scanner.Scan() {
+			t.Fatal("missing proof_get frame")
+		}
+		var pg struct {
+			Op string `json:"op"`
+		}
+		if err := json.Unmarshal(scanner.Bytes(), &pg); err != nil || pg.Op != "proof_get" {
+			t.Fatalf("expected proof_get frame, got %q (err=%v)", scanner.Text(), err)
+		}
+		// Send cancel WITHOUT answering proof_get; stdin remains open.
+		startCancel := time.Now()
+		if _, err := io.WriteString(stdin, `{"op":"cancel","req_id":7}`+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		type cancelRes struct {
+			resp workerCheckResp
+			err  error
+		}
+		got := make(chan cancelRes, 1)
+		go func() {
+			for scanner.Scan() {
+				var frame workerCheckResp
+				if jErr := json.Unmarshal(scanner.Bytes(), &frame); jErr == nil && frame.Op == "check_resp" {
+					got <- cancelRes{resp: frame}
+					return
+				}
+			}
+			got <- cancelRes{err: io.EOF}
+		}()
+		select {
+		case res := <-got:
+			if res.err != nil {
+				t.Fatalf("expected cancelled check_resp before EOF, got err=%v", res.err)
+			}
+			if !res.resp.Cancelled || res.resp.OK {
+				t.Fatalf("expected cancelled check_resp, got %+v", res.resp)
+			}
+			if elapsed := time.Since(startCancel); elapsed > 5*time.Second {
+				t.Fatalf("cancel took too long (%v) to unblock proof_get", elapsed)
+			}
+		case <-time.After(8 * time.Second):
+			_ = cmd.Process.Kill()
+			t.Fatal("cancel did not unblock in-flight proof_get RPC")
+		}
+		_, _ = io.WriteString(stdin, `{"op":"shutdown"}`+"\n")
+		_ = stdin.Close()
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("worker wait: %v", err)
 		}
 	})
 

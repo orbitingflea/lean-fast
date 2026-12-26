@@ -17,9 +17,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/orbitingflea/lean-fast/internal/fsutil"
+	"github.com/orbitingflea/lean-fast/internal/procutil"
 	"github.com/orbitingflea/lean-fast/internal/toolchain"
 )
 
@@ -33,10 +35,12 @@ const maxParallelCJobs = 4
 
 var workerModuleOrder = []string{
 	"Crypto",
-	"Hashing",
-	"ProofCache",
+	"SyntaxHash",
+	"EnvHash",
 	"LinterAudit",
 	"Elab",
+	"ProofCache",
+	"Check",
 	"Main",
 }
 
@@ -166,17 +170,43 @@ func workerCCompileJobs(n int) int {
 	if n <= 1 {
 		return 1
 	}
-	jobs := runtime.GOMAXPROCS(0)
-	if jobs > maxParallelCJobs {
-		jobs = maxParallelCJobs
+	return min(runtime.GOMAXPROCS(0), maxParallelCJobs, n)
+}
+
+func runWorkerCmd(ctx context.Context, bin string, args []string, workDir string, env []string, out io.Writer) error {
+	mk := func(useProcGroup bool) *exec.Cmd {
+		c := exec.CommandContext(ctx, bin, args...)
+		c.Dir = workDir
+		c.Env = env
+		c.Stdout = out
+		c.Stderr = out
+		c.WaitDelay = 2 * time.Second
+		if useProcGroup {
+			procutil.ConfigureChildProc(c)
+			if c.SysProcAttr != nil {
+				c.Cancel = func() error {
+					if err := procutil.KillGroup(c.Process); !errors.Is(err, os.ErrProcessDone) {
+						return err
+					}
+					return nil
+				}
+			}
+		}
+		return c
 	}
-	if jobs > n {
-		jobs = n
+	cmd := mk(true)
+	if cmd.SysProcAttr == nil {
+		return cmd.Run()
 	}
-	if jobs < 1 {
-		return 1
+	if err := cmd.Start(); err != nil {
+		var errno syscall.Errno
+		if errors.As(err, &errno) && (errno == syscall.EPERM || errno == syscall.ENOSYS) {
+			return mk(false).Run()
+		}
+		return err
 	}
-	return jobs
+	pid := cmd.Process.Pid
+	return procutil.WaitAndSweep(cmd, pid, procutil.ChildPGID(pid), nil)
 }
 
 func isCancelKillErr(err error) bool {

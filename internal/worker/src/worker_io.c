@@ -1,13 +1,37 @@
 #include <lean/lean.h>
 
+#ifdef _WIN32
+#if defined(__has_include) && __has_include(<errno.h>) && __has_include(<stdlib.h>) && __has_include(<string.h>) && __has_include(<io.h>)
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <io.h>
+#define lfw_read(fd, buf, n) ((ptrdiff_t)_read((fd), (buf), (unsigned int)(n)))
+#define lfw_errno errno
+#define LFW_EINTR EINTR
+#else
 extern void *realloc(void *ptr, size_t size);
 extern void *memcpy(void *dst, const void *src, size_t n);
-#ifdef _WIN32
 extern int _read(int fd, void *buf, unsigned int count);
 extern int *_errno(void);
 #define lfw_read(fd, buf, n) ((ptrdiff_t)_read((fd), (buf), (unsigned int)(n)))
 #define lfw_errno (*_errno())
+#define LFW_EINTR 4
+#endif
 #else
+#if defined(__has_include) && __has_include(<errno.h>) && __has_include(<stdlib.h>) && __has_include(<string.h>) && __has_include(<unistd.h>)
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#define lfw_read read
+#define lfw_errno errno
+#define LFW_EINTR EINTR
+#else
+// Lean 4's bundled `leanc` invokes clang with `-nostdinc` and ships only
+// freestanding clang headers plus `<lean/lean.h>`, omitting system libc headers.
+extern void *realloc(void *ptr, size_t size);
+extern void *memcpy(void *dst, const void *src, size_t n);
 extern ptrdiff_t read(int fd, void *buf, size_t count);
 #define lfw_read read
 #if defined(__APPLE__) || defined(__FreeBSD__)
@@ -17,8 +41,9 @@ extern int *__error(void);
 extern int *__errno_location(void);
 #define lfw_errno (*__errno_location())
 #endif
-#endif
 #define LFW_EINTR 4
+#endif
+#endif
 
 static char lfw_stdin_buf[65536];
 static size_t lfw_stdin_pos = 0;

@@ -2,7 +2,7 @@ import Lean
 
 namespace LeanFastWorker
 
-open Lean Elab Command Parser Language
+open Lean
 
 @[inline] private def pushU64BE (b : ByteArray) (v : UInt64) : ByteArray :=
   b.push (v >>> 56).toUInt8
@@ -34,9 +34,6 @@ def bytesToHex (b : ByteArray) : String := Id.run do
 namespace HashBuf
 
 @[inline] def empty : ByteArray := ByteArray.emptyWithCapacity 128
-
-@[inline] def putByte (buf : ByteArray) (v : UInt8) : ByteArray :=
-  buf.push v
 
 @[inline] def putBool (buf : ByteArray) (v : Bool) : ByteArray :=
   buf.push (if v then 1 else 0)
@@ -70,32 +67,13 @@ def putListName (buf : ByteArray) (ns : List Name) : ByteArray := Id.run do
 
 end HashBuf
 
-def parseModuleName (s : String) : Name := Id.run do
-  if s.isEmpty then return .anonymous
-  let mut acc : Name := .anonymous
-  let mut cur : Array Char := #[]
-  let mut inGuil := false
-  for c in s.toList do
-    if inGuil then
-      if c == '»' then inGuil := false else cur := cur.push c
-    else if c == '«' then
-      inGuil := true
-    else if c == '.' then
-      acc := .str acc (String.ofList cur.toList)
-      cur := #[]
-    else
-      cur := cur.push c
-  if !cur.isEmpty || acc != .anonymous then
-    acc := .str acc (String.ofList cur.toList)
-  return acc
-
 -- `String.toName` splits on `.` inside `«...»` guillemets, turning `"«linter.unusedVariables»"`
 -- into a hierarchical option instead of a single quoted segment as Lean's `-D` parser expects.
-def parseLeanOptName (s : String) : Name := Id.run do
+def parseLeanName (s : String) (parseNumeric : Bool := false) : Name := Id.run do
   if s.isEmpty then return .anonymous
   let pushSeg (acc : Name) (chars : Array Char) (hadGuil : Bool) : Name :=
     let seg := String.ofList chars.toList
-    if !hadGuil && !seg.isEmpty && seg.all Char.isDigit then
+    if parseNumeric && !hadGuil && !seg.isEmpty && seg.all Char.isDigit then
       match seg.toNat? with
       | some n => .num acc n
       | none => .str acc seg
@@ -121,14 +99,33 @@ def parseLeanOptName (s : String) : Name := Id.run do
     acc := pushSeg acc cur hadGuil
   return acc
 
+def dedupSortNames (xs : Array Name) : Array Name := Id.run do
+  let sorted := xs.qsort Name.lt
+  let mut out : Array Name := Array.emptyWithCapacity sorted.size
+  for x in sorted do
+    if out.back? != some x then
+      out := out.push x
+  return out
 
 def hasSubstr (s pat : String) : Bool :=
   (s.splitOn pat).length > 1
 
-def pushUniqueStrings (acc next : Array String) : Array String :=
-  next.foldl (fun a s => if a.contains s then a else a.push s) acc
-
 def msgsToLog (msgs : Array Message) : Lean.MessageLog :=
   msgs.foldl (fun log m => log.add m) Lean.MessageLog.empty
+
+def getOptStr (j : Json) (k : String) (defVal : String := "") : String :=
+  match j.getObjVal? k with
+  | .ok (.str s) => s
+  | _ => defVal
+
+def getOptBool (j : Json) (k : String) (defVal : Bool := false) : Bool :=
+  match j.getObjVal? k with
+  | .ok (.bool b) => b
+  | _ => defVal
+
+def getOptNat (j : Json) (k : String) (defVal : Nat := 0) : Nat :=
+  match j.getObjVal? k with
+  | .ok jv => (jv.getNat?).toOption.getD defVal
+  | _ => defVal
 
 end LeanFastWorker

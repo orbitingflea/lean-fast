@@ -175,14 +175,13 @@ func runFakeWorkerProcess() int {
 		writeJSON(workerInitAck{
 			Op:       "init_ack",
 			OK:       false,
-			ImportMS: 1,
 			Diags:    spec.InitDiags,
 			FatalErr: spec.InitFatalErr,
 		})
 		return 0
 	}
 
-	writeJSON(workerInitAck{Op: "init_ack", OK: true, ImportMS: 1, Diags: spec.InitDiags})
+	writeJSON(workerInitAck{Op: "init_ack", OK: true, Diags: spec.InitDiags})
 
 	if spec.Mode == "stall_before_check" {
 		if spec.ReadyFilePath != "" {
@@ -274,7 +273,6 @@ func runFakeWorkerProcess() int {
 		OK:                   isOK,
 		TheoremsTotal:        spec.TheoremsTotal,
 		TheoremHits:          spec.TheoremHits,
-		TheoremMisses:        max(spec.TheoremsTotal-spec.TheoremHits, 0),
 		SorryCount:           spec.SorryCount,
 		SorryDecls:           spec.SorryDecls,
 		OleanParts:           oleanParts,
@@ -282,7 +280,6 @@ func runFakeWorkerProcess() int {
 		PrivateExportHash:    expHash,
 		ModuleAutomationHash: expHash,
 		AxiomDigest:          axDigest,
-		ElapsedMS:            1,
 		Diags:                diags,
 		PeakAnonBytes:        spec.PeakAnonBytes,
 		StoredProofs:         spec.StoredProofs,
@@ -382,7 +379,7 @@ func makeFakeProject(t testing.TB, files map[string]string) (projDir, cacheDir s
 }
 
 func validLFPCv5Payload(name string) string {
-	return fmt.Sprintf(`{"schema":"LFPCv5","records":[{"added":[{"n":["s",null,%q],"l":[],"t":"abcd"}],"deps":[],"decl_axioms":[],"sorry_decls":[],"diags":[]}]}`, name)
+	return fmt.Sprintf(`{"schema":"LFPCv6","records":[{"added":[{"n":["s",null,%q],"l":[],"t":"abcd"}],"deps":[],"field_lookups":[],"decl_axioms":[],"sorry_decls":[],"diags":[]}]}`, name)
 }
 
 func countLines(t *testing.T, p string) int {
@@ -1297,14 +1294,17 @@ func TestProofCacheRPCAndValidation(t *testing.T) {
 	if validateLFPCv5Payload([]byte(`not json`)) {
 		t.Fatal("accepted non-JSON proof payload")
 	}
-	if validateLFPCv5Payload([]byte(`{"schema":"LFPCv4","records":[]}`)) {
-		t.Fatal("accepted wrong proof schema version")
+	if validateLFPCv5Payload([]byte(`{"schema":"LFPCv5","records":[]}`)) {
+		t.Fatal("accepted stale LFPCv5 proof schema version")
 	}
-	if validateLFPCv5Payload([]byte(`{"schema":"LFPCv5","records":[{"added":[],"deps":[],"decl_axioms":[],"sorry_decls":[],"diags":[{"s":"error"}]}]}`)) {
+	if validateLFPCv5Payload([]byte(`{"schema":"LFPCv6","records":[{"added":[],"deps":[],"decl_axioms":[],"sorry_decls":[],"diags":[]}]}`)) {
+		t.Fatal("accepted LFPCv6 record missing field_lookups")
+	}
+	if validateLFPCv5Payload([]byte(`{"schema":"LFPCv6","records":[{"added":[],"deps":[],"field_lookups":[],"decl_axioms":[],"sorry_decls":[],"diags":[{"s":"error"}]}]}`)) {
 		t.Fatal("accepted proof record containing error diag")
 	}
 	if !validateLFPCv5Payload([]byte(validLFPCv5Payload("foo"))) {
-		t.Fatal("rejected valid LFPCv5 payload")
+		t.Fatal("rejected valid LFPCv6 payload")
 	}
 	if isValidProofKey("") || isValidProofKey("zzzz") || !isValidProofKey("deadbeef") {
 		t.Fatal("isValidProofKey mismatch")

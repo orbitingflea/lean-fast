@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	proofCacheSchemaVersion = "LFPCv5"
+	proofCacheSchemaVersion = "LFPCv6"
 	maxProofPayloadBytes    = 64 << 20
 )
 
@@ -32,8 +32,6 @@ type workerDiagJSON struct {
 	File     string `json:"file"`
 	Line     int    `json:"line"`
 	Col      int    `json:"col"`
-	EndLine  int    `json:"end_line,omitempty"`
-	EndCol   int    `json:"end_col,omitempty"`
 	Severity string `json:"severity"`
 	IsSorry  bool   `json:"is_sorry,omitempty"`
 	Message  string `json:"message"`
@@ -42,7 +40,6 @@ type workerDiagJSON struct {
 type workerInitAck struct {
 	Op       string           `json:"op"`
 	OK       bool             `json:"ok"`
-	ImportMS int64            `json:"import_ms"`
 	Diags    []workerDiagJSON `json:"diags"`
 	FatalErr string           `json:"fatal_err"`
 }
@@ -105,10 +102,8 @@ type workerCheckResp struct {
 	ReqID                uint64              `json:"req_id"`
 	OK                   bool                `json:"ok"`
 	Cancelled            bool                `json:"cancelled"`
-	TaintedWorker        bool                `json:"tainted_worker,omitempty"`
 	TheoremsTotal        int                 `json:"theorems_total"`
 	TheoremHits          int                 `json:"theorem_hits"`
-	TheoremMisses        int                 `json:"theorem_misses"`
 	SorryCount           int                 `json:"sorry_count"`
 	SorryDecls           []string            `json:"sorry_decls"`
 	OleanParts           []string            `json:"olean_parts"`
@@ -117,9 +112,6 @@ type workerCheckResp struct {
 	PrivateExportHash    string              `json:"private_export_hash"`
 	ModuleAutomationHash string              `json:"module_automation_hash"`
 	AxiomDigest          string              `json:"axiom_digest"`
-	DetectedExclusive    bool                `json:"detected_exclusive"`
-	Notices              []string            `json:"notices"`
-	ElapsedMS            int64               `json:"elapsed_ms"`
 	Diags                []workerDiagJSON    `json:"diags"`
 	PeakAnonBytes        int64               `json:"peak_anon_bytes,omitempty"`
 	StoredProofs         []workerStoredProof `json:"stored_proofs,omitempty"`
@@ -131,11 +123,12 @@ type proofPayloadEnvelope struct {
 }
 
 type proofRecordSummary struct {
-	Added      []json.RawMessage `json:"added"`
-	Deps       []json.RawMessage `json:"deps"`
-	DeclAxioms []json.RawMessage `json:"decl_axioms"`
-	SorryDecls []json.RawMessage `json:"sorry_decls"`
-	Diags      []proofDiagStub   `json:"diags"`
+	Added        []json.RawMessage `json:"added"`
+	Deps         []json.RawMessage `json:"deps"`
+	FieldLookups []json.RawMessage `json:"field_lookups"`
+	DeclAxioms   []json.RawMessage `json:"decl_axioms"`
+	SorryDecls   []json.RawMessage `json:"sorry_decls"`
+	Diags        []proofDiagStub   `json:"diags"`
 }
 
 type proofDiagStub struct {
@@ -155,7 +148,7 @@ func isValidProofKey(s string) bool {
 	return true
 }
 
-// validateLFPCv5Payload verifies that raw is a well-formed LFPCv5 proof record
+// validateLFPCv5Payload verifies that raw is a well-formed LFPCv6 proof record
 // bundle matching internal/worker/src/Worker/ProofCache.lean and rejects any
 // record containing an error-severity cached diagnostic.
 func validateLFPCv5Payload(raw []byte) bool {
@@ -171,7 +164,7 @@ func validateLFPCv5Payload(raw []byte) bool {
 		return false
 	}
 	for _, rec := range env.Records {
-		if rec.Added == nil || rec.Deps == nil || rec.DeclAxioms == nil || rec.SorryDecls == nil || rec.Diags == nil {
+		if rec.Added == nil || rec.Deps == nil || rec.FieldLookups == nil || rec.DeclAxioms == nil || rec.SorryDecls == nil || rec.Diags == nil {
 			return false
 		}
 		for _, d := range rec.Diags {

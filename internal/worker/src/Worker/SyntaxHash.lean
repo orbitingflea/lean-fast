@@ -3,97 +3,7 @@ import Worker.Crypto
 
 namespace LeanFastWorker
 
-open Lean Elab Command Parser Language
-
-private partial def putLevel (buf : ByteArray) : Level → ByteArray
-  | .zero => buf.push 0
-  | .succ u => putLevel (buf.push 1) u
-  | .max u v => putLevel (putLevel (buf.push 2) u) v
-  | .imax u v => putLevel (putLevel (buf.push 3) u) v
-  | .param n => HashBuf.putName (buf.push 4) n
-  | .mvar id => HashBuf.putName (buf.push 5) id.name
-
-private def binderInfoByte : BinderInfo → UInt8
-  | .default => 0
-  | .implicit => 1
-  | .strictImplicit => 2
-  | .instImplicit => 3
-
--- Builtin `Expr.hash` ignores binder names and BinderInfo (`{x : α} -> P` vs `(x : α) -> P`),
--- while naive recursion explodes on shared DAG subterms; `ExprStructMap` checks pointer/structural
--- equality including BinderInfo so every distinct DAG node hashes once with full binder fidelity.
-private partial def exprStructDigestM (e : Expr) : StateM (ExprStructMap ByteArray) ByteArray := do
-  let key : ExprStructEq := e
-  if let some d := (← get)[key]? then
-    return d
-  let d ← match e with
-    | .bvar idx =>
-      pure <| sha256 (HashBuf.putNat (HashBuf.empty.push 0) idx)
-    | .fvar id =>
-      pure <| sha256 (HashBuf.putName (HashBuf.empty.push 1) id.name.eraseMacroScopes)
-    | .mvar id =>
-      pure <| sha256 (HashBuf.putName (HashBuf.empty.push 2) id.name.eraseMacroScopes)
-    | .sort u =>
-      pure <| sha256 (putLevel (HashBuf.empty.push 3) u)
-    | .const declName us => do
-      let mut b := HashBuf.putName (HashBuf.empty.push 4) declName
-      b := HashBuf.putNat b us.length
-      for u in us do
-        b := putLevel b u
-      pure <| sha256 b
-    | .app fn arg => do
-      let df ← exprStructDigestM fn
-      let da ← exprStructDigestM arg
-      pure <| sha256 (HashBuf.putRaw32 (HashBuf.putRaw32 (HashBuf.empty.push 5) df) da)
-    | .lam bn bt body bi => do
-      let dt ← exprStructDigestM bt
-      let db ← exprStructDigestM body
-      let mut b := HashBuf.empty.push 6 |>.push (binderInfoByte bi)
-      b := HashBuf.putName b bn.eraseMacroScopes
-      b := HashBuf.putRaw32 (HashBuf.putRaw32 b dt) db
-      pure <| sha256 b
-    | .forallE bn bt body bi => do
-      let dt ← exprStructDigestM bt
-      let db ← exprStructDigestM body
-      let mut b := HashBuf.empty.push 7 |>.push (binderInfoByte bi)
-      b := HashBuf.putName b bn.eraseMacroScopes
-      b := HashBuf.putRaw32 (HashBuf.putRaw32 b dt) db
-      pure <| sha256 b
-    | .letE dn ty val body nonDep => do
-      let dt ← exprStructDigestM ty
-      let dv ← exprStructDigestM val
-      let db ← exprStructDigestM body
-      let mut b := HashBuf.putBool (HashBuf.empty.push 8) nonDep
-      b := HashBuf.putName b dn.eraseMacroScopes
-      b := HashBuf.putRaw32 (HashBuf.putRaw32 (HashBuf.putRaw32 b dt) dv) db
-      pure <| sha256 b
-    | .lit (.natVal n) =>
-      pure <| sha256 (HashBuf.putNat (HashBuf.empty.push 9) n)
-    | .lit (.strVal s) =>
-      pure <| sha256 (HashBuf.putStr (HashBuf.empty.push 10) s)
-    | .mdata md inner => do
-      let di ← exprStructDigestM inner
-      let entries := md.entries.toArray.qsort (fun a b => Name.lt a.1 b.1)
-      let mut b := HashBuf.putNat (HashBuf.empty.push 11) entries.size
-      for (k, v) in entries do
-        b := HashBuf.putName b k
-        b := HashBuf.putStr b (toString (repr v))
-      b := HashBuf.putRaw32 b di
-      pure <| sha256 b
-    | .proj tyName idx s => do
-      let ds ← exprStructDigestM s
-      let mut b := HashBuf.putName (HashBuf.empty.push 12) tyName
-      b := HashBuf.putNat b idx
-      b := HashBuf.putRaw32 b ds
-      pure <| sha256 b
-  modify (·.insert key d)
-  return d
-
-def exprStructDigest (e : Expr) : ByteArray :=
-  (exprStructDigestM e).run' {}
-
-def exprStructHex (e : Expr) : String :=
-  bytesToHex (exprStructDigest e)
+open Lean Elab Command Parser
 
 private def isDocSyntaxKind (k : Name) : Bool :=
   k == ``Parser.Command.docComment ||
@@ -242,9 +152,7 @@ private partial def collectSurfaceIdentsAndOpens (stx : Syntax)
     let clean := val.eraseMacroScopes
     if clean.isAnonymous then (ids, extraOpens) else (ids.push clean, extraOpens)
   | .node _ kind args =>
-    if kind == ``Parser.Command.docComment ||
-       kind == ``Parser.Command.plainDocComment ||
-       kind == ``Parser.Command.moduleDoc then
+    if isDocSyntaxKind kind then
       (ids, extraOpens)
     else
       let mut ids := ids
@@ -305,11 +213,7 @@ private partial def collectDeclIdNsScopes (currNs : Name) (stx : Syntax) (acc : 
 def computeIdentResolutionHashAndSurfaceConsts (env : Environment) (sc : Scope) (cmdStx : Syntax) :
     ByteArray × Array Name := Id.run do
   let (rawIds, extraNs) := collectSurfaceIdentsAndOpens cmdStx #[] #[]
-  let sortedIds := rawIds.qsort Name.lt
-  let mut dedupIds : Array Name := #[]
-  for id in sortedIds do
-    if dedupIds.back? != some id then
-      dedupIds := dedupIds.push id
+  let dedupIds := dedupSortNames rawIds
   let envLookup := env.setExporting false
   let scopes := collectDeclIdNsScopes sc.currNamespace cmdStx #[sc.currNamespace]
   let mut nsAncestors : Array Name := #[]
@@ -339,31 +243,31 @@ def computeIdentResolutionHashAndSurfaceConsts (env : Environment) (sc : Scope) 
       openDecls := OpenDecl.simple r [] :: openDecls
   let mut surfaceConsts : Array Name := #[]
   let mut seenConsts : NameSet := {}
-  b := HashBuf.putNat b dedupIds.size
-  for id in dedupIds do
-    b := HashBuf.putName b id
-    let cands := ResolveName.resolveGlobalName envLookup sc.opts sc.currNamespace openDecls id
-    b := HashBuf.putNat b cands.length
+  let encodeCands (b : ByteArray) (surfaceConsts : Array Name) (seenConsts : NameSet)
+      (cands : List (Name × List String)) : ByteArray × Array Name × NameSet := Id.run do
+    let mut b := HashBuf.putNat b cands.length
+    let mut sc := surfaceConsts
+    let mut seen := seenConsts
     for (resolved, projs) in cands do
       b := HashBuf.putName b resolved
       b := HashBuf.putNat b projs.length
       for p in projs do
         b := HashBuf.putStr b p
-      if !seenConsts.contains resolved then
-        seenConsts := seenConsts.insert resolved
-        surfaceConsts := surfaceConsts.push resolved
+      if !seen.contains resolved then
+        seen := seen.insert resolved
+        sc := sc.push resolved
+    return (b, sc, seen)
+  b := HashBuf.putNat b dedupIds.size
+  for id in dedupIds do
+    b := HashBuf.putName b id
+    let cands := ResolveName.resolveGlobalName envLookup sc.opts sc.currNamespace openDecls id
+    let (b', sc', seen') := encodeCands b surfaceConsts seenConsts cands
+    b := b'; surfaceConsts := sc'; seenConsts := seen'
     b := HashBuf.putNat b (scopes.size - 1)
     for i in [1:scopes.size] do
       let extraCands := ResolveName.resolveGlobalName envLookup sc.opts scopes[i]! openDecls id
-      b := HashBuf.putNat b extraCands.length
-      for (resolved, projs) in extraCands do
-        b := HashBuf.putName b resolved
-        b := HashBuf.putNat b projs.length
-        for p in projs do
-          b := HashBuf.putStr b p
-        if !seenConsts.contains resolved then
-          seenConsts := seenConsts.insert resolved
-          surfaceConsts := surfaceConsts.push resolved
+      let (b', sc', seen') := encodeCands b surfaceConsts seenConsts extraCands
+      b := b'; surfaceConsts := sc'; seenConsts := seen'
   return (sha256 b, surfaceConsts)
 
 -- Lean 4.36 `MutualDef.lean:1537` attaches implicit `@[defeq]` iff `declVal` syntactically matches
@@ -382,6 +286,9 @@ private def isDeclValSyntax (stx : Syntax) : Bool :=
 private def declModsHaveAttrs (mods : Syntax) (sc : Scope) : Bool :=
   !sc.attrs.isEmpty || (mods.getNumArgs > 1 && !mods[1].isNone)
 
+private def hasNestedAttributes (stx : Syntax) : Bool :=
+  (stx.find? fun s => s.isOfKind ``Parser.Term.attributes).isSome
+
 private def mkThmHeaderDigest (mods idStx sigStx valStx : Syntax) : ByteArray := Id.run do
   let mut b := HashBuf.putStr HashBuf.empty "LFTHMHDRv1"
   b := putSyntaxDocless b mods
@@ -395,12 +302,13 @@ private def matchSingleTheoremStx? (stx : Syntax) : Option ByteArray := Id.run d
     let mods := stx[0]
     let decl := stx[1]
     if mods.isOfKind ``Parser.Command.declModifiers &&
-       decl.isOfKind ``Parser.Command.theorem && decl.getNumArgs == 4 then
+       decl.isOfKind ``Parser.Command.theorem && decl.getNumArgs == 4 &&
+       !hasNestedAttributes decl then
       return some (mkThmHeaderDigest mods decl[1] decl[2] decl[3])
   if stx.getNumArgs == 2 && stx[0].isOfKind ``Parser.Command.declModifiers then
     let mods := stx[0]
     let body := stx[1]
-    if body.getNumArgs == 4 then
+    if body.getNumArgs == 4 && !hasNestedAttributes body then
       if let .atom _ "lemma" := body[0] then
         if body[1].isOfKind ``Parser.Command.declId &&
            body[2].isOfKind ``Parser.Command.declSig &&
@@ -410,7 +318,9 @@ private def matchSingleTheoremStx? (stx : Syntax) : Option ByteArray := Id.run d
     if let .atom _ "lemma" := stx[1] then
       if stx[2].isOfKind ``Parser.Command.declId &&
          stx[3].isOfKind ``Parser.Command.declSig &&
-         isDeclValSyntax stx[4] then
+         isDeclValSyntax stx[4] &&
+         !hasNestedAttributes stx[3] &&
+         !hasNestedAttributes stx[4] then
         return some (mkThmHeaderDigest stx[0] stx[2] stx[3] stx[4])
   return none
 
@@ -436,7 +346,7 @@ private def isPureQueryCmd (k : Name) : Bool :=
   k == ``Parser.Command.version ||
   k == `Lean.Parser.Command.reduce
 
-private def applySetOptionStx (opts : Options) (stx : Syntax) : Options :=
+def applySetOptionStx (opts : Options) (stx : Syntax) : Options :=
   if (stx.isOfKind ``Parser.Command.set_option ||
       stx.isOfKind ``Parser.Term.set_option ||
       stx.isOfKind ``Parser.Tactic.set_option) && stx.getNumArgs >= 4 then
@@ -481,10 +391,8 @@ partial def classifyCommand (stx : Syntax) (sc : Scope) (parseHadErr : Bool) : C
         hb := HashBuf.putNat hb elems.size
         for e in elems do
           match matchSingleTheoremStx? e with
-          | some hd =>
-            hb := HashBuf.putRaw32 hb hd
-          | none =>
-            allThms := false
+          | some hd => hb := HashBuf.putRaw32 hb hd
+          | none => allThms := false
         if allThms then
           return .stubbableTheorem (sha256 hb) full
     if k == ``Parser.Command.in && stx.getNumArgs == 3 then
@@ -500,7 +408,9 @@ partial def classifyCommand (stx : Syntax) (sc : Scope) (parseHadErr : Bool) : C
   if k == ``Parser.Command.declaration && stx.getNumArgs == 2 then
     let mods := stx[0]
     let decl := stx[1]
-    if mods.isOfKind ``Parser.Command.declModifiers && !declModsHaveAttrs mods sc then
+    if mods.isOfKind ``Parser.Command.declModifiers &&
+       !declModsHaveAttrs mods sc &&
+       !hasNestedAttributes decl then
       let dk := decl.getKind
       let isPlain :=
         dk == ``Parser.Command.abbrev || dk == ``Parser.Command.opaque || dk == ``Parser.Command.axiom ||
@@ -508,250 +418,5 @@ partial def classifyCommand (stx : Syntax) (sc : Scope) (parseHadErr : Bool) : C
       if isPlain then
         return .plainValueDecl
   return .automationMutator full
-
-private def isTaintingKeywordAtom (v : String) : Bool :=
-  v == "initialize" ||
-  v == "builtin_initialize" ||
-  v == "register_option" ||
-  v == "register_builtin_option" ||
-  v == "register_linter_set" ||
-  v == "register_simp_attr" ||
-  v == "register_label_attr" ||
-  v == "#reset_min_imports" ||
-  v == "#import_bumps"
-
-def isMinImportsActive (env : Environment) (opts : Options) : Bool :=
-  let lo : Linter.LinterOptions := {
-    toOptions := opts
-    linterSets := (Linter.linterSetsExt.getState env).merged
-  }
-  Linter.getLinterValue { name := `linter.minImports, defValue := false } lo
-
--- These mutate or accumulate process-global `IO.Ref` state that outlives snapshots and warm
--- checks (including `linter.minImports` via `register_linter_set` aliases).
-partial def cmdTouchesProcessGlobalRefs
-    (env : Environment) (opts : Options) (stx : Syntax) : Bool := Id.run do
-  if stx.isOfKind ``Parser.Command.in && stx.getNumArgs == 3 then
-    let c1 := stx[0]
-    let c2 := stx[2]
-    if c1.isOfKind ``Parser.Command.set_option then
-      let opts' := applySetOptionStx opts c1
-      return isMinImportsActive env opts' || cmdTouchesProcessGlobalRefs env opts' c2
-    return cmdTouchesProcessGlobalRefs env opts c1 || cmdTouchesProcessGlobalRefs env opts c2
-  if stx.isOfKind ``Parser.Command.withExporting && stx.getNumArgs >= 2 then
-    return cmdTouchesProcessGlobalRefs env opts stx[1]
-  if stx.isOfKind ``Parser.Command.set_option then
-    return isMinImportsActive env (applySetOptionStx opts stx)
-  if (stx.find? fun s =>
-      (s.isOfKind ``Parser.Term.set_option || s.isOfKind ``Parser.Tactic.set_option) &&
-      isMinImportsActive env (applySetOptionStx opts s)).isSome then
-    return true
-  let ks := stx.getKind.toString
-  if ks.endsWith ".initialize" ||
-     ks.endsWith ".register_option" ||
-     ks.endsWith ".register_builtin_option" ||
-     ks.endsWith ".register_linter_set" ||
-     ks.endsWith ".register_simp_attr" ||
-     ks.endsWith ".register_label_attr" then
-    return true
-  for a in stx.getArgs do
-    match a with
-    | .atom _ v =>
-      if isTaintingKeywordAtom v then return true
-    | .node _ nk nargs =>
-      if nk != ``Parser.Command.declModifiers then
-        for na in nargs do
-          if let .atom _ v := na then
-            if isTaintingKeywordAtom v then return true
-    | _ => pure ()
-  return false
-
-def constKindByte : ConstantKind → UInt8
-  | .defn => 0
-  | .thm => 1
-  | .axiom => 2
-  | .opaque => 3
-  | .quot => 4
-  | .induct => 5
-  | .ctor => 6
-  | .recursor => 7
-
-def safetyByte : DefinitionSafety → UInt8
-  | .unsafe => 0
-  | .safe => 1
-  | .partial => 2
-
-def quotKindByte : QuotKind → UInt8
-  | .type => 0
-  | .ctor => 1
-  | .lift => 2
-  | .ind => 3
-
-def putReducibilityHints (buf : ByteArray) : ReducibilityHints → ByteArray
-  | .opaque => buf.push 0
-  | .abbrev => buf.push 1
-  | .regular h => HashBuf.putNat (buf.push 2) h.toNat
-
-def constInfoExtraExprs : ConstantInfo → Array Expr
-  | .defnInfo v => #[v.value]
-  | .opaqueInfo v => #[v.value]
-  | .thmInfo _ => #[]
-  | .axiomInfo _ => #[]
-  | .quotInfo _ => #[]
-  | .inductInfo _ => #[]
-  | .ctorInfo _ => #[]
-  | .recInfo v => v.rules.toArray.map (·.rhs)
-
-def isTrackedConst (envPriv : Environment) (localModIdxs : Std.HashSet ModuleIdx) (c : Name) : Bool :=
-  match envPriv.getModuleIdxFor? c with
-  | none => true
-  | some idx => localModIdxs.contains idx
-
-structure MerkleState where
-  memo     : NameMap ByteArray := {}
-  visiting : NameSet := {}
-
-private def reducibilityStatusByte : Lean.ReducibilityStatus → UInt8
-  | .reducible => 1
-  | .semireducible => 2
-  | .irreducible => 3
-  | .implicitReducible => 4
-  | .instanceReducible => 5
-
-def putConstModifierTags (buf : ByteArray) (envPriv envPub : Environment) (c : Name) : ByteArray :=
-  let isPub := (envPub.findAsync? c (skipRealize := true)).isSome
-  let hasDefEq := Lean.defeqAttr.hasTag envPriv c
-  let hasBackwardDefEq := Lean.backwardDefeqAttr.hasTag envPriv c
-  let isMeta := Lean.isMarkedMeta envPriv c
-  let isNoncomp := Lean.isNoncomputable envPriv c (asyncMode := .local)
-  let isProt := Lean.isProtected envPriv c
-  let redB := reducibilityStatusByte (Lean.getReducibilityStatusCore envPriv c)
-  let buf := HashBuf.putBool buf isPub
-  let buf := HashBuf.putBool buf hasDefEq
-  let buf := HashBuf.putBool buf hasBackwardDefEq
-  let buf := HashBuf.putBool buf isMeta
-  let buf := HashBuf.putBool buf isNoncomp
-  let buf := HashBuf.putBool buf isProt
-  buf.push redB
-
-private partial def computeMerkleConstSigCore
-    (envPriv : Environment) (envPub : Environment)
-    (localModIdxs : Std.HashSet ModuleIdx)
-    (memoRef : IO.Ref MerkleState) (c : Name) : BaseIO (Option (ByteArray × Bool)) := do
-  unless isTrackedConst envPriv localModIdxs c do
-    return none
-  let st ← memoRef.get
-  if let some d := st.memo.find? c then
-    return some (d, false)
-  if st.visiting.contains c then
-    return some (sha256 (HashBuf.putName (HashBuf.putStr HashBuf.empty "LFCYCLE") c), true)
-  let some ainfo := envPriv.findAsync? c (skipRealize := true) | return none
-  memoRef.modify fun s => { s with visiting := s.visiting.insert c }
-
-  let sig := ainfo.toConstantVal
-
-  let mut b := HashBuf.putStr HashBuf.empty "LFCONSTv3"
-  b := b.push (constKindByte ainfo.kind)
-  b := HashBuf.putName b c
-  b := putConstModifierTags b envPriv envPub c
-  b := HashBuf.putListName b sig.levelParams
-  b := HashBuf.putRaw32 b (exprStructDigest sig.type)
-
-  let mut usedArr : Array Name := sig.type.getUsedConstants
-  if ainfo.kind != .thm then
-    let cinfo := ainfo.toConstantInfo
-    match cinfo with
-    | .defnInfo v =>
-      b := putReducibilityHints (b.push 10) v.hints
-      b := b.push (safetyByte v.safety)
-      b := HashBuf.putRaw32 b (exprStructDigest v.value)
-      b := HashBuf.putListName b v.all
-    | .opaqueInfo v =>
-      b := HashBuf.putBool (b.push 11) v.isUnsafe
-      b := HashBuf.putRaw32 b (exprStructDigest v.value)
-      b := HashBuf.putListName b v.all
-    | .axiomInfo v =>
-      b := HashBuf.putBool (b.push 12) v.isUnsafe
-    | .quotInfo v =>
-      b := b.push 13 |>.push (quotKindByte v.kind)
-    | .inductInfo v =>
-      b := HashBuf.putNat (b.push 14) v.numParams
-      b := HashBuf.putNat b v.numIndices
-      b := HashBuf.putBool b v.isRec
-      b := HashBuf.putBool b v.isUnsafe
-      b := HashBuf.putBool b v.isReflexive
-      b := HashBuf.putBool b v.isNested
-      b := HashBuf.putListName b v.all
-      b := HashBuf.putListName b v.ctors
-    | .ctorInfo v =>
-      b := HashBuf.putName (b.push 15) v.induct
-      b := HashBuf.putNat b v.cidx
-      b := HashBuf.putNat b v.numParams
-      b := HashBuf.putNat b v.numFields
-      b := HashBuf.putBool b v.isUnsafe
-    | .recInfo v =>
-      b := HashBuf.putListName (b.push 16) v.all
-      b := HashBuf.putNat b v.numParams
-      b := HashBuf.putNat b v.numIndices
-      b := HashBuf.putNat b v.numMotives
-      b := HashBuf.putNat b v.numMinors
-      b := HashBuf.putBool b v.k
-      b := HashBuf.putBool b v.isUnsafe
-      b := HashBuf.putNat b v.rules.length
-      for r in v.rules do
-        b := HashBuf.putName b r.ctor
-        b := HashBuf.putNat b r.nfields
-        b := HashBuf.putRaw32 b (exprStructDigest r.rhs)
-    | .thmInfo _ =>
-      b := b.push 17
-    for ex in constInfoExtraExprs cinfo do
-      usedArr := usedArr ++ ex.getUsedConstants
-
-  let sortedUsed := usedArr.qsort Name.lt
-  let mut depPairs : Array (Name × ByteArray) := #[]
-  let mut hitCycle := false
-  let mut prev : Option Name := none
-  for u in sortedUsed do
-    if prev != some u && u != c then
-      prev := some u
-      if let some (ud, cyc) ← resolveTrackedConstOrParentSig envPriv envPub localModIdxs memoRef u then
-        depPairs := depPairs.push ud
-        if cyc then
-          hitCycle := true
-  b := HashBuf.putNat b depPairs.size
-  for (dn, dd) in depPairs do
-    b := HashBuf.putName b dn
-    b := HashBuf.putRaw32 b dd
-
-  let digest := sha256 b
-  memoRef.modify fun s =>
-    { memo := if hitCycle then s.memo else s.memo.insert c digest
-      visiting := s.visiting.erase c }
-  return some (digest, hitCycle)
-where
-  resolveTrackedConstOrParentSig
-      (envPriv envPub : Environment) (localModIdxs : Std.HashSet ModuleIdx)
-      (memoRef : IO.Ref MerkleState) (u : Name) : BaseIO (Option ((Name × ByteArray) × Bool)) := do
-    unless isTrackedConst envPriv localModIdxs u do
-      return none
-    if let some (d, cyc) ← computeMerkleConstSigCore envPriv envPub localModIdxs memoRef u then
-      return some ((u, d), cyc)
-    let mut cur := u.getPrefix
-    while !cur.isAnonymous do
-      if !isTrackedConst envPriv localModIdxs cur then
-        return none
-      if (envPriv.findAsync? cur (skipRealize := true)).isSome then
-        if let some (d, cyc) ← computeMerkleConstSigCore envPriv envPub localModIdxs memoRef cur then
-          return some ((cur, d), cyc)
-        return none
-      cur := cur.getPrefix
-    return none
-
-def computeMerkleConstSig
-    (envPriv : Environment) (envPub : Environment)
-    (localModIdxs : Std.HashSet ModuleIdx)
-    (memoRef : IO.Ref MerkleState) (c : Name) : BaseIO (Option ByteArray) := do
-  return (← computeMerkleConstSigCore envPriv envPub localModIdxs memoRef c).map Prod.fst
-
 
 end LeanFastWorker
