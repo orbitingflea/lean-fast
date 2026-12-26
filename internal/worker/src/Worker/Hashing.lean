@@ -321,7 +321,7 @@ def computeIdentResolutionHashAndSurfaceConsts (env : Environment) (sc : Scope) 
           seenAnc := seenAnc.insert a
           nsAncestors := nsAncestors.push a
   let mut openDecls := sc.openDecls
-  let mut b := HashBuf.putStr HashBuf.empty "LFIDENTv2"
+  let mut b := HashBuf.putStr HashBuf.empty "LFIDENTv3"
   b := HashBuf.putNat b extraNs.size
   for ns in extraNs do
     b := HashBuf.putName b ns
@@ -352,9 +352,15 @@ def computeIdentResolutionHashAndSurfaceConsts (env : Environment) (sc : Scope) 
       if !seenConsts.contains resolved then
         seenConsts := seenConsts.insert resolved
         surfaceConsts := surfaceConsts.push resolved
+    b := HashBuf.putNat b (scopes.size - 1)
     for i in [1:scopes.size] do
       let extraCands := ResolveName.resolveGlobalName envLookup sc.opts scopes[i]! openDecls id
-      for (resolved, _) in extraCands do
+      b := HashBuf.putNat b extraCands.length
+      for (resolved, projs) in extraCands do
+        b := HashBuf.putName b resolved
+        b := HashBuf.putNat b projs.length
+        for p in projs do
+          b := HashBuf.putStr b p
         if !seenConsts.contains resolved then
           seenConsts := seenConsts.insert resolved
           surfaceConsts := surfaceConsts.push resolved
@@ -644,7 +650,7 @@ private partial def computeMerkleConstSigCore
 
   let sig := ainfo.toConstantVal
 
-  let mut b := HashBuf.putStr HashBuf.empty "LFCONSTv2"
+  let mut b := HashBuf.putStr HashBuf.empty "LFCONSTv3"
   b := b.push (constKindByte ainfo.kind)
   b := HashBuf.putName b c
   b := putConstModifierTags b envPriv envPub c

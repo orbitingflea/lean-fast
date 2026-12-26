@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -224,6 +225,33 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		}
 	})
 
+	t.Run("decl_namespace_shadowing_invalidates_cached_theorem", func(t *testing.T) {
+		proofs := make(map[string]string)
+		v1 := strings.Join([]string{
+			"def cfg : Nat := 1",
+			"theorem N.useCfg : True := by",
+			"  have : cfg = 1 := rfl",
+			"  trivial",
+			"",
+		}, "\n")
+		r1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, v1)
+		if !r1.OK || len(proofs) == 0 {
+			t.Fatalf("v1 should pass and store proofs, ok=%v stored=%d diags=%+v", r1.OK, len(proofs), r1.Diags)
+		}
+		v2 := strings.Join([]string{
+			"def cfg : Nat := 1",
+			"def N.cfg : Nat := 2",
+			"theorem N.useCfg : True := by",
+			"  have : cfg = 1 := rfl",
+			"  trivial",
+			"",
+		}, "\n")
+		r2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, v2)
+		if r2.OK {
+			t.Fatalf("v2 must fail when N.cfg shadows global cfg in N.useCfg, got ok=true hits=%d", r2.TheoremHits)
+		}
+	})
+
 	t.Run("guard_msgs_print_disables_stub_replay", func(t *testing.T) {
 		proofs := make(map[string]string)
 		v1 := strings.Join([]string{
@@ -292,31 +320,120 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 	})
 
 	t.Run("mutual_cycle_does_not_poison_merkle_memo", func(t *testing.T) {
-		proofs := make(map[string]string)
-		v1 := strings.Join([]string{
-			"def anchor : Nat := 0",
+		buildDir := t.TempDir()
+		pkgDir := filepath.Join(buildDir, "Worker")
+		if err := os.MkdirAll(pkgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, mod := range []string{"Crypto", "Hashing"} {
+			src, rErr := embeddedWorkerFS.ReadFile("src/Worker/" + mod + ".lean")
+			if rErr != nil {
+				t.Fatal(rErr)
+			}
+			if wErr := os.WriteFile(filepath.Join(pkgDir, mod+".lean"), src, 0o600); wErr != nil {
+				t.Fatal(wErr)
+			}
+		}
+		cSupportFile := filepath.Join(buildDir, "worker_io.c")
+		if err := os.WriteFile(cSupportFile, embeddedWorkerCSupport, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fixtureSrc := strings.Join([]string{
+			"def acyc : Nat := 1",
 			"mutual",
-			"  def mA : Nat → Nat",
+			"  unsafe def mA : Nat → Nat",
 			"    | 0 => 1",
 			"    | n + 1 => mB n",
-			"  def mB : Nat → Nat",
+			"  unsafe def mB : Nat → Nat",
 			"    | 0 => 0",
 			"    | n + 1 => mA n",
 			"end",
-			"theorem tA : True := by",
-			"  have _ := mA 0",
-			"  trivial",
-			"theorem tB : mB 1 = 1 := rfl",
 			"",
 		}, "\n")
-		r1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, v1)
-		if !r1.OK || len(proofs) < 2 {
-			t.Fatalf("v1 should pass and store both theorems, ok=%v stored=%d diags=%+v", r1.OK, len(proofs), r1.Diags)
+		fixtureLean := filepath.Join(buildDir, "CycleFixture.lean")
+		if err := os.WriteFile(fixtureLean, []byte(fixtureSrc), 0o600); err != nil {
+			t.Fatal(err)
 		}
-		v2 := strings.Replace(v1, "| 0 => 1", "| 0 => 2", 1)
-		r2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, v2)
-		if r2.OK {
-			t.Fatalf("v2 must fail because mB 1 = mA 0 = 2 != 1, got ok=true hits=%d", r2.TheoremHits)
+		driverSrc := strings.Join([]string{
+			"import Lean",
+			"import Worker.Crypto",
+			"import Worker.Hashing",
+			"",
+			"open Lean LeanFastWorker",
+			"",
+			"def main (args : List String) : IO Unit := do",
+			"  let [sysroot, searchDir] := args | throw <| IO.userError \"expected <sysroot> <searchDir>\"",
+			"  Lean.initSearchPath sysroot [searchDir]",
+			"  let env ← importModules #[{ module := `CycleFixture }] {}",
+			"  let some idx := env.getModuleIdx? `CycleFixture | throw <| IO.userError \"missing CycleFixture\"",
+			"  let localMods : Std.HashSet ModuleIdx := ({} : Std.HashSet ModuleIdx).insert idx",
+			"  let envPriv := env.setExporting false",
+			"  let envPub := env.setExporting true",
+			"  let sharedMemo ← IO.mkRef ({} : MerkleState)",
+			"  let freshMemo ← IO.mkRef ({} : MerkleState)",
+			"  let some _ ← computeMerkleConstSig envPriv envPub localMods sharedMemo `acyc | throw <| IO.userError \"missing acyc\"",
+			"  let some _ ← computeMerkleConstSig envPriv envPub localMods sharedMemo `mA | throw <| IO.userError \"missing mA\"",
+			"  let stAfterA ← sharedMemo.get",
+			"  if !stAfterA.memo.contains `acyc then throw <| IO.userError \"expected acyc memoized\"",
+			"  if stAfterA.memo.contains `mA || stAfterA.memo.contains `mB then",
+			"    throw <| IO.userError \"cycle-truncated mutual constant was memoized\"",
+			"  let some dBShared ← computeMerkleConstSig envPriv envPub localMods sharedMemo `mB | throw <| IO.userError \"missing mB shared\"",
+			"  let some dBFresh ← computeMerkleConstSig envPriv envPub localMods freshMemo `mB | throw <| IO.userError \"missing mB fresh\"",
+			"  if dBShared != dBFresh then",
+			"    throw <| IO.userError s!\"shared memo diverged from fresh: {bytesToHex dBShared} != {bytesToHex dBFresh}\"",
+			"",
+		}, "\n")
+		driverLean := filepath.Join(buildDir, "Main.lean")
+		if err := os.WriteFile(driverLean, []byte(driverSrc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cleanEnv := workerBuildEnv(os.Environ(), buildDir)
+		fixCmd := exec.CommandContext(ctx, tc.Sysroot.BinLean(), "-R", buildDir, "-o", filepath.Join(buildDir, "CycleFixture.olean"), fixtureLean)
+		fixCmd.Dir = buildDir
+		fixCmd.Env = cleanEnv
+		if out, err := fixCmd.CombinedOutput(); err != nil {
+			t.Fatalf("compile CycleFixture.lean: %v\n%s", err, string(out))
+		}
+		var cFiles []string
+		cFiles = append(cFiles, cSupportFile)
+		for _, spec := range []struct{ src, olean, c string }{
+			{filepath.Join(pkgDir, "Crypto.lean"), filepath.Join(pkgDir, "Crypto.olean"), filepath.Join(pkgDir, "Crypto.c")},
+			{filepath.Join(pkgDir, "Hashing.lean"), filepath.Join(pkgDir, "Hashing.olean"), filepath.Join(pkgDir, "Hashing.c")},
+			{driverLean, filepath.Join(buildDir, "Main.olean"), filepath.Join(buildDir, "Main.c")},
+		} {
+			cmd := exec.CommandContext(ctx, tc.Sysroot.BinLean(), "-R", buildDir, "-Dweak.compiler.postponeCompile=false", "-o", spec.olean, "-c", spec.c, spec.src)
+			cmd.Dir = buildDir
+			cmd.Env = cleanEnv
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("compile %s: %v\n%s", filepath.Base(spec.src), err, string(out))
+			}
+			cFiles = append(cFiles, spec.c)
+		}
+		driverBin := filepath.Join(buildDir, "cycle-driver")
+		if runtime.GOOS == "windows" {
+			driverBin += ".exe"
+		}
+		libDir := string(tc.Sysroot.LibLeanDir())
+		leancArgs := append([]string{"-O3"}, cFiles...)
+		leancArgs = append(leancArgs, "-L"+libDir, "-lleanshared", "-Wl,-rpath,"+libDir)
+		switch runtime.GOOS {
+		case "darwin":
+			leancArgs = append(leancArgs, "-Wl,-export_dynamic")
+		case "windows":
+		default:
+			leancArgs = append(leancArgs, "-Wl,--export-dynamic")
+		}
+		leancArgs = append(leancArgs, "-o", driverBin)
+		linkCmd := exec.CommandContext(ctx, tc.Sysroot.BinLeanc(), leancArgs...)
+		linkCmd.Dir = buildDir
+		linkCmd.Env = cleanEnv
+		if out, err := linkCmd.CombinedOutput(); err != nil {
+			t.Fatalf("link cycle-driver: %v\n%s", err, string(out))
+		}
+		runCmd := exec.CommandContext(ctx, driverBin, tc.Sysroot.String(), buildDir)
+		runCmd.Env = cleanEnv
+		if out, err := runCmd.CombinedOutput(); err != nil {
+			t.Fatalf("cycle-driver failed: %v\n%s", err, string(out))
 		}
 	})
 
@@ -341,7 +458,7 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		}
 		_ = outW.Close()
 
-		initMsg := `{"op":"init","is_module":false,"prelude":false,"imports":[],"local_arts":[],"semantic_opts":[]}` + "\n"
+		initMsg := `{"op":"init","is_module":false,"prelude":false,"imports":[{"module":"Lean"}],"local_arts":[],"semantic_opts":[]}` + "\n"
 		if _, err := io.WriteString(stdin, initMsg); err != nil {
 			t.Fatal(err)
 		}
@@ -351,12 +468,14 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		}
 
 		slowSrc := strings.Join([]string{
-			"set_option maxRecDepth 10000000",
-			"set_option maxHeartbeats 0",
-			"def spin : Nat → Nat",
-			"  | 0 => 0",
-			"  | n + 1 => spin n + spin n",
-			"theorem slow : spin 40 = 0 := by decide",
+			"import Lean",
+			"open Lean Elab Tactic in",
+			"theorem slow : True := by",
+			"  run_tac do",
+			"    for _ in [0:10000] do",
+			"      Core.checkInterrupted",
+			"      IO.sleep 10",
+			"  trivial",
 			"",
 		}, "\n")
 		checkPayload, err := json.Marshal(map[string]any{
@@ -377,16 +496,31 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		startClose := time.Now()
 		_ = stdin.Close()
 
-		done := make(chan error, 1)
+		type eofResult struct {
+			resp    workerCheckResp
+			gotResp bool
+			err     error
+		}
+		done := make(chan eofResult, 1)
 		go func() {
+			var res eofResult
 			for scanner.Scan() {
+				var frame workerCheckResp
+				if jErr := json.Unmarshal(scanner.Bytes(), &frame); jErr == nil && frame.Op == "check_resp" {
+					res.resp = frame
+					res.gotResp = true
+				}
 			}
-			done <- cmd.Wait()
+			res.err = cmd.Wait()
+			done <- res
 		}()
 		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatalf("worker exited with error on stdin EOF: %v", err)
+		case res := <-done:
+			if res.err != nil {
+				t.Fatalf("worker exited with error on stdin EOF: %v", res.err)
+			}
+			if !res.gotResp || !res.resp.Cancelled || res.resp.OK {
+				t.Fatalf("expected cancelled check_resp on stdin EOF, got gotResp=%v resp=%+v", res.gotResp, res.resp)
 			}
 			if elapsed := time.Since(startClose); elapsed > 10*time.Second {
 				t.Fatalf("worker took too long (%v) to cancel on stdin EOF", elapsed)
