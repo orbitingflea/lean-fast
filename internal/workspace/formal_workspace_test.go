@@ -1,0 +1,313 @@
+//go:build formal
+
+package workspace
+
+import (
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/orbitingflea/lean-fast/internal/leanlex"
+)
+
+// One digit per possible edge to an earlier name: absent, plain, all, meta.
+func formalHeaders(names []string, edges, radix, modules int) map[string]ParsedHeader {
+	headers := make(map[string]ParsedHeader)
+	for i, name := range names {
+		h := ParsedHeader{IsModule: modules&(1<<i) != 0}
+		for _, dep := range names[:i] {
+			kind := edges % radix
+			edges /= radix
+			if kind != 0 {
+				h.Imports = append(h.Imports, leanlex.ImportSpec{Module: dep, ImportAll: kind == 2, IsMeta: kind == 3})
+			}
+		}
+		headers[name] = h
+	}
+	return headers
+}
+
+// Enumerate complete paths from each consumer, without using levels or a reverse index.
+func formalPaths(headers map[string]ParsedHeader, root string) (reachable, private map[string]bool) {
+	reachable, private = map[string]bool{}, map[string]bool{}
+	var walk func(string, bool)
+	walk = func(mod string, all bool) {
+		for _, imp := range headers[mod].Imports {
+			reachable[imp.Module] = true
+			if !headers[root].IsModule || all && imp.ImportAll {
+				private[imp.Module] = true
+			}
+			walk(imp.Module, all && imp.ImportAll)
+		}
+	}
+	walk(root, true)
+	return
+}
+
+func TestFormalWorkspaceDAG(t *testing.T) {
+	names := []string{"A", "B", "C", "D"}
+	for edges := range 1 << 12 {
+		for modules := range 16 {
+			headers := formalHeaders(names, edges, 4, modules)
+			nodes := map[string]*PlannedModule{}
+			wantIR := map[string]bool{}
+			for name, h := range headers {
+				pm := &PlannedModule{Module: name, Header: h}
+				nodes[name] = pm
+				for _, imp := range h.Imports {
+					pm.LocalDeps = append(pm.LocalDeps, imp.Module)
+					if !h.IsModule || imp.IsMeta {
+						deps, _ := formalPaths(headers, imp.Module)
+						maps.Copy(wantIR, deps)
+						wantIR[imp.Module] = true
+					}
+					if imp.ImportAll {
+						wantIR[imp.Module] = true
+					}
+				}
+			}
+			levels, err := levelModuleGraph(nodes)
+			if err != nil {
+				t.Fatalf("I7 headers=%+v: %v", headers, err)
+			}
+			propagateRuntimeIR(nodes, levels)
+			for name, pm := range nodes {
+				deps, private := formalPaths(headers, name)
+				if !slices.Equal(pm.TransitiveDeps, slices.Sorted(maps.Keys(deps))) || !maps.Equal(pm.PrivateExportDeps, private) || pm.NeedsRuntimeIR != wantIR[name] {
+					t.Fatalf("I7 headers=%+v module=%s: deps/private/IR=%v/%v/%t want %v/%v/%t", headers, name, pm.TransitiveDeps, pm.PrivateExportDeps, pm.NeedsRuntimeIR, deps, private, wantIR[name])
+				}
+			}
+		}
+	}
+}
+
+func TestFormalWorkspaceCollisions(t *testing.T) {
+	root, cache := t.TempDir(), t.TempDir()
+	mustWriteFile(t, filepath.Join(root, "lean-toolchain"), mockTestToolchain(t)+"\n")
+	mustWriteFile(t, filepath.Join(root, "lakefile.toml"), `name = "demo"
+[[lean_lib]]
+name = "A"
+srcDir = "a"
+roots = ["Shared"]
+[[lean_lib]]
+name = "B"
+srcDir = "b"
+roots = ["Shared"]
+`)
+	paths := []string{filepath.Join(root, "a", "Shared.lean"), filepath.Join(root, "b", "Shared.lean")}
+	for _, path := range paths {
+		mustWriteFile(t, path, "def v := 1\n")
+	}
+	for mask := range 8 {
+		targets := []string{paths[mask&1], paths[mask>>1&1], paths[mask>>2]}
+		plan, err := PlanCheck(t.Context(), cache, CheckPlanInput{WorktreeDir: root, Targets: targets})
+		if mask != 0 && mask != 7 {
+			if err == nil || !strings.Contains(err.Error(), `duplicate module "Shared"`) {
+				t.Fatalf("I8 targets=%v: expected collision, got %v", targets, err)
+			}
+		} else if err != nil || len(plan.Levels) != 1 || len(plan.Levels[0]) != 1 || plan.Levels[0][0].AbsFile != mustEvalSymlinks(t, targets[0]) {
+			t.Fatalf("I8 targets=%v: expected one module, got %+v, %v", targets, plan, err)
+		}
+	}
+}
+
+func TestFormalWorkspaceDonorFreshness(t *testing.T) {
+	const config = "name = \"demo\"\n[[lean_lib]]\nname = \"Demo\"\n"
+	const client = "module\npublic import Demo.Mid\n"
+	cache, donor, wt := setupUnit2DonorAndWorktree(t, mockTestToolchain(t), config, "module\nimport Ext\n", client)
+	for _, root := range []string{donor, wt} {
+		mustWriteFile(t, filepath.Join(root, "lake-manifest.json"), testDepManifest)
+		mustWriteFile(t, filepath.Join(root, "Demo", "Mid.lean"), "module\npublic import Demo.Base\n")
+		mustWriteFile(t, filepath.Join(root, "Demo", "Client.lean"), client)
+	}
+	ext := filepath.Join(donor, ".lake", "packages", "dep", ".lake", "build", "lib", "lean")
+	writeSyntheticOlean(t, filepath.Join(ext, "Ext.olean"), []string{"Leaf"})
+	writeSyntheticOlean(t, filepath.Join(ext, "Leaf.olean"), nil)
+	leafHash := filepath.Join(ext, "Leaf.olean.hash")
+	mustWriteFile(t, leafHash, "1")
+	lib := filepath.Join(donor, ".lake", "build", "lib", "lean", "Demo")
+	names := []string{"Base", "Mid", "Client"}
+	parts := []string{".olean", ".olean.server", ".olean.private", ".ir", ".ir.sig"}
+	for _, name := range names[1:] {
+		for _, suffix := range parts {
+			mustWriteFile(t, filepath.Join(lib, name+suffix), name)
+		}
+		mustWriteFile(t, filepath.Join(lib, name+".trace"), `{"outputs":{"m":true},"log":[]}`)
+	}
+	epoch := time.Now().Add(time.Hour)
+	stamp := func(path string, tick int) {
+		tm := epoch.Add(time.Duration(tick) * time.Minute)
+		if err := os.Chtimes(path, tm, tm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Base has a private part at least as new as tick 1.
+	// A trace at tick 1 is usable only if the inputs were already fresh then.
+	for state := range 3 * 3 * 3 * 3 {
+		ticks := []int{state % 3, state / 3 % 3, state / 9 % 3, state / 27}
+		stamp(leafHash, ticks[0])
+		for i, name := range names {
+			for _, suffix := range parts {
+				stamp(filepath.Join(lib, name+suffix), ticks[i+1])
+			}
+			stamp(filepath.Join(lib, name+".trace"), 1)
+		}
+		stamp(filepath.Join(lib, "Base.olean.private"), max(1, ticks[1]))
+		plan, err := PlanCheck(t.Context(), cache, CheckPlanInput{WorktreeDir: wt, Targets: []string{filepath.Join(wt, "Demo", "Client.lean")}})
+		if err != nil {
+			t.Fatalf("I9 ticks=%v: %v", ticks, err)
+		}
+		for i, name := range names {
+			inputs := slices.Max(ticks[:i+1])
+			if i > 0 {
+				inputs = max(inputs, 1)
+			}
+			want := PlanLinkDonor
+			if !slices.IsSorted(ticks[:i+2]) || i > 0 && ticks[2] < 1 {
+				want = PlanElaborate
+			}
+			pm := planModuleByName(t, plan, "Demo."+name)
+			trace := pm.PreResolved != nil && pm.PreResolved.DonorTraceLoaded
+			wantTrace := want == PlanLinkDonor && inputs <= 1
+			if pm.InitialPlan != want || trace != wantTrace {
+				t.Fatalf("I9 ticks=%v %s: plan/trace=%v/%t want %v/%t", ticks, name, pm.InitialPlan, trace, want, wantTrace)
+			}
+		}
+	}
+}
+
+func TestFormalWorkspaceBaseline(t *testing.T) {
+	donor := t.TempDir()
+	runGit(t, donor, "init")
+	runGit(t, donor, "commit", "--allow-empty", "-m", "old")
+	store := NewBaselineStore()
+	update := func(layout *ProjectLayout, name, hash string) {
+		plan := &CheckPlan{Levels: [][]PlannedModule{{{Module: name, HasAnalysis: true}}}}
+		store.Update(layout, plan, map[string]bool{name: true}, map[string]ResolvedModuleArtifact{name: {OleanExportHash: hash}})
+	}
+	// Each base-three digit selects a check at the current, prior or dirty revision.
+	var layouts [27]*ProjectLayout
+	for state := range layouts {
+		layouts[state] = &ProjectLayout{ProjectRoot: donor, OverlayRoot: OverlayDir(t.TempDir())}
+	}
+	writePhase := func(phase int) {
+		for state, layout := range layouts {
+			for _, name := range []string{"A", "B", "C"} {
+				if state%3 == phase {
+					update(layout, name, "donor-"+name)
+				}
+				state /= 3
+			}
+		}
+	}
+	writePhase(1)
+	runGit(t, donor, "commit", "--allow-empty", "-m", "current")
+	writePhase(0)
+	wt := filepath.Join(t.TempDir(), "wt")
+	runGit(t, donor, "worktree", "add", "--detach", wt)
+	child := &ProjectLayout{ProjectRoot: wt, OverlayRoot: OverlayDir(t.TempDir())}
+	update(child, "B", "local")
+	mustWriteFile(t, filepath.Join(donor, "Dirty.lean"), "def x := 1\n")
+	writePhase(2)
+	for state, layout := range layouts {
+		phases := [3]int{state % 3, state / 3 % 3, state / 9}
+		if len(store.Load(layout)) != 3 {
+			t.Fatalf("I10 checks=%v: incomplete donor baseline", phases)
+		}
+		child.DonorOverlayLib = OverlayLibDir(filepath.Join(string(layout.OverlayRoot), "lib", "lean"))
+		want := map[string]string{"B": "local"}
+		if state == 0 {
+			want["A"], want["C"] = "donor-A", "donor-C"
+		}
+		got := map[string]string{}
+		for name, b := range store.Load(child) {
+			got[name] = b.OleanExportHash
+		}
+		if !maps.Equal(got, want) {
+			t.Fatalf("I10 checks=%v: inherited %v want %v", phases, got, want)
+		}
+	}
+}
+
+func TestFormalWorkspaceRipple(t *testing.T) {
+	names := []string{"A", "B", "C"}
+	for edges := range 27 {
+		for modules := range 8 {
+			headers := formalHeaders(names, edges, 3, modules)
+			for inspect := range 4 {
+				inspectors := map[string]bool{"B": inspect&1 != 0, "C": inspect&2 != 0}
+				rev := buildTestRevDepsFromHeaders(headers, inspectors)
+				for skip := range 4 {
+					already := map[string]bool{"B": skip&1 != 0, "C": skip&2 != 0}
+					checkFormalRipple(t, rev, already)
+				}
+			}
+		}
+	}
+}
+
+func checkFormalRipple(t *testing.T, rev *WorkspaceReverseDeps, already map[string]bool) {
+	plan := &CheckPlan{Levels: [][]PlannedModule{{{Module: "A", IsTarget: true}}}}
+	wave := map[string]ResolvedModuleArtifact{"A": {OleanExportHash: "pub", PrivateExportHash: "priv", AxiomDigest: "ax"}}
+	for _, change := range []string{"none", "pub", "priv", "ax", "all", "cold", "stale", "current"} {
+		root := ModuleBaseline{OleanExportHash: "pub", PrivateExportHash: "priv", AxiomDigest: "ax"}
+		if change == "pub" || change == "all" || change == "current" {
+			root.OleanExportHash = "old"
+		}
+		if change == "priv" || change == "all" || change == "current" {
+			root.PrivateExportHash = "old"
+		}
+		if change == "ax" || change == "all" || change == "current" {
+			root.AxiomDigest = "old"
+		}
+		prev := map[string]ModuleBaseline{}
+		if change != "cold" {
+			prev["A"] = root
+		}
+		var want []string
+		for _, name := range []string{"B", "C"} {
+			reachable, private := formalPaths(rev.Headers, name)
+			direct := slices.ContainsFunc(rev.Headers[name].Imports, func(imp leanlex.ImportSpec) bool { return imp.Module == "A" })
+			readsPublic := direct && !private["A"]
+			readsAxioms := reachable["A"] && rev.InspectsAxioms[name]
+			// A consumer may lag an unchanged root, or already have its new hashes.
+			if change == "stale" || change == "current" {
+				b := ModuleBaseline{PrivateExportDeps: private}
+				export, ax := "pub", "ax"
+				if private["A"] {
+					export = "priv"
+				}
+				if change == "stale" {
+					export, ax = "old", "old"
+				}
+				if readsPublic || private["A"] {
+					b.UpstreamExportHashes = map[string]string{"A": export}
+				}
+				if readsAxioms {
+					b.UpstreamAxiomDigests = map[string]string{"A": ax}
+				}
+				prev[name] = b
+			}
+			all := change == "all" || change == "cold" || change == "stale"
+			affected := readsPublic && (all || change == "pub") ||
+				private["A"] && (all || change == "priv") ||
+				readsAxioms && (all || change == "ax")
+			if affected && !already[name] {
+				want = append(want, name)
+			}
+		}
+		files, got, err := NextRippleTargets(plan, prev, wave, &rev, already, nil)
+		if err != nil || !slices.Equal(got, want) || len(files) != len(want) {
+			t.Fatalf("I11 headers=%+v inspectors=%v change=%s already=%v: promoted %v files=%v want %v, err=%v", rev.Headers, rev.InspectsAxioms, change, already, got, files, want, err)
+		}
+		for i, name := range want {
+			if filepath.Base(files[i]) != name+".lean" {
+				t.Fatalf("I11 promoted %s with wrong file %s", name, files[i])
+			}
+		}
+	}
+}

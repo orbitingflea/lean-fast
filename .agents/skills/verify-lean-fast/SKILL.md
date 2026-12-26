@@ -1,35 +1,41 @@
 ---
 name: verify-lean-fast
-description: Formally verify lean-fast's ticket admission, FIFO queuing, concurrency/RAM quotas, deadline cleanup, dynamic RAM estimate/claim lattice, and export-directory isolation invariants against the real Go code. Use before merging any change to internal/tickets/tickets.go, internal/check/ram_history.go, or internal/check/validate.go.
+description: Formally verify lean-fast's ticket admission, FIFO queuing, concurrency/RAM quotas, deadline cleanup, dynamic RAM estimates, export isolation, workspace planning, donor reuse, and ripple promotion against the real Go code. Use before merging any change to internal/tickets/tickets.go, internal/check/ram_history.go, internal/check/validate.go, or the workspace files listed below.
 ---
 
 # Verify lean-fast core invariants
 
-Run exhaustive Go-native state-matrix and input-lattice checks directly against lean-fast's real ticket queue, dynamic RAM history, and export-directory validators (`//go:build formal` in `internal/tickets/formal_tickets_test.go` and `internal/check/formal_check_test.go`). Go-native formal checks run the real `flock` files, SQLite `file_stamps` updates, and filesystem symlinks against independent oracles with no external verifier install.
+Run exhaustive Go-native state-matrix and input-lattice checks directly against lean-fast's real ticket queue, dynamic RAM history, export-directory validators, and workspace planner (`//go:build formal` in `internal/tickets/formal_tickets_test.go`, `internal/check/formal_check_test.go`, and `internal/workspace/formal_workspace_test.go`). Go-native formal checks run the real `flock` files, SQLite `file_stamps` updates, and filesystem symlinks against independent oracles with no external verifier install.
 
 ## Covered code and sync commit
 
-- **Sync commit:** `a3e89f94dbf8b066969fd852a94a50157bec5b36`
+- **Sync commit:** `01f708aec6e8fbdcb067881648fca311d1b348cc`
 - **Covered files and functions:**
   - `internal/tickets/tickets.go`: `AcquireSession`, `AcquireJobSession`, `Session.AcquireCheck`, `Session.TryAcquireCheck`, `Session.AcquireConcurrencySlot`, `Session.TryAcquireConcurrencySlot`, `AcquireCheck`, `AcquireExclusive`, `TryAcquireExclusive`, `Inspect`, `Lease.Release`, `Session.Release`
   - `internal/check/ram_history.go`: `nextRamEstimate`, `computeDynamicClaimMiB`, `decodeRamHistoryJSON`, `recordModuleRamEstimate`, `loadModuleRamEstimate`
   - `internal/check/validate.go`: `validateInputs` (export-dir guards), `validateExportOleanDir`, `validateExportOleanDirWithLayout`, `validateNoLakeOverlap`, `validateNoGitOverlap`, `resolvePathAndSymlinkTargets`, `pathsOverlapWithTargets`, `pathContains`, `pathsOverlap`
+  - `internal/workspace/plan.go` — `PlanCheck`, `buildModuleGraph`, `levelModuleGraph`, `propagateRuntimeIR`, `computeModuleKeys`, `classifyCachedOrDonor`
+  - `internal/workspace/cas.go` — `checkDonorFreshParts`, `donorPartFreshMTime`
+  - `internal/workspace/donor.go` — `parseDonorLakeTraceInfo`
+  - `internal/workspace/olean_imports.go` — `computeDigestWithMTime`, `computeDigestUncached`
+  - `internal/workspace/baseline.go` — `BaselineStore.Update`, `gitCleanHeadCommit`, `BaselineStore.Load`, `NextRippleTargets`, `detectStaleBaselineChildren`
 
 Check whether your change touches covered code:
 
 ```sh
-git diff --name-only a3e89f94dbf8b066969fd852a94a50157bec5b36 -- internal/tickets/tickets.go internal/check/ram_history.go internal/check/validate.go
+git diff --name-only 01f708aec6e8fbdcb067881648fca311d1b348cc -- internal/tickets/tickets.go internal/check/ram_history.go internal/check/validate.go \
+  internal/workspace/plan.go internal/workspace/cas.go internal/workspace/donor.go internal/workspace/olean_imports.go internal/workspace/baseline.go
 ```
 
 ## Run the checks
 
-Requires Go 1.26 or later. From the repository root:
+Requires Git and Go 1.26 or later. From the repository root:
 
 ```sh
 env -u LEAN_FAST_TOTAL_RAM_MIB -u LEAN_FAST_MAX_CONCURRENT -u LEAN_FAST_CACHE_DISK_MIB -u LEAN_FAST_DYNAMIC_RAM_MULTIPLIER \
-  go vet -tags formal ./internal/tickets ./internal/check && \
+  go vet -tags formal ./internal/tickets ./internal/check ./internal/workspace && \
 env -u LEAN_FAST_TOTAL_RAM_MIB -u LEAN_FAST_MAX_CONCURRENT -u LEAN_FAST_CACHE_DISK_MIB -u LEAN_FAST_DYNAMIC_RAM_MULTIPLIER \
-  go test -tags formal -race -v -run TestFormal ./internal/tickets ./internal/check
+  go test -tags formal -race -count=1 -v -run TestFormal ./internal/tickets ./internal/check ./internal/workspace
 ```
 
 Normal `go test ./...` omits these files because they carry `//go:build formal`.
@@ -60,20 +66,44 @@ Normal `go test ./...` omits these files because they carry `//go:build formal`.
    - *Promise:* `validateInputs`, `validateExportOleanDir`, and `validateExportOleanDirWithLayout` reject `export_olean_dir` when whitespace-only, containing NUL, paired with `stdin_file`, a symlink/regular file, traversing a non-directory or dangling-symlink ancestor, equal to/containing the project root, or overlapping `.lake`, `.git` (including worktree `gitdir`/`commondir` and symlink targets), `cache_dir`, `shared_deps_dir`, git primary checkouts, donor roots/build dirs, toolchain sysroots, dependency search paths, or non-root source dirs, while accepting disjoint clean paths.
    - *Harm if broken:* Exporting `.olean` artifacts overwrites or prunes sources, `.lake` builds, git metadata, donor checkouts, or toolchain sysroots.
 
+7. **I7 — Local imports (`TestFormalWorkspaceDAG`)**
+   - A non-`module` consumer sees all reachable private exports. A `module` consumer needs an unbroken `import all` path. Meta imports and imports from non-`module` files require runtime intermediate code (IR) throughout the imported subtree. `import all` alone requires IR only at its immediate destination.
+   - A missed dependency can leave Lean without code or declarations it needs. Extra dependencies invalidate reusable results.
+
+8. **I8 — Target identity (`TestFormalWorkspaceCollisions`)**
+   - Repeating a file yields one module. Distinct files claiming the same module must fail in either order, even with identical contents. Otherwise a requested file can go unchecked.
+
+9. **I9 — Donor freshness (`TestFormalWorkspaceDonorFreshness`)**
+   - A donor chain is reusable only up to the first bundle with a part older than an input. Inputs include transitive external `.hash` timestamps and the newest local dependency part. An outdated trace cannot supply diagnostics even when the artifacts are fresh.
+   - Reusing stale results can hide errors after an upstream change. The failure prints ticks for the external leaf, Base, Mid and Client, in order. Base's private part is at least tick 1 and all traces are at tick 1.
+
+10. **I10 — Donor history (`TestFormalWorkspaceBaseline`)**
+    - Inherit the complete donor baseline only when every record came from a clean donor checkout at the receiving worktree's `HEAD`. Local records take precedence. Partial inheritance can suppress a needed recheck.
+    - Failure digits for A, B and C mean current clean commit (0), prior commit (1) or dirty checkout (2). Even a mismatch on locally overridden B disqualifies the donor.
+
+11. **I11 — Ripple promotion (`TestFormalWorkspaceRipple`)**
+    - Promote direct public consumers, reachable private consumers and transitive axiom inspectors according to the information that changed. Include stale consumers and cold targets' consumers. Skip current and already promoted consumers.
+    - Missing a consumer leaves stale checks in place. Extra promotions repeat work.
+
 ## Bounds, assumptions, and what is NOT covered
 
 - **Bounds:** `TestFormalTicketsAdmissionAndQuotas` covers 12 real-flock/real-waiter states across `max_concurrent_checks ∈ {0, 1, 2}`, `max_total_ram_mib ∈ {0, 4}`, and claims `{-1, 0, 1, 2, 4, 5}`; `TestFormalTicketsFIFOOrdering` checks 3 real-goroutine FIFO/drain scenarios; `TestFormalTicketsDeadlineAndCleanup` covers all 6 blocking entry points × 5 exit modes plus released-session rejection; `TestFormalDynamicRamLattice` checks `nextRamEstimate` over `[-2..64]` + large values, `computeDynamicClaimMiB` over `2 × 11 × 11 × 13` tuples (`NaN`/`±Inf` included), 10 decode boundaries, and 9 SQLite transitions; `TestFormalExportDirIsolation` tests 3 `validateInputs` guards, 33 forbidden paths, and 4 disjoint allowed paths on a real git-worktree + symlink fixture.
+- **Workspace bounds**
+  - I7 enumerates 65,536 four-node cases with four choices (absent/plain/all/meta) for each of six possible edges and all module flags. I8 checks all eight triples of two paths.
+  - I9 enumerates 81 timestamp assignments on one chain with synthetic artifacts. I10 writes 27 three-record histories using Git and a linked worktree.
+  - I11 checks one root on 27 ordered three-node graphs (absent/plain/all), all module, inspector and prior promotion masks, and eight change or history cases. The reference follows import paths directly.
+  - The workspace checks exclude cycles, concurrent edits, arbitrary file formats, multiple simultaneous ripple roots and Lean execution.
 - **Assumptions:** Unix `flock`/`O_NOFOLLOW`/`O_CLOEXEC` semantics hold; filesystem symlinks do not race concurrently during validation (post-validation TOCTOU is outside single-process checks); monotonic-enough wall clocks preserve ticket ID order.
 - **Not covered:**
   - Open `#75` (`internal/store`): `EnforceBudget` WAL-pinned eviction runaway, orphan `modules/<xx>/<key>` dirs, ghost `modules` rows, and shared-session eviction vs concurrent `check` readers.
   - Open `#76` (`internal/store`): `OpenReadOnly` `immutable=1` torn snapshot under concurrent writes and `-shm` creation on WAL-only DBs.
   - Open `#77` (`internal/runner`, `internal/check`): nested `exec` -> `check` self-deadlock on the same `CacheDir`, detached `setsid` worker descendants holding inherited pipes, and cold worker compilation outside `ModuleTimeout`.
   - Open `#84` (`internal/worker`, `internal/workspace`, `internal/check`): proof-cache gaps for generalized field (dot) notation in tactic proofs and `#print` on imported cached theorems.
-  - Deferred packages: `internal/workspace`, `internal/leanlex`, `internal/toolchain`, `internal/lakefile`, `internal/store`, `internal/worker`, `internal/deps`, `internal/runner`, `internal/fsutil`, `internal/procutil`, `internal/toml`, `cmd/lean-fast`, `internal/tickets/limits.go`, and OS memory watchdog enforcement in `internal/check`.
+  - Deferred packages: `internal/leanlex`, `internal/toolchain`, `internal/lakefile`, `internal/store`, `internal/worker`, `internal/deps`, `internal/runner`, `internal/fsutil`, `internal/procutil`, `internal/toml`, `cmd/lean-fast`, `internal/tickets/limits.go`, and OS memory watchdog enforcement in `internal/check`.
 
 ## Interpreting failures and updating the checks
 
-1. **Read the counterexample:** each failure names the invariant (`I1`–`I6`) and exact state, waiter order, numeric tuple, or path.
+1. **Read the counterexample:** each failure names the invariant (`I1`–`I11`) and exact state, waiter order, numeric tuple, or path.
 2. **Classify:** fix product code for real bugs against `docs/architecture.md` / `abstract/leanfast.go` (never weaken invariants); update both oracle and skill for intentional contract changes; update only the test harness for signature/internal drift.
 3. **Prove it fails:** plant a small scratch break in the changed product code, confirm `TestFormal` catches the right invariant, then revert and confirm a clean pass.
 4. **Advance the sync commit** only after checks match the new code and pass. If available, run `/maintain-formal-verification-skill` after changes that skipped rechecking.
