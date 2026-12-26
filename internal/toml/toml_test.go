@@ -138,3 +138,15 @@ func TestParseMapRejectsInvalidSyntax(t *testing.T) {
 		})
 	}
 }
+
+func TestMultilineOpeningNewline(t *testing.T) {
+	for _, delim := range []string{`"""`, `'''`} {
+		for _, newline := range []string{"\n", "\r\n"} {
+			want := newline + "  body" + newline
+			got, err := ParseMap([]byte("key = " + delim + newline + want + delim))
+			if err != nil || got["key"] != want {
+				t.Errorf("opening %q: got %q, %v; want %q", delim+newline, got["key"], err, want)
+			}
+		}
+	}
+}

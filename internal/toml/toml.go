@@ -23,7 +23,7 @@ func ParseMap(data []byte) (map[string]any, error) {
 	cur := root
 
 	for {
-		p.skipSpaceAndComments(true)
+		p.skipSpaceAndComments()
 		if p.eof() {
 			break
 		}
@@ -173,10 +173,10 @@ func (p *parser) skipInlineSpace() {
 	}
 }
 
-func (p *parser) skipSpaceAndComments(allowNewline bool) {
+func (p *parser) skipSpaceAndComments() {
 	for !p.eof() {
 		c := p.src[p.pos]
-		if c == ' ' || c == '\t' || c == '\r' || (allowNewline && c == '\n') {
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
 			p.pos++
 			continue
 		}
@@ -264,7 +264,7 @@ func (p *parser) parseValue() (any, error) {
 		p.pos++
 		var arr []any
 		for {
-			p.skipSpaceAndComments(true)
+			p.skipSpaceAndComments()
 			if p.eof() {
 				return nil, p.errf("unterminated array")
 			}
@@ -277,12 +277,11 @@ func (p *parser) parseValue() (any, error) {
 				return nil, err
 			}
 			arr = append(arr, v)
-			p.skipSpaceAndComments(true)
+			p.skipSpaceAndComments()
 			if !p.eof() && p.src[p.pos] == ',' {
 				p.pos++
 				continue
 			}
-			p.skipSpaceAndComments(true)
 			if !p.eof() && p.src[p.pos] == ']' {
 				p.pos++
 				return arr, nil
@@ -293,7 +292,7 @@ func (p *parser) parseValue() (any, error) {
 		p.pos++
 		tbl := make(map[string]any)
 		for {
-			p.skipSpaceAndComments(true)
+			p.skipSpaceAndComments()
 			if p.eof() {
 				return nil, p.errf("unterminated inline table")
 			}
@@ -305,12 +304,12 @@ func (p *parser) parseValue() (any, error) {
 			if err != nil {
 				return nil, err
 			}
-			p.skipSpaceAndComments(true)
+			p.skipSpaceAndComments()
 			if p.eof() || p.src[p.pos] != '=' {
 				return nil, p.errf("expected '=' in inline table")
 			}
 			p.pos++
-			p.skipSpaceAndComments(true)
+			p.skipSpaceAndComments()
 			v, err := p.parseValue()
 			if err != nil {
 				return nil, err
@@ -318,12 +317,11 @@ func (p *parser) parseValue() (any, error) {
 			if err := assignDottedKey(tbl, ks, v); err != nil {
 				return nil, err
 			}
-			p.skipSpaceAndComments(true)
+			p.skipSpaceAndComments()
 			if !p.eof() && p.src[p.pos] == ',' {
 				p.pos++
 				continue
 			}
-			p.skipSpaceAndComments(true)
 			if !p.eof() && p.src[p.pos] == '}' {
 				p.pos++
 				return tbl, nil
@@ -448,12 +446,18 @@ func parseTOMLFloat(tok string) (float64, bool) {
 	return fv, true
 }
 
+func (p *parser) startMultilineString() {
+	p.pos += 3
+	if bytes.HasPrefix(p.src[p.pos:], []byte("\r\n")) {
+		p.pos += 2
+	} else if !p.eof() && p.src[p.pos] == '\n' {
+		p.pos++
+	}
+}
+
 func (p *parser) parseBasicString() (string, error) {
 	if bytes.HasPrefix(p.src[p.pos:], []byte(`"""`)) {
-		p.pos += 3
-		if !p.eof() && p.src[p.pos] == '\n' {
-			p.pos++
-		}
+		p.startMultilineString()
 		var sb strings.Builder
 		for !p.eof() {
 			if bytes.HasPrefix(p.src[p.pos:], []byte(`"""`)) {
@@ -546,10 +550,7 @@ func (p *parser) parseEscape() (string, error) {
 
 func (p *parser) parseLiteralString() (string, error) {
 	if bytes.HasPrefix(p.src[p.pos:], []byte(`'''`)) {
-		p.pos += 3
-		if !p.eof() && p.src[p.pos] == '\n' {
-			p.pos++
-		}
+		p.startMultilineString()
 		idx := bytes.Index(p.src[p.pos:], []byte(`'''`))
 		if idx < 0 {
 			return "", p.errf("unterminated multiline literal string")
