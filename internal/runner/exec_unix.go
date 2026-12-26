@@ -11,12 +11,36 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/orbitingflea/lean-fast/abstract"
 	"github.com/orbitingflea/lean-fast/internal/fsutil"
 )
 
 const accessExecBit uint32 = 1 // POSIX X_OK
+
+type procExit struct {
+	pid          int
+	exitCode     int
+	hasExitCode  bool
+	sigkilled    bool
+	rusageRSS    int64
+	waitErr      error
+	killInvoked  bool
+	cancelReason cancelKind
+	stdout       *limitedBuffer
+	stderr       *limitedBuffer
+}
+
+type superviseConfig struct {
+	bin         string
+	args        []string
+	env         []string
+	params      runParams
+	beforeStart func()
+	onStart     func(pid int) (stop func())
+	killTree    func(pid int) bool
+}
 
 func checkExecutablePerm(path string, info os.FileInfo) error {
 	if info.Mode().Perm()&0o111 == 0 {
@@ -98,185 +122,206 @@ func killProcessGroup(pgid int) error {
 	return err
 }
 
-// runUncappedUnix runs the command directly in its own process group without a
-// memory cap so cancellation or timeout can still kill the entire process tree.
-func runUncappedUnix(ctx context.Context, p runParams) abstract.ExecResult {
+func killUncappedTree(pid int) bool {
+	err := killProcessGroup(pid)
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, os.ErrProcessDone) {
+		return false
+	}
+	return syscall.Kill(pid, syscall.SIGKILL) == nil
+}
+
+func attachStdio(cmd *exec.Cmd, p runParams) (stdoutBuf, stderrBuf *limitedBuffer) {
+	if p.captureOutput {
+		if !isControllingTTY(p.stdin) {
+			cmd.Stdin = p.stdin
+		}
+		stdoutBuf = &limitedBuffer{maxBytes: p.maxCaptureBytes}
+		stderrBuf = &limitedBuffer{maxBytes: p.maxCaptureBytes}
+		cmd.Stdout = stdoutBuf
+		cmd.Stderr = stderrBuf
+		return stdoutBuf, stderrBuf
+	}
+	cmd.Stdin = p.stdin
+	cmd.Stdout = p.stdout
+	cmd.Stderr = p.stderr
+	return nil, nil
+}
+
+func superviseUnix(ctx context.Context, sc superviseConfig) (procExit, error) {
+	p := sc.params
 	var ttyFile *os.File
 	var ownPGID int
 	var useJobControl bool
 	if !p.captureOutput {
 		ttyFile, ownPGID, useJobControl = foregroundTTYFile(p.stdin, p.stdout, p.stderr)
 	}
-	if useJobControl {
-		return runUncappedUnixTTY(ctx, p, ttyFile, ownPGID)
-	}
-
-	killCtx, triggerKill := context.WithCancel(context.Background())
-	defer triggerKill()
-
-	cmd := exec.CommandContext(killCtx, p.resolvedCmd, p.args...)
-	cmd.Dir = p.workDir
-	cmd.Env = p.childEnv
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.WaitDelay = pipeWaitDelay
-
-	stdoutBuf, stderrBuf := attachStdio(cmd, p)
 
 	var reason atomic.Int32
 	var killInvoked atomic.Bool
-	cmd.Cancel = func() error {
-		err := killProcessGroup(cmd.Process.Pid)
-		if errors.Is(err, os.ErrProcessDone) {
+	var cmd *exec.Cmd
+	var triggerKill context.CancelFunc
+	if useJobControl {
+		cmd = exec.Command(sc.bin, sc.args...)
+	} else {
+		var killCtx context.Context
+		killCtx, triggerKill = context.WithCancel(context.Background())
+		defer triggerKill()
+		cmd = exec.CommandContext(killCtx, sc.bin, sc.args...)
+		cmd.WaitDelay = pipeWaitDelay
+		cmd.Cancel = func() error {
+			if sc.killTree(cmd.Process.Pid) {
+				killInvoked.Store(true)
+				return nil
+			}
 			return os.ErrProcessDone
 		}
-		if err != nil {
-			kerr := cmd.Process.Kill()
-			if errors.Is(kerr, os.ErrProcessDone) {
-				return os.ErrProcessDone
-			}
-			if kerr == nil {
-				killInvoked.Store(true)
-			}
-			return kerr
-		}
-		killInvoked.Store(true)
-		return nil
 	}
+	cmd.Dir = p.workDir
+	cmd.Env = sc.env
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
+	stdoutBuf, stderrBuf := attachStdio(cmd, p)
+	if sc.beforeStart != nil {
+		sc.beforeStart()
+	}
 	if err := cmd.Start(); err != nil {
-		code, kind, retryable := classifyStartErr(err)
-		return failedResult(code, kind, fmt.Sprintf("start %q: %v", p.resolvedCmd, err), retryable)
+		return procExit{}, err
 	}
 
-	waitDone := make(chan struct{})
-	watchDone := startWatchdog(ctx, p.timeout, waitDone, &reason, triggerKill)
-
-	waitErr := cmd.Wait()
-	close(waitDone)
-	<-watchDone
-
-	// Best-effort cleanup of any surviving descendants in the same process group.
-	_ = killProcessGroup(cmd.Process.Pid)
-
-	res := abstract.ExecResult{
-		PeakRamMiB: abstract.MiB(fsutil.BytesToMiBCeil(maxRSSBytes(cmd.ProcessState))),
-	}
-	if p.captureOutput {
-		res.Stdout = stdoutBuf.bytesCopy()
-		res.Stderr = stderrBuf.bytesCopy()
+	pid := cmd.Process.Pid
+	var stopHook func()
+	if sc.onStart != nil {
+		stopHook = sc.onStart(pid)
 	}
 
-	if waitErr == nil {
-		res.ExitCode = 0
-		return res
+	var exit procExit
+	if useJobControl {
+		exit = waitWithJobControl(ctx, p.timeout, cmd, ttyFile, ownPGID, sc.killTree, &reason, &killInvoked)
+	} else {
+		exit = waitPiped(ctx, p.timeout, cmd, triggerKill, &reason)
+	}
+	if stopHook != nil {
+		stopHook()
 	}
 
-	if killInvoked.Load() {
-		if cancelRes, ok := canceledResult(cancelKind(reason.Load()), p.timeout, res); ok {
-			return cancelRes
-		}
-	}
-
-	// A child that exited 0 while a descendant kept stdout/stderr open causes
-	// cmd.Wait to return exec.ErrWaitDelay; preserve its real exit status.
-	if errors.Is(waitErr, exec.ErrWaitDelay) {
-		if code, ok := exitCodeFromProcessState(cmd.ProcessState); ok {
-			res.ExitCode = code
-			return res
-		}
-	}
-
-	code, isExit := exitCodeFromWaitErr(waitErr)
-	res.ExitCode = code
-	if !isExit {
-		res.Failure = &abstract.Failure{
-			Kind:      abstract.ErrOther,
-			Message:   fmt.Sprintf("command wait failed: %v", waitErr),
-			Retryable: false,
-		}
-	}
-	return res
+	exit.pid = pid
+	exit.killInvoked = killInvoked.Load()
+	exit.cancelReason = cancelKind(reason.Load())
+	exit.stdout, exit.stderr = stdoutBuf, stderrBuf
+	return exit, nil
 }
 
-// runUncappedUnixTTY runs an interactive foreground child directly attached to
-// raw stdio files using syscall.Wait4(WUNTRACED) so Ctrl-Z (SIGTSTP) propagates
-// back to the parent shell instead of deadlocking the controlling terminal.
-func runUncappedUnixTTY(ctx context.Context, p runParams, ttyFile *os.File, ownPGID int) abstract.ExecResult {
-	cmd := exec.Command(p.resolvedCmd, p.args...)
-	cmd.Dir = p.workDir
-	cmd.Env = p.childEnv
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Stdin = p.stdin
-	cmd.Stdout = p.stdout
-	cmd.Stderr = p.stderr
-
-	if err := cmd.Start(); err != nil {
-		code, kind, retryable := classifyStartErr(err)
-		return failedResult(code, kind, fmt.Sprintf("start %q: %v", p.resolvedCmd, err), retryable)
-	}
+func waitWithJobControl(ctx context.Context, timeout time.Duration, cmd *exec.Cmd, ttyFile *os.File, ownPGID int, killTree func(int) bool, reason *atomic.Int32, killInvoked *atomic.Bool) procExit {
 	pid := cmd.Process.Pid
 	defer func() { _ = cmd.Process.Release() }()
-
 	restoreTTY := handoffForegroundTTY(ttyFile, ownPGID, pid)
 	defer restoreTTY()
 
-	var (
-		reapMu      sync.Mutex
-		reaped      bool
-		reason      atomic.Int32
-		killInvoked atomic.Bool
-	)
-	triggerKill := func() {
+	var reapMu sync.Mutex
+	var reaped bool
+	waitDone := make(chan struct{})
+	watchDone := startWatchdog(ctx, timeout, waitDone, reason, func() {
 		reapMu.Lock()
 		defer reapMu.Unlock()
 		if reaped {
 			return
 		}
-		err := killProcessGroup(pid)
-		if err == nil {
+		if killTree(pid) {
 			killInvoked.Store(true)
-			return
 		}
-		if !errors.Is(err, os.ErrProcessDone) {
-			if syscall.Kill(pid, syscall.SIGKILL) == nil {
-				killInvoked.Store(true)
-			}
-		}
-	}
-
-	waitDone := make(chan struct{})
-	watchDone := startWatchdog(ctx, p.timeout, waitDone, &reason, triggerKill)
-
-	ws, ru, waitErr := waitPIDWithJobControl(ttyFile.Fd(), ownPGID, pid, &reapMu, &reaped)
+	})
+	ws, ru, werr := waitPIDWithJobControl(ttyFile.Fd(), ownPGID, pid, &reapMu, &reaped)
 	close(waitDone)
 	<-watchDone
 	restoreTTY()
 
-	// Tear down any lingering descendants that stayed in the child process group.
-	_ = killProcessGroup(pid)
+	exit := procExit{rusageRSS: rusageMaxRSSBytes(&ru)}
+	if werr != nil {
+		exit.waitErr = werr
+		return exit
+	}
+	exit.exitCode = waitStatusExitCode(ws)
+	exit.hasExitCode = true
+	exit.sigkilled = ws.Signaled() && ws.Signal() == syscall.SIGKILL
+	return exit
+}
+
+func waitPiped(ctx context.Context, timeout time.Duration, cmd *exec.Cmd, triggerKill context.CancelFunc, reason *atomic.Int32) procExit {
+	waitDone := make(chan struct{})
+	watchDone := startWatchdog(ctx, timeout, waitDone, reason, triggerKill)
+	waitErr := cmd.Wait()
+	close(waitDone)
+	<-watchDone
+
+	exit := procExit{rusageRSS: maxRSSBytes(cmd.ProcessState)}
+	switch {
+	case waitErr == nil:
+		exit.exitCode = 0
+		exit.hasExitCode = true
+	case errors.Is(waitErr, exec.ErrWaitDelay):
+		if c, ok := exitCodeFromProcessState(cmd.ProcessState); ok {
+			exit.exitCode = c
+			exit.hasExitCode = true
+			exit.sigkilled = killedBySIGKILL(waitErr, cmd.ProcessState)
+		} else {
+			exit.waitErr = waitErr
+		}
+	default:
+		if c, isExit := exitCodeFromWaitErr(waitErr); isExit {
+			exit.exitCode = c
+			exit.hasExitCode = true
+			exit.sigkilled = killedBySIGKILL(waitErr, cmd.ProcessState)
+		} else {
+			exit.waitErr = waitErr
+		}
+	}
+	return exit
+}
+
+func runUncappedUnix(ctx context.Context, p runParams) abstract.ExecResult {
+	exit, err := superviseUnix(ctx, superviseConfig{
+		bin:      p.resolvedCmd,
+		args:     p.args,
+		env:      p.childEnv,
+		params:   p,
+		killTree: killUncappedTree,
+	})
+	if err != nil {
+		code, kind, retryable := classifyStartErr(err)
+		return failedResult(code, kind, fmt.Sprintf("start %q: %v", p.resolvedCmd, err), retryable)
+	}
+
+	_ = killProcessGroup(exit.pid)
 
 	res := abstract.ExecResult{
-		PeakRamMiB: abstract.MiB(fsutil.BytesToMiBCeil(rusageMaxRSSBytes(&ru))),
+		PeakRamMiB: abstract.MiB(fsutil.BytesToMiBCeil(exit.rusageRSS)),
 	}
-	if waitErr != nil {
+	if p.captureOutput {
+		res.Stdout = exit.stdout.bytesCopy()
+		res.Stderr = exit.stderr.bytesCopy()
+	}
+
+	if exit.hasExitCode && exit.exitCode == 0 {
+		res.ExitCode = 0
+		return res
+	}
+	if exit.killInvoked {
+		if cancelRes, ok := canceledResult(exit.cancelReason, p.timeout, res); ok {
+			return cancelRes
+		}
+	}
+	if !exit.hasExitCode {
 		res.ExitCode = exitCodeInfra
 		res.Failure = &abstract.Failure{
 			Kind:      abstract.ErrOther,
-			Message:   fmt.Sprintf("wait for child pid %d: %v", pid, waitErr),
+			Message:   fmt.Sprintf("command wait failed: %v", exit.waitErr),
 			Retryable: false,
 		}
 		return res
 	}
-	code := waitStatusExitCode(ws)
-	if code == 0 && ws.Exited() {
-		res.ExitCode = 0
-		return res
-	}
-	if killInvoked.Load() {
-		if cancelRes, ok := canceledResult(cancelKind(reason.Load()), p.timeout, res); ok {
-			return cancelRes
-		}
-	}
-	res.ExitCode = code
+	res.ExitCode = exit.exitCode
 	return res
 }

@@ -17,8 +17,8 @@ func unsupportedMemoryCapMessage() string {
 	return fmt.Sprintf("hard memory cap unavailable on %s: requires Linux systemd cgroup v2 user scope", runtime.GOOS)
 }
 
-func probeMemoryCapWithRoot(_ context.Context, _ []string, _ string) (string, error) {
-	return "", errors.New(unsupportedMemoryCapMessage())
+func probeMemoryCapWithRoot(_ context.Context, _ []string, _ string) (scopeProbeInfo, error) {
+	return scopeProbeInfo{}, errors.New(unsupportedMemoryCapMessage())
 }
 
 func runPlatform(ctx context.Context, p runParams) abstract.ExecResult {

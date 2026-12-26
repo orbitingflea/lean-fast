@@ -157,6 +157,26 @@ func TestLinuxParsersAndSafetyGuards(t *testing.T) {
 		}
 	})
 
+	t.Run("systemctl helpers reject glob and invalid unit names before exec", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "should-not-run")
+		fakeCtl := filepath.Join(t.TempDir(), "fake-systemctl")
+		makeExecutable(t, fakeCtl, fmt.Sprintf("#!/bin/sh\necho ran > %q\nexit 0\n", marker))
+		for _, badUnit := range []string{"", "*.scope", "lean-fast-*.scope", "../bad.scope", "-flag.scope"} {
+			if err := systemctlKillScope(context.Background(), fakeCtl, nil, badUnit); err == nil {
+				t.Fatalf("systemctlKillScope(%q) unexpectedly succeeded", badUnit)
+			}
+			if err := resetFailedScopeCmd(context.Background(), fakeCtl, nil, badUnit); err == nil {
+				t.Fatalf("resetFailedScopeCmd(%q) unexpectedly succeeded", badUnit)
+			}
+			if _, err := queryScopeProps(context.Background(), fakeCtl, nil, badUnit); err == nil {
+				t.Fatalf("queryScopeProps(%q) unexpectedly succeeded", badUnit)
+			}
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatalf("fake systemctl was invoked for an invalid unit name")
+		}
+	})
+
 	t.Run("safeScopeDir rejects traversal and mismatched unit", func(t *testing.T) {
 		root := "/sys/fs/cgroup"
 		if _, ok := safeScopeDir(root, "/app.slice/other.scope", "mine.scope"); ok {
@@ -318,7 +338,7 @@ func TestLinuxProbeFailClosedWithoutCgroupMemoryOrSystemd(t *testing.T) {
 		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
 			Command:   exe,
 			MaxRamMiB: 32,
-		}, WithBaseEnv([]string{"PATH=" + emptyDir}))
+		}, withBaseEnv([]string{"PATH=" + emptyDir}))
 		if res.Failure == nil || res.Failure.Kind != abstract.ErrMemoryCapMissing {
 			t.Fatalf("expected ErrMemoryCapMissing, got %+v", res.Failure)
 		}
@@ -402,7 +422,7 @@ func TestLinuxProbeFailClosedWithoutCgroupMemoryOrSystemd(t *testing.T) {
 			MaxRamMiB:     32,
 			CaptureOutput: true,
 		},
-			WithBaseEnv([]string{"PATH=" + fakeBin + ":/usr/bin:/bin"}),
+			withBaseEnv([]string{"PATH=" + fakeBin + ":/usr/bin:/bin"}),
 			withCgroupRoot(fakeRoot),
 		)
 		if res.Failure == nil || res.Failure.Kind != abstract.ErrMemoryCapMissing {
@@ -424,7 +444,7 @@ func TestLinuxProbeFailClosedWithoutCgroupMemoryOrSystemd(t *testing.T) {
 			MaxRamMiB:     32,
 			CaptureOutput: true,
 		},
-			WithBaseEnv([]string{"PATH=" + fakeBin + ":/usr/bin:/bin"}),
+			withBaseEnv([]string{"PATH=" + fakeBin + ":/usr/bin:/bin"}),
 			withCgroupRoot(fakeRoot),
 		)
 		if res.Failure != nil || res.ExitCode != 0 {
@@ -468,7 +488,7 @@ func TestLinuxProbeFailClosedWithoutCgroupMemoryOrSystemd(t *testing.T) {
 				CaptureOutput: true,
 			},
 				WithDefaultMaxRamMiB(limits.MaxTotalRamMiB),
-				WithBaseEnv([]string{"PATH=" + fakeBin + ":/usr/bin:/bin"}),
+				withBaseEnv([]string{"PATH=" + fakeBin + ":/usr/bin:/bin"}),
 				withCgroupRoot(fakeRoot),
 			)
 			if res.Failure != nil || res.ExitCode != 0 {
@@ -489,16 +509,17 @@ func TestLinuxScopedNormalAndPreservedEnv(t *testing.T) {
 	requireLiveMemoryCap(t)
 
 	t.Run("captured stdout stderr and flags after double-dash", func(t *testing.T) {
-		var observedUnit, lockUnit string
+		var observedUnit string
+		lockCalled := false
 		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
 			Command:       "sh",
 			Args:          []string{"-c", "printf 'arg=%s\\n' \"$1\"; printf 'err-msg\\n' >&2", "sh", "--collect"},
 			MaxRamMiB:     64,
 			CaptureOutput: true,
 		},
-			WithScopeObserver(func(u string) { observedUnit = u }),
-			WithLock(func(ctx context.Context, info LockInfo) (ReleaseFunc, error) {
-				lockUnit = info.ScopeUnit
+			withScopeObserver(func(u string) { observedUnit = u }),
+			WithLock(func(ctx context.Context) (ReleaseFunc, error) {
+				lockCalled = true
 				return func() {}, nil
 			}),
 		)
@@ -506,8 +527,8 @@ func TestLinuxScopedNormalAndPreservedEnv(t *testing.T) {
 		if res.Failure != nil || res.ExitCode != 0 {
 			t.Fatalf("code=%d failure=%+v stderr=%q", res.ExitCode, res.Failure, string(res.Stderr))
 		}
-		if observedUnit == "" || observedUnit != lockUnit {
-			t.Fatalf("scope unit mismatch: observed=%q lock=%q", observedUnit, lockUnit)
+		if observedUnit == "" || !lockCalled {
+			t.Fatalf("expected non-empty scope unit and lock invocation: observed=%q lockCalled=%v", observedUnit, lockCalled)
 		}
 		if string(res.Stdout) != "arg=--collect\n" {
 			t.Fatalf("stdout=%q, want 'arg=--collect\\n'", string(res.Stdout))
@@ -526,7 +547,7 @@ func TestLinuxScopedNormalAndPreservedEnv(t *testing.T) {
 			Args:          args,
 			MaxRamMiB:     64,
 			CaptureOutput: true,
-		}, WithScopeObserver(func(u string) { unit = u }))
+		}, withScopeObserver(func(u string) { unit = u }))
 		defer assertUnitNotFailed(t, unit)
 		if res.Failure != nil || res.ExitCode != 0 {
 			t.Fatalf("code=%d failure=%+v stderr=%q", res.ExitCode, res.Failure, string(res.Stderr))
@@ -548,8 +569,8 @@ func TestLinuxScopedNormalAndPreservedEnv(t *testing.T) {
 			MaxRamMiB:     64,
 			CaptureOutput: true,
 		},
-			WithBaseEnv([]string{"PATH=" + os.Getenv("PATH")}),
-			WithScopeObserver(func(u string) { unit = u }),
+			withBaseEnv([]string{"PATH=" + os.Getenv("PATH")}),
+			withScopeObserver(func(u string) { unit = u }),
 		)
 		defer assertUnitNotFailed(t, unit)
 		if res.Failure != nil || res.ExitCode != 0 || string(res.Stdout) != "ok" {
@@ -569,7 +590,7 @@ func TestLinuxScopedNormalAndPreservedEnv(t *testing.T) {
 			},
 			MaxRamMiB:     64,
 			CaptureOutput: true,
-		}, WithScopeObserver(func(u string) { unit = u }))
+		}, withScopeObserver(func(u string) { unit = u }))
 		defer assertUnitNotFailed(t, unit)
 		if res.Failure != nil || res.ExitCode != 0 {
 			t.Fatalf("code=%d failure=%+v stderr=%q", res.ExitCode, res.Failure, string(res.Stderr))
@@ -591,7 +612,7 @@ func TestLinuxScopedNormalAndPreservedEnv(t *testing.T) {
 				Command:       falseBin,
 				MaxRamMiB:     64,
 				CaptureOutput: true,
-			}, WithScopeObserver(func(u string) { unit = u }))
+			}, withScopeObserver(func(u string) { unit = u }))
 			assertUnitNotFailed(t, unit)
 			if res.Failure != nil || res.ExitCode != 1 {
 				t.Fatalf("iter %d: expected ExitCode=1 Failure=nil, got code=%d failure=%+v", i, res.ExitCode, res.Failure)
@@ -606,7 +627,7 @@ func TestLinuxScopedNormalAndPreservedEnv(t *testing.T) {
 			Args:          []string{"-c", "kill -KILL $$"},
 			MaxRamMiB:     64,
 			CaptureOutput: true,
-		}, WithScopeObserver(func(u string) { unit = u }))
+		}, withScopeObserver(func(u string) { unit = u }))
 		defer assertUnitNotFailed(t, unit)
 		if res.Failure != nil {
 			t.Fatalf("self SIGKILL misclassified as failure: %+v", res.Failure)
@@ -630,7 +651,7 @@ func TestLinuxScopedNormalAndPreservedEnv(t *testing.T) {
 			},
 			MaxRamMiB:     128,
 			CaptureOutput: true,
-		}, WithScopeObserver(func(u string) { unit = u }))
+		}, withScopeObserver(func(u string) { unit = u }))
 		defer assertUnitNotFailed(t, unit)
 		if res.Failure != nil || res.ExitCode != 0 {
 			t.Fatalf("code=%d failure=%+v stderr=%q", res.ExitCode, res.Failure, string(res.Stderr))
@@ -654,7 +675,7 @@ func TestLinuxScopedOOMKill(t *testing.T) {
 			MaxRamMiB:     16,
 			Timeout:       15 * time.Second,
 			CaptureOutput: true,
-		}, WithScopeObserver(func(u string) { unit = u }))
+		}, withScopeObserver(func(u string) { unit = u }))
 		assertUnitNotFailed(t, unit)
 		if res.Failure == nil || res.Failure.Kind != abstract.ErrTotalRamExceeded {
 			t.Fatalf("expected ErrTotalRamExceeded, got code=%d peak=%d failure=%+v stdout=%q stderr=%q",
@@ -680,7 +701,7 @@ func TestLinuxScopedOOMKill(t *testing.T) {
 			ExtraEnv:      map[string]string{"LEAN_FAST_RUNNER_HELPER": "oom-alloc", "LEAN_FAST_HELPER_MB": "64"},
 			Timeout:       15 * time.Second,
 			CaptureOutput: true,
-		}, WithDefaultMaxRamMiB(limits.MaxTotalRamMiB), WithScopeObserver(func(u string) { unit = u }))
+		}, WithDefaultMaxRamMiB(limits.MaxTotalRamMiB), withScopeObserver(func(u string) { unit = u }))
 		assertUnitNotFailed(t, unit)
 		if res.Failure == nil || res.Failure.Kind != abstract.ErrTotalRamExceeded {
 			t.Fatalf("expected ErrTotalRamExceeded, got code=%d peak=%d failure=%+v",
@@ -702,7 +723,7 @@ func TestLinuxScopedOOMKill(t *testing.T) {
 				Timeout:       15 * time.Second,
 				CaptureOutput: true,
 			}
-			res := Run(context.Background(), abstract.Config{}, req, WithScopeObserver(func(u string) { unit = u }))
+			res := Run(context.Background(), abstract.Config{}, req, withScopeObserver(func(u string) { unit = u }))
 			assertUnitNotFailed(t, unit)
 			if res.Failure == nil || res.Failure.Kind != abstract.ErrTotalRamExceeded {
 				t.Fatalf("iter %d: expected ErrTotalRamExceeded, got code=%d peak=%d failure=%+v",
@@ -728,7 +749,7 @@ func TestLinuxScopedCgroupKillDetachedGrandchildren(t *testing.T) {
 			MaxRamMiB:     64,
 			Timeout:       time.Second,
 			CaptureOutput: true,
-		}, WithScopeObserver(func(u string) { unit = u }))
+		}, withScopeObserver(func(u string) { unit = u }))
 		assertUnitNotFailed(t, unit)
 		if res.Failure == nil || res.Failure.Kind != abstract.ErrTimedOut {
 			t.Fatalf("expected ErrTimedOut, got code=%d failure=%+v", res.ExitCode, res.Failure)
@@ -753,7 +774,7 @@ func TestLinuxScopedCgroupKillDetachedGrandchildren(t *testing.T) {
 			Args:          []string{"-c", script},
 			MaxRamMiB:     64,
 			CaptureOutput: true,
-		}, WithScopeObserver(func(u string) { unit = u }))
+		}, withScopeObserver(func(u string) { unit = u }))
 		assertUnitNotFailed(t, unit)
 		if res.Failure == nil || res.Failure.Kind != abstract.ErrCanceled {
 			t.Fatalf("expected ErrCanceled, got code=%d failure=%+v", res.ExitCode, res.Failure)
@@ -773,7 +794,7 @@ func TestLinuxScopedCgroupKillDetachedGrandchildren(t *testing.T) {
 			Args:          []string{"-c", script},
 			MaxRamMiB:     64,
 			CaptureOutput: true,
-		}, WithScopeObserver(func(u string) { unit = u }))
+		}, withScopeObserver(func(u string) { unit = u }))
 		assertUnitNotFailed(t, unit)
 		if res.Failure != nil || res.ExitCode != 0 {
 			t.Fatalf("expected clean exit 0, got code=%d failure=%+v", res.ExitCode, res.Failure)
@@ -793,7 +814,7 @@ func TestLinuxScopedCgroupKillDetachedGrandchildren(t *testing.T) {
 			Args:          []string{"-c", script},
 			MaxRamMiB:     64,
 			CaptureOutput: true,
-		}, WithScopeObserver(func(u string) { unit = u }))
+		}, withScopeObserver(func(u string) { unit = u }))
 		elapsed := time.Since(start)
 		assertUnitNotFailed(t, unit)
 		if res.Failure != nil || res.ExitCode != 0 {
@@ -828,7 +849,7 @@ func TestLinuxScopedCgroupKillDetachedGrandchildren(t *testing.T) {
 			MaxRamMiB:     64,
 			Timeout:       5 * time.Second,
 			CaptureOutput: true,
-		}, WithScopeObserver(func(u string) {
+		}, withScopeObserver(func(u string) {
 			observed = u
 			once.Do(func() { unitCh <- u })
 		}))
@@ -1177,7 +1198,7 @@ func TestLinuxScopedCustomSliceAndUnit(t *testing.T) {
 		},
 			WithSlice(memgateSlice),
 			WithScopeUnitFunc(func() string { return unit }),
-			WithScopeObserver(func(u string) { observed = u }),
+			withScopeObserver(func(u string) { observed = u }),
 		)
 		defer assertUnitNotFailed(t, observed)
 		if res.Failure != nil || res.ExitCode != 0 {
@@ -1203,8 +1224,8 @@ func TestLinuxScopedCustomSliceAndUnit(t *testing.T) {
 		},
 			WithSlice(memgateSlice),
 			WithScopeUnitFunc(func() string { return chosen }),
-			WithScopeObserver(func(u string) { observed = u }),
-			WithLock(func(context.Context, LockInfo) (ReleaseFunc, error) {
+			withScopeObserver(func(u string) { observed = u }),
+			WithLock(func(context.Context) (ReleaseFunc, error) {
 				chosen = fmt.Sprintf("lean-fast-%d-%08x.scope", os.Getpid(), uint32(time.Now().UnixNano()))
 				return func() {}, nil
 			}),
@@ -1220,7 +1241,7 @@ func TestLinuxScopedCustomSliceAndUnit(t *testing.T) {
 		released := false
 		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{Command: "true", MaxRamMiB: 64},
 			WithScopeUnitFunc(func() string { return "" }),
-			WithLock(func(context.Context, LockInfo) (ReleaseFunc, error) {
+			WithLock(func(context.Context) (ReleaseFunc, error) {
 				return func() { released = true }, nil
 			}),
 		)
@@ -1237,7 +1258,7 @@ func TestLinuxScopedCustomSliceAndUnit(t *testing.T) {
 			Args:          []string{"-c", `printf '%s' "${MEMRUN_JOB-unset}"; sed -n 's/^0:://p' /proc/self/cgroup >&2`},
 			MaxRamMiB:     64,
 			CaptureOutput: true,
-		}, WithBaseEnv(append(os.Environ(), "MEMRUN_JOB=")), WithScopeObserver(func(u string) { observed = u }))
+		}, withBaseEnv(append(os.Environ(), "MEMRUN_JOB=")), withScopeObserver(func(u string) { observed = u }))
 		defer assertUnitNotFailed(t, observed)
 		if res.Failure != nil || string(res.Stdout) != "" || !strings.Contains(string(res.Stderr), "/app.slice/"+observed) {
 			t.Fatalf("default slice run = stdout %q stderr %q failure %+v", res.Stdout, res.Stderr, res.Failure)
@@ -1272,7 +1293,7 @@ exit 0
 			launch:  scopeLaunch{systemctlBin: fakeCtl},
 			tracker: &scopeTracker{cgroupRoot: cgroupRoot, unitName: unit, candidateDir: scopeDir},
 		}
-		r.cleanupAfterExit(context.Background(), scopeExit{killInvoked: killInvoked}, scopeExitState{
+		r.cleanupAfterExit(context.Background(), procExit{killInvoked: killInvoked}, scopeExitState{
 			props: scopeProps{LoadState: "loaded", ActiveState: "active"}, propsValid: true,
 		})
 		data, err := os.ReadFile(logFile)

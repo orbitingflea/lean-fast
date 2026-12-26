@@ -21,7 +21,11 @@ import (
 	"github.com/orbitingflea/lean-fast/internal/toolchain"
 )
 
-const bytesPerMiB int64 = 1024 * 1024
+const (
+	bytesPerMiB   int64 = 1024 * 1024
+	maxAllowedMiB       = math.MaxInt64 / bytesPerMiB
+	execProbeWait       = 200 * time.Millisecond
+)
 
 // Check kernel-checks and lints Lean 4 files directly using one-shot workers
 // coordinated via file locks under CacheDir (see abstract.CheckFn).
@@ -47,38 +51,55 @@ func runCheck(ctx context.Context, cfg abstract.Config, req abstract.CheckReques
 	if ctx == nil {
 		return abstract.CheckResult{Failure: invalidInput("context must not be nil")}
 	}
+	if fail := contextFailure(ctx.Err(), "check"); fail != nil {
+		return abstract.CheckResult{Failure: fail}
+	}
+	if fail := validateConfig(ctx, cfg, cfg.ProjectDir, cfg.CacheDir, cfg.DepCacheDir); fail != nil {
+		return abstract.CheckResult{Failure: fail}
+	}
 	if fail := rejectExecCache(cfg.CacheDir); fail != nil {
 		return abstract.CheckResult{Failure: fail}
 	}
 	return check.Check(ctx, cfg, req)
 }
 
+func execFail(f *abstract.Failure) abstract.ExecResult {
+	code := 2
+	switch f.Kind {
+	case abstract.ErrCanceled:
+		code = 130
+	case abstract.ErrTimedOut:
+		code = 124
+	}
+	return abstract.ExecResult{ExitCode: code, Failure: f}
+}
+
 func runExec(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest) abstract.ExecResult {
-	// Fail fast before resolving CacheDir or reading host.json so negative queue
-	// waits and nested exec invocations do not touch disk or fail with unrelated
-	// host.json errors (runner.Run enforces the same invariants defensively).
-	if fail := validateConfig(ctx, cfg, rejectNestedExec, cfg.CacheDir, cfg.DepCacheDir); fail != nil {
-		return abstract.ExecResult{ExitCode: 2, Failure: fail}
+	if fail := validateConfig(ctx, cfg, cfg.CacheDir, cfg.DepCacheDir); fail != nil {
+		return execFail(fail)
+	}
+	if inExec() {
+		return execFail(&abstract.Failure{
+			Kind:    abstract.ErrRecursiveExec,
+			Message: fmt.Sprintf("recursive exec rejected: %s is already set", runner.SentinelEnvVar),
+		})
 	}
 
 	cacheDir, fail := resolveCacheDir(cfg.CacheDir)
 	if fail != nil {
-		return abstract.ExecResult{ExitCode: 2, Failure: fail}
+		return execFail(fail)
 	}
 	cfg.CacheDir = abstract.DirPath(cacheDir)
 	limits, err := tickets.LoadHostLimits(cacheDir)
 	if err != nil {
-		return abstract.ExecResult{ExitCode: 2, Failure: classifyTicketsError(err)}
+		return execFail(classifyTicketsError(err))
 	}
 
 	if mg := memgate.Discover(ctx, os.Environ()); mg != nil {
 		return runExecMemgate(ctx, cfg, req, mg)
 	}
 
-	// Pass the caller ctx (not runner's inner queue-timeout ctx) to
-	// AcquireExclusive so queue expiry returns ErrQueueTimedOut instead of
-	// racing with lockCtx deadline cancellation (ErrTimedOut).
-	lockFn := func(_ context.Context, _ runner.LockInfo) (runner.ReleaseFunc, error) {
+	lockFn := func(context.Context) (runner.ReleaseFunc, error) {
 		lease, lfail := acquireCacheExclusive(ctx, cacheDir, cfg.MaxQueueWait)
 		if lfail != nil {
 			return nil, &runner.FailureError{Failure: *lfail}
@@ -86,41 +107,31 @@ func runExec(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest)
 		return func() { _ = lease.Release() }, nil
 	}
 
-	return runner.Run(
-		ctx,
-		cfg,
-		req,
+	return runner.Run(ctx, cfg, req,
 		runner.WithDefaultMaxRamMiB(limits.MaxTotalRamMiB),
 		runner.WithLock(lockFn),
 	)
 }
 
-// runExecMemgate runs req with memgated as the RAM arbiter instead of host
-// max_total_ram_mib. MaxRamMiB == 0 defaults to memgated's current max claim.
-// The lock holds both a memgated claim and the exclusive cache ticket and
-// releases the claim first after the scope is reaped (see acquireExecMemgate).
 func runExecMemgate(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest, mg *memgate.Client) abstract.ExecResult {
 	if req.MaxRamMiB == 0 {
 		st, err := mg.Status(ctx)
 		if err != nil {
-			if f := failureFromContext(ctx, "exec"); f != nil {
-				return abstract.ExecResult{ExitCode: 2, Failure: f}
+			if f := contextFailure(ctx.Err(), "exec"); f != nil {
+				return execFail(f)
 			}
-			return abstract.ExecResult{ExitCode: 2, Failure: &abstract.Failure{
-				Kind:    abstract.ErrOther,
-				Message: fmt.Sprintf("query memgated budget: %v", err),
-			}}
+			return execFail(&abstract.Failure{Kind: abstract.ErrOther, Message: fmt.Sprintf("query memgated budget: %v", err)})
 		}
 		req.MaxRamMiB = abstract.MiB(memgate.DefaultCapMiB(st))
 	}
 	claimBytes := int64(req.MaxRamMiB) * bytesPerMiB
-	if req.MaxRamMiB < 0 || int64(req.MaxRamMiB) > math.MaxInt64/bytesPerMiB {
-		claimBytes = 0 // runner.Run rejects these before calling the lock.
+	if req.MaxRamMiB < 0 || int64(req.MaxRamMiB) > maxAllowedMiB {
+		claimBytes = 0
 	}
 	name := "lean-fast exec " + filepath.Base(req.Command)
 
 	var claimedUnit string
-	lockFn := func(context.Context, runner.LockInfo) (runner.ReleaseFunc, error) {
+	lockFn := func(context.Context) (runner.ReleaseFunc, error) {
 		unit, release, f := acquireExecMemgate(ctx, string(cfg.CacheDir), cfg.MaxQueueWait, mg, claimBytes, name)
 		if f != nil {
 			return nil, &runner.FailureError{Failure: *f}
@@ -129,36 +140,15 @@ func runExecMemgate(ctx context.Context, cfg abstract.Config, req abstract.ExecR
 		return release, nil
 	}
 
-	return runner.Run(
-		ctx,
-		cfg,
-		req,
+	return runner.Run(ctx, cfg, req,
 		runner.WithSlice(memgate.Slice),
 		runner.WithScopeUnitFunc(func() string { return claimedUnit }),
 		runner.WithLock(lockFn),
 	)
 }
 
-// execProbeWait bounds how long exec holds an admitted memgated claim while it
-// waits for the exclusive cache ticket.
-const execProbeWait = 200 * time.Millisecond
-
-// acquireExecMemgate takes a memgated claim and the exclusive cache ticket
-// without ever waiting in one queue while holding the other for long, and
-// returns the claimed scope unit. Each claim uses a fresh unit name, since
-// memgated keeps killing a released unit for a moment.
-//
-//  1. Queue in memgated holding no cache ticket.
-//  2. Wait up to execProbeWait for the exclusive ticket.
-//  3. If check sessions still hold the cache, they may need memgated RAM to
-//     finish, so release the claim and wait for the exclusive ticket alone.
-//  4. Claim again without queuing. If memgated is busy, release the ticket and
-//     go back to step 1.
-//
-// maxQueueWait > 0 bounds the whole wait (retryable ErrQueueTimedOut).
 func acquireExecMemgate(ctx context.Context, cacheDir string, maxQueueWait time.Duration, mg *memgate.Client, claimBytes int64, name string) (string, runner.ReleaseFunc, *abstract.Failure) {
 	start := time.Now()
-	// remaining returns the wait budget left: 0 when unbounded, < 0 when spent.
 	remaining := func() time.Duration {
 		if maxQueueWait <= 0 {
 			return 0
@@ -182,7 +172,6 @@ func acquireExecMemgate(ctx context.Context, cacheDir string, maxQueueWait time.
 		}
 	}
 	for i := 0; ; i++ {
-		// 1.
 		rem := remaining()
 		if i > 0 && rem < 0 {
 			return "", nil, timedOut()
@@ -192,7 +181,6 @@ func acquireExecMemgate(ctx context.Context, cacheDir string, maxQueueWait time.
 		if f != nil {
 			return "", nil, f
 		}
-		// 2.
 		var excl *tickets.Lease
 		switch rem := remaining(); {
 		case rem < 0:
@@ -209,7 +197,6 @@ func acquireExecMemgate(ctx context.Context, cacheDir string, maxQueueWait time.
 		if f.Kind != abstract.ErrQueueTimedOut {
 			return "", nil, f
 		}
-		// 3.
 		rem = remaining()
 		if rem < 0 {
 			return "", nil, timedOut()
@@ -217,7 +204,6 @@ func acquireExecMemgate(ctx context.Context, cacheDir string, maxQueueWait time.
 		if excl, _, f = tickets.AcquireExclusive(ctx, cacheDir, rem); f != nil {
 			return "", nil, f
 		}
-		// 4.
 		if remaining() < 0 {
 			_ = excl.Release()
 			return "", nil, timedOut()
@@ -234,10 +220,6 @@ func acquireExecMemgate(ctx context.Context, cacheDir string, maxQueueWait time.
 	}
 }
 
-// acquireCacheExclusive takes the exclusive cache ticket. Inside a memrun job
-// with no queue bound it does not wait: the job holds memgated RAM that an
-// active check session may be queued for, so waiting for that session to
-// drain could deadlock.
 func acquireCacheExclusive(ctx context.Context, cacheDir string, maxQueueWait time.Duration) (*tickets.Lease, *abstract.Failure) {
 	if maxQueueWait > 0 || !memgate.InJob(os.Environ()) {
 		lease, _, f := tickets.AcquireExclusive(ctx, cacheDir, maxQueueWait)
@@ -251,20 +233,17 @@ func acquireCacheExclusive(ctx context.Context, cacheDir string, maxQueueWait ti
 }
 
 func runFetchDeps(ctx context.Context, cfg abstract.Config, req abstract.FetchDepsRequest) abstract.FetchDepsResult {
-	if fail := validateConfig(ctx, cfg, nil); fail != nil {
+	if fail := validateConfig(ctx, cfg, cfg.CacheDir); fail != nil {
 		return abstract.FetchDepsResult{Failure: fail}
-	}
-	if containsNUL(string(cfg.CacheDir)) {
-		return abstract.FetchDepsResult{Failure: invalidInput("config cache_dir contains NUL byte")}
 	}
 	return deps.FetchDeps(ctx, cfg, req)
 }
 
 func runStatus(ctx context.Context, cfg abstract.Config) abstract.StatusResult {
-	if fail := validateConfig(ctx, cfg, nil, cfg.ProjectDir, cfg.CacheDir, cfg.DepCacheDir); fail != nil {
+	if fail := validateConfig(ctx, cfg, cfg.ProjectDir, cfg.CacheDir, cfg.DepCacheDir); fail != nil {
 		return abstract.StatusResult{Failure: fail}
 	}
-	if fail := failureFromContext(ctx, "status"); fail != nil {
+	if fail := contextFailure(ctx.Err(), "status"); fail != nil {
 		return abstract.StatusResult{Failure: fail}
 	}
 
@@ -288,24 +267,23 @@ func runStatus(ctx context.Context, cfg abstract.Config) abstract.StatusResult {
 		Limits:          snap.Limits,
 	}
 
-	if fail := failureFromContext(ctx, "status"); fail != nil {
+	if fail := contextFailure(ctx.Err(), "status"); fail != nil {
 		return abstract.StatusResult{Failure: fail}
 	}
 
-	stStats, err := store.StatusStatsOffline(ctx, cacheDir)
-	if err != nil {
+	if stStats, err := store.StatusStatsOffline(ctx, cacheDir); err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			return abstract.StatusResult{Failure: classifyStoreError(ctx, "status", err)}
 		}
 	} else {
-		res.CacheDiskMiB = bytesToMiB(stStats.CacheDiskBytes)
+		res.CacheDiskMiB = abstract.MiB(fsutil.BytesToMiBRound(stStats.CacheDiskBytes))
 		res.CachedModules = stStats.CachedModules
 		res.CachedProofs = stStats.CachedProofs
 		res.EvictedTotal = stStats.EvictedTotal
 		res.EvictedUnder24h = stStats.EvictedUnder24h
 	}
 
-	if fail := failureFromContext(ctx, "status"); fail != nil {
+	if fail := contextFailure(ctx.Err(), "status"); fail != nil {
 		return abstract.StatusResult{Failure: fail}
 	}
 
@@ -318,16 +296,13 @@ func runStatus(ctx context.Context, cfg abstract.Config) abstract.StatusResult {
 }
 
 func runClean(ctx context.Context, cfg abstract.Config, req abstract.CleanRequest) abstract.CleanResult {
-	checkTrim := func() *abstract.Failure {
-		if req.TrimDepCacheToMiB < 0 {
-			return invalidInput("trim_dep_cache_to_mib must not be negative (got %d)", req.TrimDepCacheToMiB)
-		}
-		return nil
-	}
-	if fail := validateConfig(ctx, cfg, checkTrim, cfg.ProjectDir, cfg.CacheDir, cfg.DepCacheDir); fail != nil {
+	if fail := validateConfig(ctx, cfg, cfg.ProjectDir, cfg.CacheDir, cfg.DepCacheDir); fail != nil {
 		return abstract.CleanResult{Failure: fail}
 	}
-	if fail := failureFromContext(ctx, "clean"); fail != nil {
+	if req.TrimDepCacheToMiB < 0 {
+		return abstract.CleanResult{Failure: invalidInput("trim_dep_cache_to_mib must not be negative (got %d)", req.TrimDepCacheToMiB)}
+	}
+	if fail := contextFailure(ctx.Err(), "clean"); fail != nil {
 		return abstract.CleanResult{Failure: fail}
 	}
 
@@ -349,6 +324,35 @@ func runClean(ctx context.Context, cfg abstract.Config, req abstract.CleanReques
 		}
 	}
 
+	depExists := req.DryRun
+	if !req.DryRun {
+		cacheExists, fail := dirExists(cacheDir, "cache_dir")
+		if fail != nil {
+			return abstract.CleanResult{Failure: fail}
+		}
+		if hasDepOp {
+			depExists, fail = dirExists(string(depCacheDir), "dep_cache_dir")
+			if fail != nil {
+				return abstract.CleanResult{Failure: fail}
+			}
+		}
+		if !cacheExists && !depExists {
+			return abstract.CleanResult{}
+		}
+		if fail := rejectExecCache(abstract.DirPath(cacheDir)); fail != nil {
+			return abstract.CleanResult{Failure: fail}
+		}
+		lease, acqFail := acquireCacheExclusive(ctx, cacheDir, cfg.MaxQueueWait)
+		if acqFail != nil {
+			return abstract.CleanResult{Failure: acqFail}
+		}
+		defer func() { _ = lease.Release() }()
+
+		if fail := contextFailure(ctx.Err(), "clean"); fail != nil {
+			return abstract.CleanResult{Failure: fail}
+		}
+	}
+
 	opts := store.CleanOptions{
 		RemoveProofs:        req.RemoveProofs,
 		RemoveModules:       req.RemoveModules,
@@ -357,100 +361,31 @@ func runClean(ctx context.Context, cfg abstract.Config, req abstract.CleanReques
 		DryRun:              req.DryRun,
 	}
 
-	var (
-		storeBytes      int64
-		filesRemoved    int
-		depReclaimedMiB abstract.MiB
-	)
-
-	if req.DryRun {
-		if hasCacheOp {
-			rep, err := store.DryRunCleanOffline(ctx, cacheDir, opts)
-			if err != nil {
-				if !errors.Is(err, os.ErrNotExist) {
-					return abstract.CleanResult{Failure: classifyStoreError(ctx, "clean", err)}
-				}
-			} else {
-				storeBytes = satAddInt64(storeBytes, rep.ReclaimedBytes)
-				filesRemoved += rep.FilesRemoved
-			}
-		}
-		if hasDepOp {
-			depMiB, depFiles, err := deps.TrimDepCache(ctx, depCacheDir, req.TrimDepCacheToMiB, true)
-			if err != nil {
-				return abstract.CleanResult{Failure: classifyDepsError(ctx, "clean", err)}
-			}
-			depReclaimedMiB = depMiB
-			filesRemoved += depFiles
-		}
-		return abstract.CleanResult{
-			ReclaimedMiB: satAddMiB(bytesToMiB(storeBytes), depReclaimedMiB),
-			FilesRemoved: filesRemoved,
-		}
-	}
-
-	cacheExists, fail := dirExists(cacheDir, "cache_dir")
-	if fail != nil {
-		return abstract.CleanResult{Failure: fail}
-	}
-	depExists := false
-	if hasDepOp {
-		depExists, fail = dirExists(string(depCacheDir), "dep_cache_dir")
-		if fail != nil {
-			return abstract.CleanResult{Failure: fail}
-		}
-	}
-	if !cacheExists && !depExists {
-		return abstract.CleanResult{}
-	}
-
-	if fail := rejectExecCache(abstract.DirPath(cacheDir)); fail != nil {
-		return abstract.CleanResult{Failure: fail}
-	}
-	lease, acqFail := acquireCacheExclusive(ctx, cacheDir, cfg.MaxQueueWait)
-	if acqFail != nil {
-		return abstract.CleanResult{Failure: acqFail}
-	}
-	defer func() {
-		_ = lease.Release()
-	}()
-
-	if fail := failureFromContext(ctx, "clean"); fail != nil {
-		return abstract.CleanResult{Failure: fail}
-	}
-
+	var storeBytes int64
+	var filesRemoved int
+	var depReclaimedMiB abstract.MiB
 	result := func(f *abstract.Failure) abstract.CleanResult {
+		if req.DryRun && f != nil {
+			return abstract.CleanResult{Failure: f}
+		}
 		return abstract.CleanResult{
-			ReclaimedMiB: satAddMiB(bytesToMiB(storeBytes), depReclaimedMiB),
+			ReclaimedMiB: satAddMiB(abstract.MiB(fsutil.BytesToMiBRound(storeBytes)), depReclaimedMiB),
 			FilesRemoved: filesRemoved,
 			Failure:      f,
 		}
 	}
 
 	if hasCacheOp {
-		dbPath := filepath.Join(cacheDir, store.DBFileName)
-		if _, err := os.Lstat(dbPath); err == nil {
-			st, oErr := store.Open(cacheDir)
-			if oErr != nil {
-				return result(classifyStoreError(ctx, "clean", oErr))
-			}
-			rep, cErr := st.Clean(ctx, opts)
-			closeErr := st.Close()
-			if cErr != nil {
-				return result(classifyStoreError(ctx, "clean", cErr))
-			}
-			storeBytes = satAddInt64(storeBytes, rep.ReclaimedBytes)
-			filesRemoved += rep.FilesRemoved
-			if closeErr != nil {
-				return result(classifyStoreError(ctx, "clean", closeErr))
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
+		rep, err := cleanStore(ctx, cacheDir, opts)
+		if err != nil {
 			return result(classifyStoreError(ctx, "clean", err))
 		}
+		storeBytes = rep.ReclaimedBytes
+		filesRemoved += rep.FilesRemoved
 	}
 
 	if hasDepOp && depExists {
-		depMiB, depFiles, err := deps.TrimDepCache(ctx, depCacheDir, req.TrimDepCacheToMiB, false)
+		depMiB, depFiles, err := deps.TrimDepCache(ctx, depCacheDir, req.TrimDepCacheToMiB, req.DryRun)
 		depReclaimedMiB = depMiB
 		filesRemoved += depFiles
 		if err != nil {
@@ -461,22 +396,41 @@ func runClean(ctx context.Context, cfg abstract.Config, req abstract.CleanReques
 	return result(nil)
 }
 
-// validateConfig runs the shared fail-fast boundary checks in order: nil ctx,
-// negative MaxQueueWait, extra (when non-nil), then a NUL byte in any of paths.
-func validateConfig(ctx context.Context, cfg abstract.Config, extra func() *abstract.Failure, paths ...abstract.DirPath) *abstract.Failure {
+func cleanStore(ctx context.Context, cacheDir string, opts store.CleanOptions) (store.CleanReport, error) {
+	if opts.DryRun {
+		rep, err := store.DryRunCleanOffline(ctx, cacheDir, opts)
+		if errors.Is(err, os.ErrNotExist) {
+			return store.CleanReport{}, nil
+		}
+		return rep, err
+	}
+	if _, err := os.Lstat(filepath.Join(cacheDir, store.DBFileName)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return store.CleanReport{}, nil
+		}
+		return store.CleanReport{}, err
+	}
+	st, err := store.Open(cacheDir)
+	if err != nil {
+		return store.CleanReport{}, err
+	}
+	rep, cleanErr := st.Clean(ctx, opts)
+	closeErr := st.Close()
+	if cleanErr != nil {
+		return store.CleanReport{}, cleanErr
+	}
+	return rep, closeErr
+}
+
+func validateConfig(ctx context.Context, cfg abstract.Config, paths ...abstract.DirPath) *abstract.Failure {
 	if ctx == nil {
 		return invalidInput("context must not be nil")
 	}
 	if cfg.MaxQueueWait < 0 {
 		return invalidInput("config max_queue_wait must not be negative (got %s)", cfg.MaxQueueWait)
 	}
-	if extra != nil {
-		if fail := extra(); fail != nil {
-			return fail
-		}
-	}
 	for _, p := range paths {
-		if containsNUL(string(p)) {
+		if fsutil.ContainsNUL(string(p)) {
 			return invalidInput("config path contains NUL byte")
 		}
 	}
@@ -488,6 +442,15 @@ func inExec() bool {
 	return v != "" && v != "0"
 }
 
+func sameExistingDir(a, b string) bool {
+	fa, err := os.Stat(a)
+	if err != nil || !fa.IsDir() {
+		return false
+	}
+	fb, err := os.Stat(b)
+	return err == nil && fb.IsDir() && os.SameFile(fa, fb)
+}
+
 func rejectExecCache(raw abstract.DirPath) *abstract.Failure {
 	locked := os.Getenv(runner.ExecCacheEnvVar)
 	if locked == "" || !inExec() {
@@ -497,36 +460,18 @@ func rejectExecCache(raw abstract.DirPath) *abstract.Failure {
 	if err != nil {
 		return nil
 	}
-	parent, err := os.Stat(locked)
-	if err != nil {
-		return nil
-	}
-	dir, err := os.Stat(requested)
-	if err != nil || !os.SameFile(parent, dir) {
-		return nil
-	}
-	return &abstract.Failure{Kind: abstract.ErrRecursiveExec, Message: "parent exec holds the exclusive lock on this cache directory"}
-}
-
-func rejectNestedExec() *abstract.Failure {
-	if inExec() {
-		return &abstract.Failure{
-			Kind:    abstract.ErrRecursiveExec,
-			Message: fmt.Sprintf("recursive exec rejected: %s is already set", runner.SentinelEnvVar),
-		}
+	if sameExistingDir(locked, requested) || sameExistingDir(filepath.Join(locked, "tickets"), filepath.Join(requested, "tickets")) {
+		return &abstract.Failure{Kind: abstract.ErrRecursiveExec, Message: "parent exec holds the exclusive lock on this cache directory"}
 	}
 	return nil
 }
 
 func resolveCacheDir(raw abstract.DirPath) (string, *abstract.Failure) {
-	if containsNUL(string(raw)) {
-		return "", invalidInput("config cache_dir contains NUL byte")
-	}
 	resolved, err := fsutil.ResolveCacheDir(string(raw))
 	if err != nil {
 		return "", invalidInput("resolve cache_dir: %v", err)
 	}
-	if containsNUL(resolved) {
+	if fsutil.ContainsNUL(resolved) {
 		return "", invalidInput("cache_dir contains NUL byte")
 	}
 	if _, fail := dirExists(resolved, "cache_dir"); fail != nil {
@@ -540,11 +485,7 @@ func resolveCacheDir(raw abstract.DirPath) (string, *abstract.Failure) {
 }
 
 func resolveDepCacheDir(ctx context.Context, raw abstract.DirPath) (abstract.DirPath, *abstract.Failure) {
-	s := string(raw)
-	if containsNUL(s) {
-		return "", invalidInput("config dep_cache_dir contains NUL byte")
-	}
-	if trimmed := strings.TrimSpace(s); trimmed != "" {
+	if trimmed := strings.TrimSpace(string(raw)); trimmed != "" {
 		return abstract.DirPath(trimmed), nil
 	}
 	dir, err := deps.DefaultDepCacheDir()
@@ -554,6 +495,13 @@ func resolveDepCacheDir(ctx context.Context, raw abstract.DirPath) (abstract.Dir
 	return dir, nil
 }
 
+func classifyStatError(path, label string, err error) *abstract.Failure {
+	if errors.Is(err, os.ErrPermission) {
+		return &abstract.Failure{Kind: abstract.ErrOther, Message: fmt.Sprintf("%s %q: %v", label, path, err)}
+	}
+	return invalidInput("%s %q: %v", label, path, err)
+}
+
 func dirExists(path, label string) (bool, *abstract.Failure) {
 	clean := filepath.Clean(path)
 	lfi, err := os.Lstat(clean)
@@ -561,54 +509,19 @@ func dirExists(path, label string) (bool, *abstract.Failure) {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
-		if errors.Is(err, os.ErrPermission) {
-			return false, &abstract.Failure{
-				Kind:    abstract.ErrOther,
-				Message: fmt.Sprintf("%s %q: %v", label, path, err),
-			}
-		}
-		return false, invalidInput("%s %q: %v", label, path, err)
+		return false, classifyStatError(path, label, err)
 	}
 	fi, err := os.Stat(clean)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) && lfi.Mode()&os.ModeSymlink != 0 {
 			return false, invalidInput("%s %q is a broken symlink", label, path)
 		}
-		if errors.Is(err, os.ErrPermission) {
-			return false, &abstract.Failure{
-				Kind:    abstract.ErrOther,
-				Message: fmt.Sprintf("%s %q: %v", label, path, err),
-			}
-		}
-		return false, invalidInput("%s %q: %v", label, path, err)
+		return false, classifyStatError(path, label, err)
 	}
 	if !fi.IsDir() {
 		return false, invalidInput("%s %q is not a directory", label, path)
 	}
 	return true, nil
-}
-
-// bytesToMiB converts raw bytes to MiB using half-up rounding, matching
-// internal/deps.
-func bytesToMiB(b int64) abstract.MiB {
-	if b <= 0 {
-		return 0
-	}
-	q := b / bytesPerMiB
-	if b%bytesPerMiB >= bytesPerMiB/2 {
-		q++
-	}
-	return abstract.MiB(q)
-}
-
-func satAddInt64(a, b int64) int64 {
-	if b <= 0 {
-		return a
-	}
-	if a > math.MaxInt64-b {
-		return math.MaxInt64
-	}
-	return a + b
 }
 
 func satAddMiB(a, b abstract.MiB) abstract.MiB {
@@ -621,33 +534,21 @@ func satAddMiB(a, b abstract.MiB) abstract.MiB {
 	return a + b
 }
 
-func containsNUL(s string) bool {
-	return strings.IndexByte(s, 0) >= 0
-}
-
 func invalidInput(format string, args ...any) *abstract.Failure {
-	return &abstract.Failure{
-		Kind:    abstract.ErrInvalidInput,
-		Message: fmt.Sprintf(format, args...),
-	}
+	return &abstract.Failure{Kind: abstract.ErrInvalidInput, Message: fmt.Sprintf(format, args...)}
 }
 
-func failureFromContext(ctx context.Context, op string) *abstract.Failure {
-	err := ctx.Err()
+func contextFailure(err error, op string) *abstract.Failure {
 	if err == nil {
 		return nil
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return &abstract.Failure{
-			Kind:      abstract.ErrTimedOut,
-			Message:   op + " timed out: context deadline exceeded",
-			Retryable: true,
-		}
+		return &abstract.Failure{Kind: abstract.ErrTimedOut, Message: op + " timed out", Retryable: true}
 	}
-	return &abstract.Failure{
-		Kind:    abstract.ErrCanceled,
-		Message: op + " canceled",
+	if errors.Is(err, context.Canceled) {
+		return &abstract.Failure{Kind: abstract.ErrCanceled, Message: op + " canceled"}
 	}
+	return nil
 }
 
 func classifyTicketsError(err error) *abstract.Failure {
@@ -658,13 +559,10 @@ func classifyTicketsError(err error) *abstract.Failure {
 }
 
 func classifyStoreError(ctx context.Context, op string, err error) *abstract.Failure {
-	if errors.Is(err, context.Canceled) {
-		return &abstract.Failure{Kind: abstract.ErrCanceled, Message: op + " canceled"}
+	if f := contextFailure(err, op); f != nil {
+		return f
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return &abstract.Failure{Kind: abstract.ErrTimedOut, Message: op + " timed out", Retryable: true}
-	}
-	if f := failureFromContext(ctx, op); f != nil {
+	if f := contextFailure(ctx.Err(), op); f != nil {
 		return f
 	}
 	if errors.Is(err, store.ErrInvalidPath) || errors.Is(err, store.ErrPathEscape) || errors.Is(err, store.ErrInvalidKey) {
@@ -675,13 +573,9 @@ func classifyStoreError(ctx context.Context, op string, err error) *abstract.Fai
 
 func classifyDepsError(ctx context.Context, op string, err error) *abstract.Failure {
 	if kind, ok := deps.ErrorKind(err); ok {
-		return &abstract.Failure{
-			Kind:      kind,
-			Message:   err.Error(),
-			Retryable: kind == abstract.ErrTimedOut,
-		}
+		return &abstract.Failure{Kind: kind, Message: err.Error(), Retryable: kind == abstract.ErrTimedOut}
 	}
-	if f := failureFromContext(ctx, op); f != nil {
+	if f := contextFailure(ctx.Err(), op); f != nil {
 		return f
 	}
 	return &abstract.Failure{Kind: abstract.ErrOther, Message: err.Error()}

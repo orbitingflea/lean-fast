@@ -145,7 +145,7 @@ func runTTYHelper(req abstract.ExecRequest) {
 
 func forbidLock(t *testing.T, msg string) Option {
 	t.Helper()
-	return WithLock(func(context.Context, LockInfo) (ReleaseFunc, error) {
+	return WithLock(func(context.Context) (ReleaseFunc, error) {
 		t.Error(msg)
 		return func() {}, nil
 	})
@@ -209,6 +209,11 @@ func TestValidateInputsBeforeLock(t *testing.T) {
 			req:  abstract.ExecRequest{Command: "echo", MaxRamMiB: -1},
 		},
 		{
+			name: "negative default max ram",
+			req:  abstract.ExecRequest{Command: "echo"},
+			opts: []Option{WithDefaultMaxRamMiB(-1)},
+		},
+		{
 			name: "overflow default max ram",
 			req:  abstract.ExecRequest{Command: "echo"},
 			opts: []Option{WithDefaultMaxRamMiB(abstract.MiB(math.MaxInt64))},
@@ -257,7 +262,7 @@ func TestValidateInputsBeforeLock(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := append([]Option{
-				WithBaseEnv([]string{"PATH=/usr/bin:/bin"}),
+				withBaseEnv([]string{"PATH=/usr/bin:/bin"}),
 				forbidLock(t, "lock hook must not be called on invalid input"),
 			}, tc.opts...)
 			res := Run(context.Background(), tc.cfg, tc.req, opts...)
@@ -308,7 +313,7 @@ func TestResolveExecutableExitCodes(t *testing.T) {
 	t.Run("missing bare command returns 127", func(t *testing.T) {
 		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
 			Command: "definitely-not-a-real-binary-xyz",
-		}, WithBaseEnv([]string{"PATH=" + pathVal}), forbidLock(t, "lock must not be called for missing binary"))
+		}, withBaseEnv([]string{"PATH=" + pathVal}), forbidLock(t, "lock must not be called for missing binary"))
 		if res.ExitCode != 127 {
 			t.Fatalf("ExitCode = %d, want 127", res.ExitCode)
 		}
@@ -336,7 +341,7 @@ func TestResolveExecutableExitCodes(t *testing.T) {
 			res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
 				Command: tc.cmd,
 				WorkDir: tc.workDir,
-			}, WithBaseEnv(tc.baseEnv))
+			}, withBaseEnv(tc.baseEnv))
 			if res.ExitCode != tc.wantCode || res.Failure == nil || res.Failure.Kind != abstract.ErrInvalidInput {
 				t.Fatalf("got code=%d failure=%+v, want %d/ErrInvalidInput", res.ExitCode, res.Failure, tc.wantCode)
 			}
@@ -347,7 +352,7 @@ func TestResolveExecutableExitCodes(t *testing.T) {
 		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
 			Command:       "shadow",
 			CaptureOutput: true,
-		}, WithBaseEnv([]string{"PATH=" + pathVal}))
+		}, withBaseEnv([]string{"PATH=" + pathVal}))
 		if res.Failure != nil || res.ExitCode != 0 || string(res.Stdout) != "from-bin2" {
 			t.Fatalf("got code=%d out=%q err=%+v, want 0 'from-bin2'", res.ExitCode, string(res.Stdout), res.Failure)
 		}
@@ -358,7 +363,7 @@ func TestResolveExecutableExitCodes(t *testing.T) {
 			Command:       "shadow",
 			ExtraEnv:      map[string]string{"PATH": binDir2},
 			CaptureOutput: true,
-		}, WithBaseEnv([]string{"PATH=" + binDir1}))
+		}, withBaseEnv([]string{"PATH=" + binDir1}))
 		if res.Failure != nil || res.ExitCode != 0 || string(res.Stdout) != "from-bin2" {
 			t.Fatalf("got code=%d out=%q failure=%+v", res.ExitCode, string(res.Stdout), res.Failure)
 		}
@@ -400,7 +405,7 @@ func TestRecursiveExecGuard(t *testing.T) {
 			lockCalled := false
 			res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
 				Command: "nonexistent-should-not-resolve",
-			}, WithBaseEnv(env), WithLock(func(context.Context, LockInfo) (ReleaseFunc, error) {
+			}, withBaseEnv(env), WithLock(func(context.Context) (ReleaseFunc, error) {
 				lockCalled = true
 				return func() {}, nil
 			}))
@@ -424,7 +429,7 @@ func TestRecursiveExecGuard(t *testing.T) {
 				Args:          []string{"-test.run=^TestHelperProcess$"},
 				ExtraEnv:      map[string]string{"LEAN_FAST_RUNNER_HELPER": "print-sentinel"},
 				CaptureOutput: true,
-			}, WithBaseEnv([]string{SentinelEnvVar + "=" + val}))
+			}, withBaseEnv([]string{SentinelEnvVar + "=" + val}))
 			if res.Failure != nil || res.ExitCode != 0 {
 				t.Fatalf("val=%q: unexpected failure code=%d failure=%+v stderr=%q", val, res.ExitCode, res.Failure, string(res.Stderr))
 			}
@@ -508,7 +513,7 @@ func TestFailClosedMemoryCapProbe(t *testing.T) {
 			Command:   exe,
 			MaxRamMiB: 64,
 		},
-			WithMemoryCapProbe(func(context.Context, []string) error { return probeErr }),
+			withMemoryCapProbe(func(context.Context, []string) error { return probeErr }),
 			forbidLock(t, "lock must not be acquired if memory cap probe fails"),
 		)
 		if res.Failure == nil || res.Failure.Kind != abstract.ErrMemoryCapMissing {
@@ -528,7 +533,7 @@ func TestFailClosedMemoryCapProbe(t *testing.T) {
 			Command: exe,
 		},
 			WithDefaultMaxRamMiB(limits.MaxTotalRamMiB),
-			WithMemoryCapProbe(func(context.Context, []string) error { return probeErr }),
+			withMemoryCapProbe(func(context.Context, []string) error { return probeErr }),
 		)
 		if res.Failure == nil || res.Failure.Kind != abstract.ErrMemoryCapMissing {
 			t.Fatalf("expected ErrMemoryCapMissing via WithDefaultMaxRamMiB, got %+v", res.Failure)
@@ -545,15 +550,15 @@ func TestFailClosedMemoryCapProbe(t *testing.T) {
 			MaxRamMiB: 129,
 		},
 			WithDefaultMaxRamMiB(limits.MaxTotalRamMiB),
-			WithMemoryCapProbe(func(context.Context, []string) error {
+			withMemoryCapProbe(func(context.Context, []string) error {
 				probeCalled = true
 				return probeErr
 			}),
-			WithLock(func(context.Context, LockInfo) (ReleaseFunc, error) {
+			WithLock(func(context.Context) (ReleaseFunc, error) {
 				lockCalled = true
 				return func() {}, nil
 			}),
-			WithScopeObserver(func(string) { observerCalled = true }),
+			withScopeObserver(func(string) { observerCalled = true }),
 		)
 		if probeCalled || lockCalled || observerCalled {
 			t.Fatalf("expected fail-fast rejection before probe/lock/scope (probe=%v lock=%v observer=%v)",
@@ -580,7 +585,7 @@ func TestFailClosedMemoryCapProbe(t *testing.T) {
 			MaxRamMiB: 128,
 		},
 			WithDefaultMaxRamMiB(128),
-			WithMemoryCapProbe(func(context.Context, []string) error {
+			withMemoryCapProbe(func(context.Context, []string) error {
 				probeCalled = true
 				return probeErr
 			}),
@@ -600,7 +605,7 @@ func TestFailClosedMemoryCapProbe(t *testing.T) {
 			Args:          []string{"-test.run=^TestHelperProcess$"},
 			ExtraEnv:      map[string]string{"LEAN_FAST_RUNNER_HELPER": "print-sentinel"},
 			CaptureOutput: true,
-		}, WithMemoryCapProbe(func(context.Context, []string) error {
+		}, withMemoryCapProbe(func(context.Context, []string) error {
 			probeCalled = true
 			return probeErr
 		}))
@@ -617,7 +622,7 @@ func TestFailClosedMemoryCapProbe(t *testing.T) {
 		res := Run(ctx, abstract.Config{}, abstract.ExecRequest{
 			Command:   exe,
 			MaxRamMiB: 64,
-		}, WithMemoryCapProbe(func(context.Context, []string) error {
+		}, withMemoryCapProbe(func(context.Context, []string) error {
 			cancel()
 			return errors.New("probe interrupted")
 		}))
@@ -650,7 +655,7 @@ func TestUncappedCaptureStreamingAndBounds(t *testing.T) {
 			Command:       "sh",
 			Args:          []string{"-c", "cat"},
 			CaptureOutput: true,
-		}, WithStdio(strings.NewReader("piped-in\n"), nil, nil))
+		}, withStdio(strings.NewReader("piped-in\n"), nil, nil))
 		if res.Failure != nil || res.ExitCode != 0 {
 			t.Fatalf("got code=%d failure=%+v", res.ExitCode, res.Failure)
 		}
@@ -664,7 +669,7 @@ func TestUncappedCaptureStreamingAndBounds(t *testing.T) {
 			Command:       "sh",
 			Args:          []string{"-c", "cat"},
 			CaptureOutput: true,
-		}, WithStdio(nil, nil, nil))
+		}, withStdio(nil, nil, nil))
 		if res.Failure != nil || res.ExitCode != 0 {
 			t.Fatalf("got code=%d failure=%+v", res.ExitCode, res.Failure)
 		}
@@ -679,7 +684,7 @@ func TestUncappedCaptureStreamingAndBounds(t *testing.T) {
 			Command:       "sh",
 			Args:          []string{"-c", "printf 'stream-out'; printf 'stream-err' >&2"},
 			CaptureOutput: false,
-		}, WithStdio(nil, &liveOut, &liveErr))
+		}, withStdio(nil, &liveOut, &liveErr))
 		if res.Failure != nil || res.ExitCode != 0 {
 			t.Fatalf("got code=%d failure=%+v", res.ExitCode, res.Failure)
 		}
@@ -729,7 +734,7 @@ func TestUncappedCaptureStreamingAndBounds(t *testing.T) {
 			Args:          []string{"-test.run=^TestHelperProcess$"},
 			ExtraEnv:      map[string]string{"LEAN_FAST_RUNNER_HELPER": "spam-output"},
 			CaptureOutput: true,
-		}, WithMaxCaptureBytes(64))
+		}, withMaxCaptureBytes(64))
 		if res.Failure != nil || res.ExitCode != 0 {
 			t.Fatalf("got code=%d failure=%+v", res.ExitCode, res.Failure)
 		}
@@ -784,7 +789,7 @@ func TestWorkDirAndExtraEnvOverlay(t *testing.T) {
 			Args:          []string{"-test.run=^TestHelperProcess$"},
 			ExtraEnv:      map[string]string{"LEAN_FAST_RUNNER_HELPER": "print-env-cwd", "FOO": "overlay"},
 			CaptureOutput: true,
-		}, WithBaseEnv([]string{"FOO=base"}))
+		}, withBaseEnv([]string{"FOO=base"}))
 		if res.Failure != nil || res.ExitCode != 0 {
 			t.Fatalf("code=%d failure=%+v stderr=%q", res.ExitCode, res.Failure, string(res.Stderr))
 		}
@@ -831,10 +836,7 @@ func TestLockHookTimingAndErrors(t *testing.T) {
 			CaptureOutput: true,
 		}
 		queueHold := 600 * time.Millisecond
-		res := Run(context.Background(), abstract.Config{}, req, WithLock(func(ctx context.Context, info LockInfo) (ReleaseFunc, error) {
-			if info.ScopeUnit != "" {
-				t.Errorf("expected empty ScopeUnit on uncapped run, got %q", info.ScopeUnit)
-			}
+		res := Run(context.Background(), abstract.Config{}, req, WithLock(func(ctx context.Context) (ReleaseFunc, error) {
 			time.Sleep(queueHold)
 			return func() { released.Store(true) }, nil
 		}))
@@ -857,7 +859,7 @@ func TestLockHookTimingAndErrors(t *testing.T) {
 			MaxQueueWait: 50 * time.Millisecond,
 		}, abstract.ExecRequest{
 			Command: exe,
-		}, WithLock(func(ctx context.Context, _ LockInfo) (ReleaseFunc, error) {
+		}, WithLock(func(ctx context.Context) (ReleaseFunc, error) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}))
@@ -879,7 +881,7 @@ func TestLockHookTimingAndErrors(t *testing.T) {
 			MaxQueueWait: 5 * time.Second,
 		}, abstract.ExecRequest{
 			Command: exe,
-		}, WithLock(func(ctx context.Context, _ LockInfo) (ReleaseFunc, error) {
+		}, WithLock(func(ctx context.Context) (ReleaseFunc, error) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}))
@@ -893,7 +895,7 @@ func TestLockHookTimingAndErrors(t *testing.T) {
 		defer cancel()
 		res := Run(ctx, abstract.Config{}, abstract.ExecRequest{
 			Command: exe,
-		}, WithLock(func(ctx context.Context, _ LockInfo) (ReleaseFunc, error) {
+		}, WithLock(func(ctx context.Context) (ReleaseFunc, error) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}))
@@ -905,7 +907,7 @@ func TestLockHookTimingAndErrors(t *testing.T) {
 	t.Run("typed FailureError preserves ErrorKind", func(t *testing.T) {
 		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
 			Command: exe,
-		}, WithLock(func(context.Context, LockInfo) (ReleaseFunc, error) {
+		}, WithLock(func(context.Context) (ReleaseFunc, error) {
 			return nil, &FailureError{
 				Failure: abstract.Failure{
 					Kind:      abstract.ErrMissingDep,
@@ -926,7 +928,7 @@ func TestLockHookTimingAndErrors(t *testing.T) {
 		for _, kind := range []abstract.ErrorKind{abstract.ErrTotalRamExceeded, abstract.ErrFileRamExceeded} {
 			res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
 				Command: exe,
-			}, WithLock(func(context.Context, LockInfo) (ReleaseFunc, error) {
+			}, WithLock(func(context.Context) (ReleaseFunc, error) {
 				return nil, &FailureError{Failure: abstract.Failure{Kind: kind, Message: "claim above max_claim"}}
 			}))
 			if res.ExitCode != exitCodeInfra || res.Failure == nil || res.Failure.Kind != kind || res.Failure.Retryable {
@@ -939,7 +941,7 @@ func TestLockHookTimingAndErrors(t *testing.T) {
 		released := false
 		res := Run(context.Background(), abstract.Config{}, abstract.ExecRequest{
 			Command: exe,
-		}, WithLock(func(context.Context, LockInfo) (ReleaseFunc, error) {
+		}, WithLock(func(context.Context) (ReleaseFunc, error) {
 			return func() { released = true }, errors.New("lock boom")
 		}))
 		if !released {
@@ -955,7 +957,7 @@ func TestLockHookTimingAndErrors(t *testing.T) {
 		released := false
 		res := Run(ctx, abstract.Config{}, abstract.ExecRequest{
 			Command: exe,
-		}, WithLock(func(context.Context, LockInfo) (ReleaseFunc, error) {
+		}, WithLock(func(context.Context) (ReleaseFunc, error) {
 			cancel()
 			return func() { released = true }, nil
 		}))
@@ -978,7 +980,7 @@ func TestUncappedTimeoutAndCancelKillGrandchild(t *testing.T) {
 			Args:          []string{"-c", script},
 			Timeout:       600 * time.Millisecond,
 			CaptureOutput: true,
-		}, WithLock(func(context.Context, LockInfo) (ReleaseFunc, error) {
+		}, WithLock(func(context.Context) (ReleaseFunc, error) {
 			return func() { released = true }, nil
 		}))
 		if !released {

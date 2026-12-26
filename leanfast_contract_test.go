@@ -1176,51 +1176,127 @@ func releaseAfterQueuedTicket(ticketsDir, prefix string, release func() error) <
 	return done
 }
 
+func isNestedCacheTestChild(marker string) bool {
+	if marker == "" || os.Getenv(runner.SentinelEnvVar) != "1" || os.Getenv(runner.ExecCacheEnvVar) == "" {
+		return false
+	}
+	if _, err := os.Stat(marker); err != nil {
+		return false
+	}
+	cwdInfo, err := os.Stat(".")
+	if err != nil {
+		return false
+	}
+	dirInfo, err := os.Stat(filepath.Dir(marker))
+	return err == nil && os.SameFile(cwdInfo, dirInfo)
+}
+
 func TestExecNestedCacheOperations(t *testing.T) {
 	ctx := t.Context()
-	if os.Getenv("TEST_NESTED_CACHE") == "1" {
+	if isNestedCacheTestChild(os.Getenv("LEAN_FAST_TEST_NESTED_CACHE_MARKER")) {
 		cfg := abstract.Config{ProjectDir: ".", MaxQueueWait: 100 * time.Millisecond}
-		check := abstract.CheckRequest{CheckAll: true}
-		clean := abstract.CleanRequest{RemoveModules: true}
-		if r := leanfast.Check(ctx, cfg, check); r.Failure == nil || r.Failure.Kind != abstract.ErrRecursiveExec || r.Failure.Retryable || r.QueueWait != 0 {
+		checkReq := abstract.CheckRequest{CheckAll: true}
+		cleanReq := abstract.CleanRequest{RemoveModules: true}
+		if r := leanfast.Check(ctx, cfg, checkReq); r.Failure == nil || r.Failure.Kind != abstract.ErrRecursiveExec || r.Failure.Retryable || r.QueueWait != 0 {
 			t.Errorf("same-cache check = %+v, wait %v", r.Failure, r.QueueWait)
 		}
-		if f := leanfast.Clean(ctx, cfg, clean).Failure; f == nil || f.Kind != abstract.ErrRecursiveExec || f.Retryable {
+		if f := leanfast.Clean(ctx, cfg, cleanReq).Failure; f == nil || f.Kind != abstract.ErrRecursiveExec || f.Retryable {
 			t.Errorf("same-cache clean = %+v", f)
 		}
 		if f := leanfast.Clean(ctx, cfg, abstract.CleanRequest{RemoveModules: true, DryRun: true}).Failure; f != nil {
 			t.Errorf("dry run = %+v", f)
 		}
+
+		// Distinct cache dir sharing the parent's tickets directory via symlink.
+		sharedTicketsCfg := abstract.Config{ProjectDir: ".", CacheDir: "shared-tickets-cache", MaxQueueWait: 100 * time.Millisecond}
+		if r := leanfast.Check(ctx, sharedTicketsCfg, checkReq); r.Failure == nil || r.Failure.Kind != abstract.ErrRecursiveExec || r.Failure.Retryable || r.QueueWait != 0 {
+			t.Errorf("symlinked-tickets check = %+v, wait %v", r.Failure, r.QueueWait)
+		}
+		if f := leanfast.Clean(ctx, sharedTicketsCfg, cleanReq).Failure; f == nil || f.Kind != abstract.ErrRecursiveExec || f.Retryable {
+			t.Errorf("symlinked-tickets clean = %+v", f)
+		}
+		if f := leanfast.Clean(ctx, sharedTicketsCfg, abstract.CleanRequest{RemoveModules: true, DryRun: true}).Failure; f != nil {
+			t.Errorf("symlinked-tickets dry run = %+v", f)
+		}
+
+		// Canceled, expired, and invalid-config requests take precedence over ErrRecursiveExec.
+		cCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		if f := leanfast.Check(cCtx, cfg, checkReq).Failure; f == nil || f.Kind != abstract.ErrCanceled {
+			t.Errorf("canceled same-cache check = %+v, want ErrCanceled", f)
+		}
+		dCtx, dCancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+		defer dCancel()
+		if f := leanfast.Check(dCtx, cfg, checkReq).Failure; f == nil || f.Kind != abstract.ErrTimedOut || !f.Retryable {
+			t.Errorf("expired same-cache check = %+v, want retryable ErrTimedOut", f)
+		}
+		if f := leanfast.Check(ctx, abstract.Config{ProjectDir: ".", MaxQueueWait: -time.Second}, checkReq).Failure; f == nil || f.Kind != abstract.ErrInvalidInput {
+			t.Errorf("negative queue wait same-cache check = %+v, want ErrInvalidInput", f)
+		}
+
 		cfg.CacheDir = "other"
 		lease, _, fail := tickets.AcquireExclusive(ctx, string(cfg.CacheDir), 0)
 		if fail != nil {
 			t.Fatal(fail)
 		}
 		defer lease.Release()
-		if f := leanfast.Check(ctx, cfg, check).Failure; f == nil || f.Kind != abstract.ErrQueueTimedOut {
+		if f := leanfast.Check(ctx, cfg, checkReq).Failure; f == nil || f.Kind != abstract.ErrQueueTimedOut {
 			t.Errorf("check behind unrelated lock = %+v", f)
 		}
-		if f := leanfast.Clean(ctx, cfg, clean).Failure; f == nil || f.Kind != abstract.ErrQueueTimedOut {
+		if f := leanfast.Clean(ctx, cfg, cleanReq).Failure; f == nil || f.Kind != abstract.ErrQueueTimedOut {
 			t.Errorf("clean behind unrelated lock = %+v", f)
 		}
 		return
 	}
 
 	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, "cache")
 	if err := os.Symlink("cache", filepath.Join(dir, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	sharedTicketsCache := filepath.Join(dir, "shared-tickets-cache")
+	if err := os.MkdirAll(sharedTicketsCache, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(cacheDir, "tickets"), filepath.Join(sharedTicketsCache, "tickets")); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, ".nested-cache-child")
+	if err := os.WriteFile(marker, []byte("1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	bin, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("LEAN_FAST_CACHE_DIR", filepath.Join(dir, "cache"))
+	t.Setenv(tickets.EnvCacheDiskMiB, "")
+	t.Setenv(tickets.EnvTotalRamMiB, "")
+	t.Setenv(tickets.EnvMaxConcurrent, "")
+	t.Setenv("LEAN_FAST_CACHE_DIR", cacheDir)
 	res := leanfast.Exec(ctx, abstract.Config{ProjectDir: abstract.DirPath(dir)}, abstract.ExecRequest{
 		Command: bin, Args: []string{"-test.run=^TestExecNestedCacheOperations$"},
-		ExtraEnv:      map[string]string{"TEST_NESTED_CACHE": "1", "LEAN_FAST_CACHE_DIR": "alias", "LEAN_FAST_EXEC_CACHE_DIR": "other"},
+		ExtraEnv: map[string]string{
+			"LEAN_FAST_TEST_NESTED_CACHE_MARKER": marker,
+			"LEAN_FAST_CACHE_DIR":                "alias",
+			"LEAN_FAST_EXEC_CACHE_DIR":           "other",
+		},
 		CaptureOutput: true, Timeout: 10 * time.Second,
 	})
 	if res.Failure != nil || res.ExitCode != 0 {
 		t.Fatalf("exec failed (%d): %+v\n%s%s", res.ExitCode, res.Failure, res.Stdout, res.Stderr)
+	}
+}
+
+func TestNestedCacheTestIgnoresInheritedEnv(t *testing.T) {
+	t.Setenv("TEST_NESTED_CACHE", "1")
+	if isNestedCacheTestChild(filepath.Join(t.TempDir(), "nonexistent")) {
+		t.Fatal("missing marker must not trigger child mode")
+	}
+	marker := filepath.Join(t.TempDir(), "marker")
+	if err := os.WriteFile(marker, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if isNestedCacheTestChild(marker) {
+		t.Fatal("marker outside exec sentinel and cwd must not trigger child mode")
 	}
 }
