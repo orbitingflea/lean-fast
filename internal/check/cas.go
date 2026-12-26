@@ -317,6 +317,10 @@ func (c checkedModule) fastModuleMeta(
 	resolved map[string]workspace.ResolvedModuleArtifact,
 ) workspace.FastModuleMeta {
 	pm, resp := c.pm, c.resp
+	var upstreamAxiomDigests map[string]string
+	if pm.InspectsAxioms {
+		upstreamAxiomDigests = workspace.BuildUpstreamAxiomDigests(pm.TransitiveDeps, resolved)
+	}
 	return workspace.FastModuleMeta{
 		SchemaVersion:        workspace.FastMetaSchemaVersion,
 		Module:               pm.Module,
@@ -333,7 +337,7 @@ func (c checkedModule) fastModuleMeta(
 		PrivateExportHash:    resp.PrivateExportHash,
 		ModuleAutomationHash: resp.ModuleAutomationHash,
 		AxiomDigest:          resp.AxiomDigest,
-		UpstreamAxiomDigests: workspace.BuildUpstreamAxiomDigests(pm.TransitiveDeps, resolved),
+		UpstreamAxiomDigests: upstreamAxiomDigests,
 		DetectedExclusive:    resp.DetectedExclusive,
 		Notices:              append([]string(nil), resp.Notices...),
 		Unstubbed:            !c.hasStubbed,
