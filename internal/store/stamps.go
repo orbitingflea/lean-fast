@@ -14,6 +14,13 @@ import (
 // conservative 999 host-parameter limit on every SQLite build.
 const fileStampLoadChunkSize = 500
 
+var fileStampFullChunkQuery = buildFileStampsChunkQuery(fileStampLoadChunkSize)
+
+func buildFileStampsChunkQuery(n int) string {
+	return `SELECT path, size_bytes, mtime_ns, ino, sha256, imports_json, updated_unix FROM file_stamps WHERE path IN (?` +
+		strings.Repeat(",?", n-1) + `)`
+}
+
 // FileStamp caches the content SHA-256 digest and decoded .olean imports (as a
 // JSON string) for a file keyed by path, verified by the caller against the
 // current stat tuple (SizeBytes, MtimeNS, Ino).
@@ -27,72 +34,104 @@ type FileStamp struct {
 	UpdatedUnix int64
 }
 
+// VisitFileStamps streams cached file_stamps rows matching paths inside a
+// single read-only SQLite snapshot transaction, invoking visit once per matched
+// row (duplicate paths spanning chunk boundaries may be visited more than once;
+// each visited FileStamp owns its SHA256 slice). Missing paths are skipped.
+// Safe on both read-write (Open) and read-only (OpenReadOnly) stores.
+func (s *Store) VisitFileStamps(ctx context.Context, paths []string, visit func(FileStamp)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if visit == nil {
+		return fmt.Errorf("%w: visit function must not be nil", ErrInvalidKey)
+	}
+	for _, p := range paths {
+		if err := validateKey(p); err != nil {
+			return err
+		}
+	}
+	if err := s.rlock(); err != nil {
+		return err
+	}
+	defer s.opMu.RUnlock()
+
+	if len(paths) == 0 {
+		return nil
+	}
+
+	tx, err := s.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	args := make([]any, min(len(paths), fileStampLoadChunkSize))
+	var fullStmt *sql.Stmt
+	if len(paths) >= 2*fileStampLoadChunkSize {
+		fullStmt, err = tx.PrepareContext(ctx, fileStampFullChunkQuery)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = fullStmt.Close() }()
+	}
+
+	for start := 0; start < len(paths); start += fileStampLoadChunkSize {
+		chunk := paths[start:min(start+fileStampLoadChunkSize, len(paths))]
+		for i, p := range chunk {
+			args[i] = p
+		}
+		var rows *sql.Rows
+		if fullStmt != nil && len(chunk) == fileStampLoadChunkSize {
+			rows, err = fullStmt.QueryContext(ctx, args...)
+		} else {
+			q := fileStampFullChunkQuery
+			if len(chunk) != fileStampLoadChunkSize {
+				q = buildFileStampsChunkQuery(len(chunk))
+			}
+			rows, err = tx.QueryContext(ctx, q, args[:len(chunk)]...)
+		}
+		if err != nil {
+			return err
+		}
+		err = visitFileStampRows(rows, visit)
+		closeErr := rows.Close()
+		if err != nil {
+			return err
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+	return nil
+}
+
 // LoadFileStamps returns cached file_stamps rows matching paths inside a single
 // read-only SQLite snapshot transaction. Missing paths are omitted from the
 // returned map. Safe on both read-write (Open) and read-only (OpenReadOnly)
 // stores.
 func (s *Store) LoadFileStamps(ctx context.Context, paths []string) (map[string]FileStamp, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	for _, p := range paths {
-		if err := validateKey(p); err != nil {
-			return nil, err
-		}
-	}
-	if err := s.rlock(); err != nil {
-		return nil, err
-	}
-	defer s.opMu.RUnlock()
-
 	out := make(map[string]FileStamp, len(paths))
-	if len(paths) == 0 {
-		return out, nil
-	}
-
-	tx, err := s.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
+	if err := s.VisitFileStamps(ctx, paths, func(st FileStamp) {
+		out[st.Path] = st
+	}); err != nil {
 		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	for start := 0; start < len(paths); start += fileStampLoadChunkSize {
-		chunk := paths[start:min(start+fileStampLoadChunkSize, len(paths))]
-		if err := loadFileStampsChunk(ctx, tx, chunk, out); err != nil {
-			return nil, err
-		}
 	}
 	return out, nil
 }
 
-func loadFileStampsChunk(ctx context.Context, tx *sql.Tx, chunk []string, out map[string]FileStamp) error {
-	args := make([]any, len(chunk))
-	for i, p := range chunk {
-		args[i] = p
-	}
-	q := `SELECT path, size_bytes, mtime_ns, ino, sha256, imports_json, updated_unix FROM file_stamps WHERE path IN (?` +
-		strings.Repeat(",?", len(chunk)-1) + `)`
-
-	rows, err := tx.QueryContext(ctx, q, args...)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = rows.Close() }()
-
-	return scanFileStampRows(rows, out)
-}
-
-func scanFileStampRows(rows *sql.Rows, out map[string]FileStamp) error {
+func visitFileStampRows(rows *sql.Rows, visit func(FileStamp)) error {
+	var st FileStamp
+	var rawIno int64
 	for rows.Next() {
-		var st FileStamp
-		var rawIno int64
+		st.SHA256 = nil
 		if err := rows.Scan(
 			&st.Path, &st.SizeBytes, &st.MtimeNS, &rawIno, &st.SHA256, &st.ImportsJSON, &st.UpdatedUnix,
 		); err != nil {
 			return err
 		}
 		st.Ino = uint64(rawIno)
-		out[st.Path] = st
+		visit(st)
 	}
 	return rows.Err()
 }
@@ -117,30 +156,45 @@ FROM file_stamps
 WHERE path >= ? AND path < ?
 `
 
-// LoadFileStampsByPrefix returns all cached file_stamps rows strictly under
+// VisitFileStampsByPrefix streams all cached file_stamps rows strictly under
 // dirPrefix using a primary-key range scan (path >= ? AND path < ?). Safe on
 // both read-write (Open) and read-only (OpenReadOnly) stores.
-func (s *Store) LoadFileStampsByPrefix(ctx context.Context, dirPrefix string) (map[string]FileStamp, error) {
+func (s *Store) VisitFileStampsByPrefix(ctx context.Context, dirPrefix string, visit func(FileStamp)) error {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return err
+	}
+	if visit == nil {
+		return fmt.Errorf("%w: visit function must not be nil", ErrInvalidKey)
 	}
 	if err := validateKey(dirPrefix); err != nil {
-		return nil, err
+		return err
 	}
 	if err := s.rlock(); err != nil {
-		return nil, err
+		return err
 	}
 	defer s.opMu.RUnlock()
 
 	lo, hi := dirPrefixBounds(dirPrefix)
 	rows, err := s.readDB.QueryContext(ctx, loadFileStampsByPrefixQuery, lo, hi)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	defer func() { _ = rows.Close() }()
+	err = visitFileStampRows(rows, visit)
+	closeErr := rows.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
+}
 
+// LoadFileStampsByPrefix returns all cached file_stamps rows strictly under
+// dirPrefix using a primary-key range scan (path >= ? AND path < ?). Safe on
+// both read-write (Open) and read-only (OpenReadOnly) stores.
+func (s *Store) LoadFileStampsByPrefix(ctx context.Context, dirPrefix string) (map[string]FileStamp, error) {
 	out := make(map[string]FileStamp)
-	if err := scanFileStampRows(rows, out); err != nil {
+	if err := s.VisitFileStampsByPrefix(ctx, dirPrefix, func(st FileStamp) {
+		out[st.Path] = st
+	}); err != nil {
 		return nil, err
 	}
 	return out, nil

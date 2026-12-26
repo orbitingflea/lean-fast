@@ -1016,3 +1016,143 @@ func TestUpdateFileStampAtomicAcrossHandles(t *testing.T) {
 		t.Fatalf("observed=%d final=%+v err=%v, want 800", observed, got[key], err)
 	}
 }
+
+func TestVisitFileStampsChunkReuseSnapshotAndIsolation(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	s1, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s1.Close() }()
+	s2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s2.Close() }()
+
+	// Seed 1,250 rows (2 full 500-path prepared chunks + 1 remainder chunk of 250).
+	const total = 1250
+	stamps := make([]FileStamp, total)
+	paths := make([]string, total)
+	for i := 0; i < total; i++ {
+		p := fmt.Sprintf("Mathlib/Stream%04d.olean", i)
+		sum := sha256.Sum256([]byte(fmt.Sprintf("stream-%d", i)))
+		stamps[i] = FileStamp{
+			Path:        p,
+			SizeBytes:   int64(i + 1),
+			MtimeNS:     int64(1000 + i),
+			Ino:         uint64(i + 1),
+			SHA256:      sum[:],
+			ImportsJSON: fmt.Sprintf(`["Mod%d"]`, i),
+		}
+		paths[i] = p
+	}
+	if err := s1.UpsertFileStamps(ctx, stamps); err != nil {
+		t.Fatalf("UpsertFileStamps: %v", err)
+	}
+
+	// Verify single read snapshot across chunks AND per-row SHA256 slice isolation.
+	visited := make(map[string]FileStamp, total)
+	updatedChunk2 := false
+	chunk2Target := paths[fileStampLoadChunkSize+10]
+	var savedSlices [][]byte
+	if err := s1.VisitFileStamps(ctx, paths, func(st FileStamp) {
+		if !updatedChunk2 {
+			updatedChunk2 = true
+			// Concurrently modify a row in chunk 2 via s2 after chunk 1 started reading.
+			if uerr := s2.UpsertFileStamps(ctx, []FileStamp{{
+				Path:        chunk2Target,
+				SizeBytes:   999999,
+				MtimeNS:     999999,
+				Ino:         999999,
+				SHA256:      bytes.Repeat([]byte{0xee}, sha256.Size),
+				ImportsJSON: `["Mutated"]`,
+			}}); uerr != nil {
+				t.Errorf("concurrent UpsertFileStamps: %v", uerr)
+			}
+		}
+		// Keep a reference and mutate a byte in the previous row's slice to ensure
+		// scanning the next row neither aliases nor shares backing storage.
+		if len(savedSlices) > 0 && len(savedSlices[len(savedSlices)-1]) > 0 {
+			savedSlices[len(savedSlices)-1][0] ^= 0xff
+		}
+		savedSlices = append(savedSlices, st.SHA256)
+		visited[st.Path] = FileStamp{
+			Path:        st.Path,
+			SizeBytes:   st.SizeBytes,
+			MtimeNS:     st.MtimeNS,
+			Ino:         st.Ino,
+			SHA256:      append([]byte(nil), st.SHA256...),
+			ImportsJSON: st.ImportsJSON,
+			UpdatedUnix: st.UpdatedUnix,
+		}
+	}); err != nil {
+		t.Fatalf("VisitFileStamps: %v", err)
+	}
+	if len(visited) != total {
+		t.Fatalf("visited %d rows, want %d", len(visited), total)
+	}
+	// Chunk 2 target must still reflect the original snapshot, not s2's concurrent update.
+	if got := visited[chunk2Target]; got.SizeBytes != int64(fileStampLoadChunkSize+11) || got.ImportsJSON != fmt.Sprintf(`["Mod%d"]`, fileStampLoadChunkSize+10) {
+		t.Fatalf("chunk 2 saw post-snapshot write: %+v", got)
+	}
+	// Verify every row's SHA256 matched its original digest cleanly.
+	for i, want := range stamps {
+		if !bytes.Equal(visited[want.Path].SHA256, want.SHA256) {
+			t.Fatalf("row %d SHA256 mismatch (possible slice aliasing)", i)
+		}
+	}
+
+	// Read-only store and prefix streaming.
+	ro, err := OpenReadOnly(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ro.Close() }()
+	roCount := 0
+	if err := ro.VisitFileStamps(ctx, paths[:10], func(FileStamp) { roCount++ }); err != nil || roCount != 10 {
+		t.Fatalf("ro.VisitFileStamps = (%d, %v), want (10, nil)", roCount, err)
+	}
+	pfxCount := 0
+	if err := ro.VisitFileStampsByPrefix(ctx, "Mathlib", func(FileStamp) { pfxCount++ }); err != nil || pfxCount != total {
+		t.Fatalf("ro.VisitFileStampsByPrefix = (%d, %v), want (%d, nil)", pfxCount, err, total)
+	}
+
+	// Validation & edge cases: empty paths, nil callback, invalid key, canceled ctx, closed store.
+	emptyCalled := 0
+	if err := s1.VisitFileStamps(ctx, nil, func(FileStamp) { emptyCalled++ }); err != nil || emptyCalled != 0 {
+		t.Fatalf("VisitFileStamps(nil) = (%d, %v), want (0, nil)", emptyCalled, err)
+	}
+	if err := s1.VisitFileStamps(ctx, paths[:1], nil); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("VisitFileStamps(nil visit) = %v, want ErrInvalidKey", err)
+	}
+	if err := s1.VisitFileStampsByPrefix(ctx, "Mathlib", nil); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("VisitFileStampsByPrefix(nil visit) = %v, want ErrInvalidKey", err)
+	}
+	if err := s1.VisitFileStamps(ctx, []string{"good", "bad\x00key"}, func(FileStamp) {}); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("VisitFileStamps(NUL key) = %v, want ErrInvalidKey", err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := s1.VisitFileStamps(canceled, paths[:1], func(FileStamp) {}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("VisitFileStamps(canceled) = %v, want context.Canceled", err)
+	}
+	if err := s1.VisitFileStampsByPrefix(canceled, "Mathlib", func(FileStamp) {}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("VisitFileStampsByPrefix(canceled) = %v, want context.Canceled", err)
+	}
+
+	sClosed, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sClosed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := sClosed.VisitFileStamps(ctx, nil, func(FileStamp) {}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("VisitFileStamps(closed) = %v, want ErrClosed", err)
+	}
+	if err := sClosed.VisitFileStampsByPrefix(ctx, "Mathlib", func(FileStamp) {}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("VisitFileStampsByPrefix(closed) = %v, want ErrClosed", err)
+	}
+}

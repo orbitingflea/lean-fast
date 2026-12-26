@@ -183,9 +183,55 @@ func parseCanonIntField(s, label string) (int64, string, bool) {
 	return v, rest[end:], true
 }
 
-// parseSimpleDigestStampJSON is a zero-allocation fast path for canonical
-// digest-only v:2 JSON emitted by encodeDigestStampJSON. Anything else (such
-// as olean imports, whitespace, or reordered keys) falls back to json.Unmarshal.
+func parseCanonImportsArray(s string) ([]string, string, bool) {
+	if len(s) == 0 {
+		return nil, "", false
+	}
+	if s[0] == ']' {
+		return []string{}, s[1:], true
+	}
+	if s[0] != '"' {
+		return nil, "", false
+	}
+	imports := make([]string, 0, strings.Count(s, ",")+1)
+	for {
+		if len(s) == 0 || s[0] != '"' {
+			return nil, "", false
+		}
+		s = s[1:]
+		end := -1
+		for i := 0; i < len(s); i++ {
+			b := s[i]
+			if b == '"' {
+				end = i
+				break
+			}
+			if b < 0x20 || b >= 0x7f || b == '\\' {
+				return nil, "", false
+			}
+		}
+		if end < 0 {
+			return nil, "", false
+		}
+		imports = append(imports, s[:end])
+		s = s[end+1:]
+		if len(s) == 0 {
+			return nil, "", false
+		}
+		if s[0] == ']' {
+			return imports, s[1:], true
+		}
+		if s[0] != ',' {
+			return nil, "", false
+		}
+		s = s[1:]
+	}
+}
+
+// parseSimpleDigestStampJSON is a reflection-free fast path for canonical v:2
+// JSON emitted by encodeDigestStampJSON (both digest-only rows and ASCII
+// has_olean rows). Escaped, non-ASCII, whitespace-formatted, or reordered JSON
+// falls back to json.Unmarshal.
 func parseSimpleDigestStampJSON(raw string) (digestStampPayload, bool) {
 	var p digestStampPayload
 	rest := raw
@@ -208,6 +254,22 @@ func parseSimpleDigestStampJSON(raw string) (digestStampPayload, bool) {
 	}
 	if p.CtimeNS, rest, ok = parseCanonIntField(rest, `,"ctime_ns":`); !ok || !validSubsecNsec(p.CtimeNS) {
 		return digestStampPayload{}, false
+	}
+	if tail, ok := strings.CutPrefix(rest, `,"has_olean":true`); ok {
+		p.HasOlean = true
+		rest = tail
+		if tail, ok := strings.CutPrefix(rest, `,"is_v2":true`); ok {
+			p.IsV2 = true
+			rest = tail
+		}
+		if tail, ok := strings.CutPrefix(rest, `,"imports":[`); ok {
+			imports, after, ok := parseCanonImportsArray(tail)
+			if !ok {
+				return digestStampPayload{}, false
+			}
+			p.Imports = imports
+			rest = after
+		}
 	}
 	if rest != "}" {
 		return digestStampPayload{}, false
@@ -313,6 +375,9 @@ func newPersistentStampCache(ctx context.Context, st *store.Store) *persistentSt
 }
 
 func (c *persistentStampCache) isCoveredLocked(cleanPath string) bool {
+	if _, ok := c.entries[cleanPath]; ok {
+		return true
+	}
 	if _, ok := c.loaded[cleanPath]; ok {
 		return true
 	}
@@ -333,13 +398,14 @@ func (c *persistentStampCache) isDirPrefetchedLocked(pfx string) bool {
 	return false
 }
 
-func (c *persistentStampCache) ingestRowLocked(row store.FileStamp) {
-	clean := filepath.Clean(row.Path)
-	if cur, exists := c.entries[clean]; exists && cur.dirty {
-		return
-	}
+type decodedStampRow struct {
+	path  string
+	entry cachedStampEntry
+}
+
+func decodeStampRow(row store.FileStamp, clean string) (cachedStampEntry, bool) {
 	if row.SizeBytes < 0 {
-		return
+		return cachedStampEntry{}, false
 	}
 	if meta, ok := decodeDigestStampJSON(row.ImportsJSON); ok {
 		stamp := fsutil.NewStrictFileStamp(
@@ -347,26 +413,55 @@ func (c *persistentStampCache) ingestRowLocked(row store.FileStamp) {
 			meta.MtimeSec, meta.MtimeNS, meta.CtimeSec, meta.CtimeNS,
 		)
 		if row.MtimeNS != stampMtimeUnixNano(stamp) {
-			return
+			return cachedStampEntry{}, false
 		}
 		entry := cachedStampEntry{
 			stamp:    stamp,
 			hasStamp: true,
 			hasOlean: meta.HasOlean,
 			isV2:     meta.IsV2,
-			imports:  slices.Clone(meta.Imports),
+			imports:  meta.Imports,
 		}
 		if len(row.SHA256) == sha256.Size {
 			copy(entry.digest[:], row.SHA256)
 			entry.hasDigest = true
 		}
-		c.entries[clean] = entry
+		return entry, true
+	}
+	if strings.HasSuffix(clean, ".lean") {
+		if _, ok := decodeLeanStampJSON(row.ImportsJSON); ok {
+			// Preserve v:1 .lean header rows so a digest call on a shared path cannot
+			// drop the cached Lean source header/import list.
+			return cachedStampEntry{isLeanV1: true}, true
+		}
+	}
+	return cachedStampEntry{}, false
+}
+
+func (c *persistentStampCache) growEntriesLocked(add int) {
+	if add <= 0 {
 		return
 	}
-	if _, ok := decodeLeanStampJSON(row.ImportsJSON); ok && strings.HasSuffix(clean, ".lean") {
-		// Preserve v:1 .lean header rows so a digest call on a shared path cannot
-		// drop the cached Lean source header/import list.
-		c.entries[clean] = cachedStampEntry{isLeanV1: true}
+	if len(c.entries) == 0 {
+		c.entries = make(map[string]cachedStampEntry, add)
+		return
+	}
+	if add > 32 && len(c.entries)*4 < add {
+		grown := make(map[string]cachedStampEntry, len(c.entries)+add)
+		for k, v := range c.entries {
+			grown[k] = v
+		}
+		c.entries = grown
+	}
+}
+
+func (c *persistentStampCache) commitDecodedLocked(decoded []decodedStampRow) {
+	c.growEntriesLocked(len(decoded))
+	for _, d := range decoded {
+		if cur, exists := c.entries[d.path]; exists && cur.dirty {
+			continue
+		}
+		c.entries[d.path] = d.entry
 	}
 }
 
@@ -387,8 +482,13 @@ func (c *persistentStampCache) PrefetchDir(dir string) {
 		return
 	}
 
-	rows, err := c.store.LoadFileStampsByPrefix(c.ctx, cleanDir)
-	if err != nil {
+	var decoded []decodedStampRow
+	if err := c.store.VisitFileStampsByPrefix(c.ctx, cleanDir, func(row store.FileStamp) {
+		clean := filepath.Clean(row.Path)
+		if entry, ok := decodeStampRow(row, clean); ok {
+			decoded = append(decoded, decodedStampRow{path: clean, entry: entry})
+		}
+	}); err != nil {
 		return
 	}
 
@@ -397,12 +497,7 @@ func (c *persistentStampCache) PrefetchDir(dir string) {
 	if !c.isDirPrefetchedLocked(pfx) {
 		c.prefetchedDirs = append(c.prefetchedDirs, pfx)
 	}
-	if len(c.entries) == 0 && len(rows) > 0 {
-		c.entries = make(map[string]cachedStampEntry, len(rows))
-	}
-	for _, row := range rows {
-		c.ingestRowLocked(row)
-	}
+	c.commitDecodedLocked(decoded)
 }
 
 // PrefetchPaths loads cached file_stamps rows for paths not already fetched in
@@ -413,38 +508,57 @@ func (c *persistentStampCache) PrefetchPaths(paths []string) {
 	}
 	c.mu.Lock()
 	var missing []string
-	seen := make(map[string]struct{}, len(paths))
-	for _, p := range paths {
-		if p == "" || strings.ContainsRune(p, 0) {
-			continue
+	if len(paths) == 1 {
+		if p := paths[0]; p != "" && !strings.ContainsRune(p, 0) {
+			clean := filepath.Clean(p)
+			if !c.isCoveredLocked(clean) {
+				missing = []string{clean}
+			}
 		}
-		clean := filepath.Clean(p)
-		if _, dup := seen[clean]; dup {
-			continue
+	} else {
+		seen := make(map[string]struct{}, len(paths))
+		missing = make([]string, 0, len(paths))
+		for _, p := range paths {
+			if p == "" || strings.ContainsRune(p, 0) {
+				continue
+			}
+			clean := filepath.Clean(p)
+			if _, dup := seen[clean]; dup {
+				continue
+			}
+			if c.isCoveredLocked(clean) {
+				continue
+			}
+			seen[clean] = struct{}{}
+			missing = append(missing, clean)
 		}
-		if c.isCoveredLocked(clean) {
-			continue
-		}
-		seen[clean] = struct{}{}
-		missing = append(missing, clean)
 	}
 	c.mu.Unlock()
 
 	if len(missing) == 0 {
 		return
 	}
-	rows, err := c.store.LoadFileStamps(c.ctx, missing)
-	if err != nil {
+	var decoded []decodedStampRow
+	if err := c.store.VisitFileStamps(c.ctx, missing, func(row store.FileStamp) {
+		if entry, ok := decodeStampRow(row, row.Path); ok {
+			if decoded == nil {
+				decoded = make([]decodedStampRow, 0, len(missing))
+			}
+			decoded = append(decoded, decodedStampRow{path: row.Path, entry: entry})
+		}
+	}); err != nil {
 		return
 	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, p := range missing {
-		c.loaded[p] = struct{}{}
-	}
-	for _, row := range rows {
-		c.ingestRowLocked(row)
+	c.commitDecodedLocked(decoded)
+	if len(decoded) < len(missing) {
+		for _, p := range missing {
+			if _, ok := c.entries[p]; !ok {
+				c.loaded[p] = struct{}{}
+			}
+		}
 	}
 }
 
