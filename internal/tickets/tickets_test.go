@@ -1594,3 +1594,59 @@ func TestOpenNoFollowRejectsFIFOAndClearsNonblock(t *testing.T) {
 		}
 	}
 }
+
+type cancelOnNthErr struct {
+	context.Context
+	cancel context.CancelFunc
+	n      int
+	calls  atomic.Int32
+}
+
+func (c *cancelOnNthErr) Err() error {
+	if int(c.calls.Add(1)) >= c.n {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestGateLockRespectsContextDeadlineAndNeverGrantsExpired(t *testing.T) {
+	clearLimitEnv(t)
+	dir := t.TempDir()
+	tdir := filepath.Join(dir, ticketsSubdir)
+	if err := os.MkdirAll(tdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gateFile, err := os.Create(filepath.Join(tdir, gateFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gateFile.Close()
+	if err := syscall.Flock(int(gateFile.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	unlock := time.AfterFunc(300*time.Millisecond, func() { _ = syscall.Flock(int(gateFile.Fd()), syscall.LOCK_UN) })
+	defer unlock.Stop()
+
+	start := time.Now()
+	l, waited, f := AcquireExclusive(ctx, dir, 200*time.Millisecond)
+	if l != nil {
+		_ = l.Release()
+	}
+	if l != nil || f == nil || f.Kind != abstract.ErrTimedOut || !f.Retryable || time.Since(start) >= 200*time.Millisecond {
+		t.Fatalf("got lease=%v waited=%s elapsed=%s failure=%+v, want retryable ErrTimedOut under 200ms", l, waited, time.Since(start), f)
+	}
+
+	_ = syscall.Flock(int(gateFile.Fd()), syscall.LOCK_UN)
+	cctx, ccancel := context.WithCancel(context.Background())
+	defer ccancel()
+	l2, _, f2 := AcquireExclusive(&cancelOnNthErr{Context: cctx, cancel: ccancel, n: 4}, dir, 200*time.Millisecond)
+	if l2 != nil {
+		_ = l2.Release()
+	}
+	if l2 != nil || f2 == nil || f2.Kind != abstract.ErrCanceled || len(listTicketNames(t, dir)) != 0 {
+		t.Fatalf("got lease=%v failure=%+v tickets=%v, want nil/ErrCanceled/empty", l2, f2, listTicketNames(t, dir))
+	}
+}

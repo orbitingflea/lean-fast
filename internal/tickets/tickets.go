@@ -352,22 +352,40 @@ func acquireLoop(ctx context.Context, cacheDir string, maxWait time.Duration, no
 	var wf *os.File
 	var wn, wp string
 	defer func() {
-		if wf != nil {
-			_ = releaseTicket(dir, wp, wf)
+		if wf == nil {
+			return
 		}
+		if ctx.Err() != nil {
+			if gate, busy, err := openAndLockGate(dir, modeRW, true); err == nil && !busy && gate != nil {
+				defer gate.Close()
+			}
+			_ = removeHeld(wp, wf)
+			return
+		}
+		_ = releaseTicket(dir, wp, wf)
 	}()
+	clearWait := func() {
+		if wf != nil {
+			_ = removeHeld(wp, wf)
+			wf = nil
+		}
+	}
 	step := func() (*Lease, *abstract.Failure, bool) {
-		gate, err := lockGate(dir, modeRWCreate)
+		gate, err := lockGateCtx(ctx, dir, modeRWCreate)
 		if err != nil {
+			if f := failCtx(ctx); f != nil {
+				return nil, f, false
+			}
 			return nil, failErr(err), false
 		}
 		defer gate.Close()
+		if f := failCtx(ctx); f != nil {
+			clearWait()
+			return nil, f, false
+		}
 		if preCheck != nil {
 			if f := preCheck(); f != nil {
-				if wf != nil {
-					_ = removeHeld(wp, wf)
-					wf = nil
-				}
+				clearWait()
 				return nil, f, false
 			}
 		}
@@ -375,22 +393,20 @@ func acquireLoop(ctx context.Context, cacheDir string, maxWait time.Duration, no
 		if err != nil {
 			return nil, failErr(err), false
 		}
+		if f := failCtx(ctx); f != nil {
+			clearWait()
+			return nil, f, false
+		}
 		if canGrant(st, ticketID(wn, waitKind)) {
 			lf, _, lp, err := createTicket(dir, grantKind, claim)
 			if err != nil {
 				return nil, failErr(err), false
 			}
-			if wf != nil {
-				_ = removeHeld(wp, wf)
-				wf = nil
-			}
+			clearWait()
 			return &Lease{ticketsDir: dir, path: lp, file: lf, claimMiB: claim}, nil, false
 		}
 		if noWait || (maxWait > 0 && !time.Now().Before(deadline)) {
-			if wf != nil {
-				_ = removeHeld(wp, wf)
-				wf = nil
-			}
+			clearWait()
 			if noWait {
 				return nil, fail(abstract.ErrQueueTimedOut, true, "tickets: queue wait budget exhausted"), false
 			}
@@ -412,7 +428,7 @@ func acquireLoop(ctx context.Context, cacheDir string, maxWait time.Duration, no
 		}
 		lease, failure, retry := step()
 		if !retry {
-			if attempt == 0 && (failure == nil || failure.Kind != abstract.ErrQueueTimedOut) {
+			if attempt == 0 && (failure == nil || (failure.Kind != abstract.ErrQueueTimedOut && failure.Kind != abstract.ErrTimedOut && failure.Kind != abstract.ErrCanceled)) {
 				return lease, 0, failure
 			}
 			return lease, max(time.Since(start), 0), failure
@@ -563,22 +579,64 @@ func createTicket(dir, kind string, claim abstract.MiB) (*os.File, string, strin
 }
 
 func lockGate(dir string, mode openMode) (*os.File, error) {
+	return lockGateCtx(context.Background(), dir, mode)
+}
+
+func openAndLockGate(dir string, mode openMode, nonBlock bool) (*os.File, bool, error) {
 	path := filepath.Join(dir, gateFileName)
 	for range 8 {
 		f, err := openNoFollow(path, mode)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		if _, err := flockOp(f, mode != modeRO, false); err != nil {
+		busy, err := flockOp(f, mode != modeRO, nonBlock)
+		if err != nil {
 			_ = f.Close()
-			return nil, err
+			return nil, false, err
+		}
+		if busy {
+			_ = f.Close()
+			return nil, true, nil
 		}
 		if samePathFile(path, f) {
-			return f, nil
+			return f, false, nil
 		}
 		_ = f.Close()
 	}
-	return nil, errors.New("tickets: gate lock path changed concurrently")
+	return nil, false, errors.New("tickets: gate lock path changed concurrently")
+}
+
+func lockGateCtx(ctx context.Context, dir string, mode openMode) (*os.File, error) {
+	if ctx == nil || ctx.Done() == nil {
+		f, _, err := openAndLockGate(dir, mode, false)
+		return f, err
+	}
+	wait := time.Millisecond
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		f, busy, err := openAndLockGate(dir, mode, true)
+		if err != nil || !busy {
+			return f, err
+		}
+		waitFor := wait
+		if d, ok := ctx.Deadline(); ok {
+			if rem := time.Until(d); rem > 0 && rem < waitFor {
+				waitFor = rem
+			}
+		}
+		t := time.NewTimer(waitFor)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, ctx.Err()
+		case <-t.C:
+		}
+		if wait < pollInterval {
+			wait = min(wait*2, pollInterval)
+		}
+	}
 }
 
 func releaseTicket(dir, path string, f *os.File) error {

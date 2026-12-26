@@ -296,7 +296,7 @@ func (c *Client) WrapUncappedScope(unit, bin string, args, env []string) (string
 		for _, kv := range c.busEnv {
 			k, _, _ := strings.Cut(kv, "=")
 			if v, ok := lookupEnv(env, k); !ok || v == "" {
-				runEnv = append(runEnv, kv)
+				runEnv = setEnv(runEnv, k, kv)
 				out = append(out, "-E", k+"=")
 			}
 		}
@@ -416,6 +416,26 @@ func lookupEnv(env []string, key string) (string, bool) {
 		}
 	}
 	return val, found
+}
+
+func setEnv(env []string, key, kv string) []string {
+	prefix := key + "="
+	out := env[:0]
+	replaced := false
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			if !replaced {
+				out = append(out, kv)
+				replaced = true
+			}
+			continue
+		}
+		out = append(out, entry)
+	}
+	if !replaced {
+		out = append(out, kv)
+	}
+	return out
 }
 
 var expandEnvCache sync.Map // systemd-run path -> bool
