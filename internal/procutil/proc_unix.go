@@ -45,24 +45,3 @@ func KillGroup(p *os.Process) error {
 	}
 	return nil
 }
-
-// WaitAndSweep waits for cmd to exit and sweeps any leftover process-group
-// descendants via kill(-pgid, SIGKILL). Non-Linux Unix targets lack portable
-// waitid(WNOWAIT) without stop quirks, so the group sweep runs immediately
-// after cmd.Wait returns.
-func WaitAndSweep(cmd *exec.Cmd, _ int, pgid int, beforeReap func()) error {
-	if cmd == nil {
-		return nil
-	}
-	err := cmd.Wait()
-	if pgid > 0 && pgid != syscall.Getpgrp() {
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
-	}
-	if beforeReap != nil {
-		beforeReap()
-	}
-	if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success() {
-		return nil
-	}
-	return err
-}
