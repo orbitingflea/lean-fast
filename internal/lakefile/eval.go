@@ -17,11 +17,6 @@ import (
 	"github.com/orbitingflea/lean-fast/internal/toolchain"
 )
 
-type evalOptJSON struct {
-	Name  string `json:"name"`
-	Value any    `json:"value"`
-}
-
 type evalResultJSON struct {
 	PkgName              string        `json:"pkg_name"`
 	SrcDir               string        `json:"src_dir"`
@@ -31,26 +26,25 @@ type evalResultJSON struct {
 	AllowNonModules      bool          `json:"allow_non_modules"`
 	PkgWeakArgs          []string      `json:"pkg_weak_args"`
 	PkgMoreArgs          []string      `json:"pkg_more_args"`
-	PkgLeanOptions       []evalOptJSON `json:"pkg_lean_options"`
+	PkgLeanOptions       []LeanOption  `json:"pkg_lean_options"`
 	Requires             []string      `json:"requires"`
-	ExternLibs           []string      `json:"extern_libs"`
 	DefaultTargets       []string      `json:"default_targets"`
 	Libs                 []evalLibJSON `json:"libs"`
 	Exes                 []evalLibJSON `json:"exes"`
 }
 
 type evalLibJSON struct {
-	Name                 string        `json:"name"`
-	SrcDir               string        `json:"src_dir"`
-	Roots                []string      `json:"roots"`
-	Globs                []string      `json:"globs"`
-	BuildType            string        `json:"build_type"`
-	PrecompileModules    bool          `json:"precompile_modules"`
-	RequiresModuleSystem bool          `json:"requires_module_system"`
-	AllowNonModules      bool          `json:"allow_non_modules"`
-	WeakArgs             []string      `json:"weak_args"`
-	MoreArgs             []string      `json:"more_args"`
-	LeanOptions          []evalOptJSON `json:"lean_options"`
+	Name                 string       `json:"name"`
+	SrcDir               string       `json:"src_dir"`
+	Roots                []string     `json:"roots"`
+	Globs                []string     `json:"globs"`
+	BuildType            string       `json:"build_type"`
+	PrecompileModules    bool         `json:"precompile_modules"`
+	RequiresModuleSystem bool         `json:"requires_module_system"`
+	AllowNonModules      bool         `json:"allow_non_modules"`
+	WeakArgs             []string     `json:"weak_args"`
+	MoreArgs             []string     `json:"more_args"`
+	LeanOptions          []LeanOption `json:"lean_options"`
 }
 
 const lakeEvalScript = `
@@ -110,7 +104,6 @@ private def lfGlobStr : Glob → String
     ("pkg_more_args", toJson r.config.moreLeanArgs),
     ("pkg_lean_options", lfOptsJson r.config.leanOptions),
     ("requires", toJson <| r.depConfigs.map (·.name.toString)),
-    ("extern_libs", toJson <| r.externLibs.map (·.name.toString)),
     ("default_targets", toJson <| r.defaultTargets.map (·.toString)),
     ("libs", Json.arr <| r.leanLibs.map fun l => Json.mkObj [
       ("name", Json.str l.name.toString),
@@ -275,7 +268,6 @@ func buildConfigFromEval(projRoot string, evalRes evalResultJSON) (Config, error
 		RequiresModuleSystem: evalRes.RequiresModuleSystem,
 		AllowNonModules:      evalRes.AllowNonModules,
 		Requires:             cleanTargetNames(evalRes.Requires),
-		ExternLibs:           cleanTargetNames(evalRes.ExternLibs),
 		DefaultTargets:       cleanTargetNames(evalRes.DefaultTargets),
 	}
 	pkgWeak, err := extractLeanArgs(evalRes.PkgWeakArgs, "package.weakLeanArgs")
@@ -337,7 +329,7 @@ func appendEvalTargets(out *Config, targets []evalLibJSON, isExe bool) error {
 		}
 		spec := LibTargetSpec{
 			Name:                 t.Name,
-			RelSrcDir:            strings.TrimSpace(t.SrcDir),
+			SrcDir:               strings.TrimSpace(t.SrcDir),
 			Roots:                roots,
 			WeakArgOpts:          wRes.Opts,
 			MoreArgOpts:          mRes.Opts,
@@ -358,13 +350,13 @@ func appendEvalTargets(out *Config, targets []evalLibJSON, isExe bool) error {
 	return nil
 }
 
-func decodeEvalLeanOpts(raw []evalOptJSON) ([]LeanOption, error) {
+func decodeEvalLeanOpts(raw []LeanOption) ([]LeanOption, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
 	out := make([]LeanOption, 0, len(raw))
 	for _, r := range raw {
-		norm, err := normalizeLeanOption(LeanOption{Name: r.Name, Value: r.Value})
+		norm, err := normalizeLeanOption(r)
 		if err != nil {
 			return nil, err
 		}

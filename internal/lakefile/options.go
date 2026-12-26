@@ -103,36 +103,33 @@ func FoldLeanOptions(layers ...[]LeanOption) []LeanOption {
 	return out
 }
 
-// encodeLeanOptionTyped returns the normalized name, type tag (`b`/`i`/`s`), and payload bytes.
-func encodeLeanOptionTyped(opt LeanOption) (string, byte, []byte, error) {
-	norm, err := normalizeLeanOption(opt)
-	if err != nil {
-		return "", 0, nil, err
-	}
-	switch v := norm.Value.(type) {
-	case bool:
-		if v {
-			return norm.Name, 'b', []byte{1}, nil
-		}
-		return norm.Name, 'b', []byte{0}, nil
-	case int64:
-		var buf [8]byte
-		binary.BigEndian.PutUint64(buf[:], uint64(v))
-		return norm.Name, 'i', buf[:], nil
-	case string:
-		return norm.Name, 's', []byte(v), nil
-	default:
-		return "", 0, nil, fmt.Errorf("lean option %q normalized to unexpected %T", norm.Name, norm.Value)
-	}
-}
-
-// writeLeanOptionHash writes a type-tagged canonical representation of opt to w.
 func writeLeanOptionHash(w io.Writer, opt LeanOption) error {
-	name, tag, valBytes, err := encodeLeanOptionTyped(opt)
+	norm, err := normalizeLeanOption(opt)
 	if err != nil {
 		return err
 	}
-	fsutil.WriteFramed(w, []byte(name))
+	var tag byte
+	var valBytes []byte
+	switch v := norm.Value.(type) {
+	case bool:
+		tag = 'b'
+		if v {
+			valBytes = []byte{1}
+		} else {
+			valBytes = []byte{0}
+		}
+	case int64:
+		tag = 'i'
+		var buf [8]byte
+		binary.BigEndian.PutUint64(buf[:], uint64(v))
+		valBytes = buf[:]
+	case string:
+		tag = 's'
+		valBytes = []byte(v)
+	default:
+		return fmt.Errorf("lean option %q normalized to unexpected %T", norm.Name, norm.Value)
+	}
+	fsutil.WriteFramed(w, []byte(norm.Name))
 	fsutil.WriteFramed(w, []byte{tag})
 	fsutil.WriteFramed(w, valBytes)
 	return nil
@@ -477,12 +474,7 @@ func FinalizeConfig(cfg *Config, projRoot string) {
 	}
 	for i := range cfg.Libs {
 		l := &cfg.Libs[i]
-		l.SrcDir = ResolveSubPath(baseSrc, strings.TrimSpace(l.RelSrcDir))
-		if rel, err := filepath.Rel(projRoot, l.SrcDir); err == nil {
-			l.RelSrcDir = filepath.ToSlash(rel)
-		} else {
-			l.RelSrcDir = "."
-		}
+		l.SrcDir = ResolveSubPath(baseSrc, strings.TrimSpace(l.SrcDir))
 		l.PrecompileModules = cfg.PrecompileModules || l.PrecompileModules
 		l.RequiresModuleSystem = cfg.RequiresModuleSystem || l.RequiresModuleSystem
 		l.AllowNonModules = cfg.AllowNonModules || l.AllowNonModules

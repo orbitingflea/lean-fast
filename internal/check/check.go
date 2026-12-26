@@ -617,7 +617,6 @@ func (r *checkRun) planWave(ctx context.Context, wave int, targets []string) (*w
 		All:               r.req.CheckAll && wave == 0,
 		Stdin:             stdinOv,
 		DonorOverride:     r.vin.canonSharedDeps,
-		DenySorry:         r.req.DenySorry,
 		NoCache:           r.req.BypassCache,
 		RequireUnstubbed:  r.vin.exportOleanDir != "",
 		ClientEnv:         r.clientEnv,
@@ -1199,12 +1198,12 @@ func (m *moduleJob) matchCAS(ctx context.Context, allowPreResolved bool) (art wo
 			if a, hit := workspace.MatchCASArtifactWithKey(m.w.cacheDir, m.casKey, checkPM, m.resolved); hit {
 				art, matchedKey, ok = a, m.casKey, true
 			} else {
-				art, matchedKey, ok = workspace.MatchCASArtifactAndKey(
-					m.w.cacheDir, m.layout.Toolchain.Digest, m.setupSpec.PackageName, checkPM, m.resolved,
+				art, matchedKey, ok = workspace.MatchCASArtifact(
+					m.w.cacheDir, m.layout.Toolchain.Digest, m.setupSpec.PackageName, checkPM, m.resolved, "",
 				)
 			}
 		} else {
-			art, matchedKey, ok = workspace.MatchCASArtifactWithExactKey(
+			art, matchedKey, ok = workspace.MatchCASArtifact(
 				m.w.cacheDir, m.layout.Toolchain.Digest, m.setupSpec.PackageName, *m.pm, m.resolved, m.casKey,
 			)
 		}

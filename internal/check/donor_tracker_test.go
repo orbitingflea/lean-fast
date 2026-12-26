@@ -689,7 +689,7 @@ func TestMatchCASArtifactWithKeyMatchesMatchCASArtifact(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	art1, ok1 := workspace.MatchCASArtifact(cacheDir, tcDigest, "demo", pm, nil)
+	art1, _, ok1 := workspace.MatchCASArtifact(cacheDir, tcDigest, "demo", pm, nil, "")
 	art2, ok2 := workspace.MatchCASArtifactWithKey(cacheDir, key, pm, nil)
 	if !ok1 || !ok2 || !reflect.DeepEqual(art1, art2) {
 		t.Fatalf("MatchCASArtifactWithKey mismatch: ok1=%v ok2=%v art1=%+v art2=%+v", ok1, ok2, art1, art2)

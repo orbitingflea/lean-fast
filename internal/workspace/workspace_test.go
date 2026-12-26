@@ -368,11 +368,11 @@ root = "MkAll"
 			t.Fatalf("MainLib roots = %#v", layout.Libs[0].Roots)
 		}
 
-		turingOpts := layout.semanticOptsForFile(filepath.Join(layout.ProjectRoot, "Turing", "Machine.lean"))
+		turingOpts := layout.SetupSpecForFile(filepath.Join(layout.ProjectRoot, "Turing", "Machine.lean")).SemanticOpts
 		if !reflect.DeepEqual(turingOpts, wantBaseOpts) {
 			t.Fatalf("Turing file opts = %#v", turingOpts)
 		}
-		testOpts := layout.semanticOptsForFile(filepath.Join(layout.ProjectRoot, "DemoTests", "Unit.lean"))
+		testOpts := layout.SetupSpecForFile(filepath.Join(layout.ProjectRoot, "DemoTests", "Unit.lean")).SemanticOpts
 		wantTestOpts := []LeanOption{
 			{Name: "weak.linter.mathlibStandardSet", Value: true},
 			{Name: "weak.linter.style.header", Value: false},
@@ -385,7 +385,7 @@ root = "MkAll"
 		if !reflect.DeepEqual(testOpts, wantTestOpts) {
 			t.Fatalf("DemoTests opts = %#v, want %#v", testOpts, wantTestOpts)
 		}
-		extraOpts := layout.semanticOptsForFile(filepath.Join(layout.ProjectRoot, "extra", "Extra", "Core.lean"))
+		extraOpts := layout.SetupSpecForFile(filepath.Join(layout.ProjectRoot, "extra", "Extra", "Core.lean")).SemanticOpts
 		wantExtraOpts := []LeanOption{
 			{Name: "weak.linter.mathlibStandardSet", Value: true},
 			{Name: "autoImplicit", Value: false},
@@ -708,7 +708,7 @@ root = "Helper"
 			t.Fatalf("expected unmodified Synth.Base classified as PlanLinkDonor with empty PreResolvedCASKey, got %+v", baseNode)
 		}
 		for _, pm := range dirtyPlan.Levels[1] {
-			if pm.InitialPlan != PlanElaborate || !pm.IsTarget || pm.IsVolatile || pm.EmitOleanBase == "" {
+			if pm.InitialPlan != PlanElaborate || !pm.IsTarget || pm.IsVolatile {
 				t.Fatalf("unexpected level-1 dirty target state: %+v", pm)
 			}
 		}
@@ -728,7 +728,7 @@ root = "Helper"
 			t.Fatalf("expected 2 levels for stdin buffer, got %d", len(stdinPlan.Levels))
 		}
 		ephem := stdinPlan.Levels[1][0]
-		if !ephem.IsVolatile || ephem.EmitOleanBase != "" || ephem.InitialPlan != PlanElaborate || ephem.Module != "Synth.EphemeralBuf" {
+		if !ephem.IsVolatile || ephem.InitialPlan != PlanElaborate || ephem.Module != "Synth.EphemeralBuf" {
 			t.Fatalf("StdinOverlay invariants violated: %+v", ephem)
 		}
 		if stdinPlan.Levels[0][0].IsVolatile || stdinPlan.Levels[0][0].InitialPlan != PlanLinkDonor {
@@ -1246,7 +1246,6 @@ func TestFastModuleMetaV3WarningsSorrySkipAndRelocation(t *testing.T) {
 	planB, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{
 		WorktreeDir: wtB,
 		Targets:     []string{"Reloc.WarnSorry"},
-		DenySorry:   true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1316,7 +1315,7 @@ leanOptions = { weak.linter.unusedVariables = false }
 	}
 }
 
-func TestDefaultTargetsExeOrphansAndSpecificLibGlobs(t *testing.T) {
+func TestWorkspaceAllEnumerationSpecificLibGlobsAndDedup(t *testing.T) {
 	tcID := mockTestToolchain(t)
 	ctx := context.Background()
 	cacheRoot := t.TempDir()
@@ -1329,6 +1328,7 @@ defaultTargets = ["Foo", "FooTests", "app"]
 [[lean_lib]]
 name = "Foo"
 roots = ["Foo"]
+globs = ["Foo.*"]
 leanOptions = { linter.missingDocs = true }
 
 [[lean_lib]]
@@ -1352,27 +1352,22 @@ root = "Main"
 	mustWriteFile(t, filepath.Join(wt, "Archive.lean"), "def old : Nat := 3\n")
 	mustWriteFile(t, filepath.Join(wt, "Main.lean"), "def main : IO Unit := pure ()\n")
 
-	planDef, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{WorktreeDir: wt, DefaultTargetsOnly: true})
+	planAll, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{WorktreeDir: wt, All: true})
 	if err != nil {
-		t.Fatalf("PlanCheck DefaultTargetsOnly: %v", err)
+		t.Fatalf("PlanCheck All: %v", err)
 	}
-	seenDef := map[string]PlannedModule{}
-	for _, lvl := range planDef.Levels {
+	seenAll := map[string]PlannedModule{}
+	for _, lvl := range planAll.Levels {
 		for _, pm := range lvl {
-			seenDef[pm.Module] = pm
+			seenAll[pm.Module] = pm
 		}
 	}
-	for _, must := range []string{"Foo", "Foo.Used", "Foo.Tests.Basic", "Main"} {
-		if _, ok := seenDef[must]; !ok {
-			t.Fatalf("expected %s in DefaultTargetsOnly plan, got %v", must, seenDef)
+	for _, mustAll := range []string{"Foo", "Foo.Used", "Foo.Orphan", "Foo.Tests.Basic", "Archive", "Main"} {
+		if _, ok := seenAll[mustAll]; !ok {
+			t.Fatalf("expected %s in All plan covering every workspace module, got %v", mustAll, seenAll)
 		}
 	}
-	for _, mustSkip := range []string{"Foo.Orphan", "Archive"} {
-		if _, bad := seenDef[mustSkip]; bad {
-			t.Fatalf("must not include %s in DefaultTargetsOnly plan", mustSkip)
-		}
-	}
-	testMod := seenDef["Foo.Tests.Basic"]
+	testMod := seenAll["Foo.Tests.Basic"]
 	foundMissingDocsFalse := false
 	for _, o := range testMod.SemanticOpts {
 		if o.Name == "linter.missingDocs" {
@@ -1386,28 +1381,12 @@ root = "Main"
 		t.Fatalf("Foo.Tests.Basic missing linter.missingDocs=false from FooTests: %v", testMod.SemanticOpts)
 	}
 
-	planAll, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{WorktreeDir: wt, All: true})
+	files, err := EnumerateWorkspaceLeanFiles(planAll.Layout, wt, false)
 	if err != nil {
-		t.Fatalf("PlanCheck All: %v", err)
+		t.Fatalf("EnumerateWorkspaceLeanFiles: %v", err)
 	}
-	seenAll := map[string]bool{}
-	for _, lvl := range planAll.Levels {
-		for _, pm := range lvl {
-			seenAll[pm.Module] = true
-		}
-	}
-	for _, mustAll := range []string{"Foo", "Foo.Used", "Foo.Orphan", "Foo.Tests.Basic", "Archive", "Main"} {
-		if !seenAll[mustAll] {
-			t.Fatalf("expected %s in All plan covering every workspace module, got %v", mustAll, seenAll)
-		}
-	}
-
-	wtBadDef := t.TempDir()
-	mustWriteFile(t, filepath.Join(wtBadDef, "lean-toolchain"), tcID+"\n")
-	mustWriteFile(t, filepath.Join(wtBadDef, "lakefile.toml"), "name = \"baddef\"\ndefaultTargets = [\"DoesNotExist\"]\n[[lean_lib]]\nname = \"RealLib\"\n")
-	mustWriteFile(t, filepath.Join(wtBadDef, "RealLib.lean"), "def ok : Nat := 1\n")
-	if _, badErr := PlanCheck(ctx, cacheRoot, CheckPlanInput{WorktreeDir: wtBadDef, DefaultTargetsOnly: true}); badErr == nil {
-		t.Fatal("expected unmatched defaultTargets to fail loudly rather than checking zero modules")
+	if len(files) != 6 {
+		t.Fatalf("EnumerateWorkspaceLeanFiles returned %d files (expected 6 unique files without duplicates): %v", len(files), files)
 	}
 }
 
@@ -1468,28 +1447,6 @@ func TestMalformedHeaderRootHashDonorTraceAndExternalSrcDirReloc(t *testing.T) {
 	mustWriteFile(t, donorBase+".private", "header...sorryAx...tail")
 	if !oleanPartsMentionSorryAx([]string{donorBase, donorBase + ".private"}) {
 		t.Fatalf("expected sorryAx bytes in .private to be flagged")
-	}
-}
-
-func TestDirtyLakefileTriggersPlanCheck(t *testing.T) {
-	repo := t.TempDir()
-	mustWriteFile(t, filepath.Join(repo, "lean-toolchain"), mockTestToolchain(t)+"\n")
-	mustWriteFile(t, filepath.Join(repo, "lakefile.lean"), "import Lake\nopen Lake DSL\npackage \"lf\"\nlean_lib \"Lf\"\n")
-	mustWriteFile(t, filepath.Join(repo, "Lf.lean"), "def x : Nat := 1\n")
-	runGit(t, repo, "init")
-	runGit(t, repo, "add", "-A")
-	runGit(t, repo, "commit", "-m", "init")
-
-	mustWriteFile(t, filepath.Join(repo, "lakefile.lean"), "import Lake\nopen Lake DSL\npackage \"lf\"\n@[default_target] lean_lib \"Lf\"\n")
-	plan, err := PlanCheck(context.Background(), t.TempDir(), CheckPlanInput{
-		WorktreeDir:                  repo,
-		IncludeConfigAndAssetChanges: true,
-	})
-	if err != nil {
-		t.Fatalf("PlanCheck after lakefile.lean edit: %v", err)
-	}
-	if len(plan.Levels) != 1 || len(plan.Levels[0]) != 1 || plan.Levels[0][0].Module != "Lf" || !plan.Levels[0][0].IsTarget {
-		t.Fatalf("expected dirty lakefile.lean to promote Lf target, got %+v", plan.Levels)
 	}
 }
 

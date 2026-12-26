@@ -15,7 +15,6 @@ import (
 	"github.com/orbitingflea/lean-fast/internal/toolchain"
 )
 
-// Type aliases re-exporting lower-layer value types used throughout workspace planning.
 type (
 	Hash256           = fsutil.Hash256
 	Toolchain         = toolchain.Toolchain
@@ -67,8 +66,6 @@ func WorktreeKey(canonWT string) string {
 	return fsutil.Hash256(sum).Hex()
 }
 
-// overlayPaths returns the per-worktree scratch directory under `<cacheDir>/worktrees/<key>`,
-// its lib dir, and the canonicalized worktree directory.
 func overlayPaths(cacheRoot, worktreeDir string) (OverlayDir, OverlayLibDir, string, error) {
 	resolvedCache, err := fsutil.ResolveCacheDir(cacheRoot)
 	if err != nil {
@@ -78,8 +75,7 @@ func overlayPaths(cacheRoot, worktreeDir string) (OverlayDir, OverlayLibDir, str
 	if err != nil {
 		return "", "", "", err
 	}
-	key := WorktreeKey(canonWT)
-	ovRoot := OverlayDir(filepath.Join(resolvedCache, "worktrees", key))
+	ovRoot := OverlayDir(filepath.Join(resolvedCache, "worktrees", WorktreeKey(canonWT)))
 	return ovRoot, ovRoot.LibDir(), canonWT, nil
 }
 
@@ -93,7 +89,6 @@ type ProjectLayout struct {
 	PrecompileModules    bool
 	RequiresModuleSystem bool
 	AllowNonModules      bool
-	ExternLibs           []string
 	PkgDynlibs           []string
 	PkgPlugins           []string
 	DefaultTargets       []string
@@ -107,7 +102,6 @@ type ProjectLayout struct {
 	MaxInstanceMB        int64
 	CacheRoot            string
 	OverlayRoot          OverlayDir
-	OverlayLib           OverlayLibDir
 	DonorOverlayLib      OverlayLibDir
 	PackageSearchDirs    []ReadOnlySearchDir
 	DonorLocalBuildDir   ReadOnlySearchDir
@@ -115,7 +109,6 @@ type ProjectLayout struct {
 	ExternalEnvDigest    Hash256
 }
 
-// discoverOptions configures project discovery.
 type discoverOptions struct {
 	ClientEnv      map[string]string
 	EvalHooks      *lakefile.EvalHooks
@@ -124,7 +117,7 @@ type discoverOptions struct {
 	ReuseToolchain *Toolchain
 }
 
-// ModuleSetupSpec contains the per-module Lean options, target flags, and native plugin/dynlib dependencies.
+// ModuleSetupSpec contains the per-module Lean options and native plugin/dynlib dependencies.
 type ModuleSetupSpec struct {
 	PackageName  string       `json:"package_name,omitempty"`
 	SemanticOpts []LeanOption `json:"semantic_opts,omitempty"`
@@ -132,13 +125,10 @@ type ModuleSetupSpec struct {
 	Plugins      []string     `json:"plugins,omitempty"`
 }
 
-// discoverProject discovers a project workspace using default fail-closed options.
 func discoverProject(ctx context.Context, cacheRoot, worktreeOrFile, donorOverride string) (*ProjectLayout, error) {
 	return discoverProjectWithOptions(ctx, cacheRoot, worktreeOrFile, donorOverride, discoverOptions{})
 }
 
-// discoverProjectWithOptions resolves project root, Lake configuration, toolchain, donor packages,
-// and external dependency digest for a worktree or standalone file.
 func discoverProjectWithOptions(ctx context.Context, cacheRoot, worktreeOrFile, donorOverride string, opts discoverOptions) (*ProjectLayout, error) {
 	resolvedCache, err := fsutil.ResolveCacheDir(cacheRoot)
 	if err != nil {
@@ -169,7 +159,7 @@ func discoverProjectWithOptions(ctx context.Context, cacheRoot, worktreeOrFile, 
 	if wtKeyDir == "" {
 		wtKeyDir = searchDir
 	}
-	ovRoot, ovLib, canonicalWT, err := overlayPaths(resolvedCache, wtKeyDir)
+	ovRoot, _, canonicalWT, err := overlayPaths(resolvedCache, wtKeyDir)
 	if err != nil {
 		return nil, err
 	}
@@ -279,7 +269,6 @@ func discoverProjectWithOptions(ctx context.Context, cacheRoot, worktreeOrFile, 
 		PrecompileModules:    cfg.PrecompileModules,
 		RequiresModuleSystem: cfg.RequiresModuleSystem,
 		AllowNonModules:      cfg.AllowNonModules,
-		ExternLibs:           cfg.ExternLibs,
 		PkgDynlibs:           cfg.PkgDynlibs,
 		PkgPlugins:           cfg.PkgPlugins,
 		DefaultTargets:       cfg.DefaultTargets,
@@ -293,7 +282,6 @@ func discoverProjectWithOptions(ctx context.Context, cacheRoot, worktreeOrFile, 
 		MaxInstanceMB:        projCfg.MaxInstanceMB,
 		CacheRoot:            resolvedCache,
 		OverlayRoot:          ovRoot,
-		OverlayLib:           ovLib,
 		DonorOverlayLib:      donorOverlayLib,
 		PackageSearchDirs:    pkgDirs,
 		DonorLocalBuildDir:   donorLocalBuild,
@@ -302,9 +290,9 @@ func discoverProjectWithOptions(ctx context.Context, cacheRoot, worktreeOrFile, 
 	}, nil
 }
 
-// SetupSpecForFile resolves effective Lean options, target flags, dynlibs, and plugins for absFile.
+// SetupSpecForFile resolves effective Lean options, dynlibs, and plugins for absFile.
 func (p *ProjectLayout) SetupSpecForFile(absFile string) ModuleSetupSpec {
-	lib, _ := selectBestMatchingLib(filepath.Clean(absFile), p.Libs)
+	lib, _, _ := selectBestMatchingLib(filepath.Clean(absFile), p.Libs)
 	bt := lakefile.EffectiveBuildType(p.PkgBuildType, lib.BuildType)
 	cliOpts := lakefile.FoldLeanOptions(p.PkgWeakArgOpts, lib.WeakArgOpts, p.PkgMoreArgOpts, lib.MoreArgOpts)
 	setupOpts := lakefile.FoldLeanOptions(lakefile.BuildTypeLeanOptions(bt), p.PkgLeanOpts, lib.LeanOpts)
@@ -314,11 +302,6 @@ func (p *ProjectLayout) SetupSpecForFile(absFile string) ModuleSetupSpec {
 		Dynlibs:      mergeCleanStringLists(p.PkgDynlibs, lib.Dynlibs),
 		Plugins:      mergeCleanStringLists(p.PkgPlugins, lib.Plugins),
 	}
-}
-
-// semanticOptsForFile returns effective Lean semantic options for absFile.
-func (p *ProjectLayout) semanticOptsForFile(absFile string) []LeanOption {
-	return p.SetupSpecForFile(absFile).SemanticOpts
 }
 
 func mergeCleanStringLists(lists ...[]string) []string {
@@ -337,7 +320,6 @@ func mergeCleanStringLists(lists ...[]string) []string {
 	return out
 }
 
-// buildProjectSrcDirs returns unique candidate Lean source roots in search precedence order.
 func buildProjectSrcDirs(projRoot, canonicalWT string, cfg lakefile.Config) []string {
 	if projRoot == "" {
 		return []string{canonicalWT}
@@ -461,8 +443,7 @@ func libMatchBetter(cand, cur libFileMatch) bool {
 	return !cand.isExe && cur.isExe
 }
 
-// selectBestMatchingLib chooses the most specific library or executable target owning cleanAbsFile.
-func selectBestMatchingLib(cleanAbsFile string, libs []LibTargetSpec) (LibTargetSpec, bool) {
+func selectBestMatchingLib(cleanAbsFile string, libs []LibTargetSpec) (LibTargetSpec, libFileMatch, bool) {
 	var bestLib LibTargetSpec
 	var bestMatch libFileMatch
 	matched := false
@@ -477,10 +458,9 @@ func selectBestMatchingLib(cleanAbsFile string, libs []LibTargetSpec) (LibTarget
 			matched = true
 		}
 	}
-	return bestLib, matched
+	return bestLib, bestMatch, matched
 }
 
-// matchLakeGlob reports whether mod matches a Lake glob specification (`X`, `X.*`, or `X.+`).
 func matchLakeGlob(glob, mod string) bool {
 	switch {
 	case strings.HasSuffix(glob, ".*"):
@@ -515,7 +495,9 @@ func donorAppliesToProjectConfig(
 	if strings.TrimSpace(donorRoot) == "" {
 		return false
 	}
-	// Standalone files outside any Lake project inherit the resolved donor's defaults.
+	if _, err := os.Stat(filepath.Join(donorRoot, ProjectConfigFileName)); os.IsNotExist(err) {
+		return false
+	}
 	if strings.TrimSpace(projRoot) == "" {
 		return true
 	}

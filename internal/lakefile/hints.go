@@ -1,7 +1,6 @@
 package lakefile
 
 import (
-	"bytes"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -39,9 +38,7 @@ func isCacheTargetName(s string) bool {
 // lean_exe declarations (including `meta if` / `else` branches) from raw
 // `lakefile.lean` source without spawning any subprocesses.
 func ScanDynamicHints(data []byte) DynamicHints {
-	raw := bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
-	raw = bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
-	raw = bytes.ReplaceAll(raw, []byte("\r"), []byte("\n"))
+	raw := normalizeLeanSource(data)
 	stripped := realignCommentLead(string(raw), leanlex.StripCommentsPreserveLines(raw))
 
 	var h DynamicHints

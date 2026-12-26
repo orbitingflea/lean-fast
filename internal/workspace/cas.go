@@ -1,19 +1,14 @@
 package workspace
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
-	"time"
 
 	"github.com/orbitingflea/lean-fast/internal/fsutil"
 	"github.com/orbitingflea/lean-fast/internal/leanlex"
@@ -21,13 +16,6 @@ import (
 
 // FastMetaSchemaVersion is the current `.fastmeta` JSON schema version.
 const FastMetaSchemaVersion = 7
-
-const fastMetaSchemaVersion = FastMetaSchemaVersion
-
-const (
-	cachedDiagModSrcPrefix = "@modsrc:"
-	cachedDiagSrcDirPrefix = "@srcdir:"
-)
 
 // ModuleArtifactBase returns `<libDir>/<mod/path>.olean`.
 func ModuleArtifactBase(libDir, mod string) string {
@@ -42,152 +30,6 @@ func ModuleArtifactBase(libDir, mod string) string {
 func ModuleMetaPath(overlayLib OverlayLibDir, mod string) string {
 	base := ModuleArtifactBase(string(overlayLib), mod)
 	return strings.TrimSuffix(base, ".olean") + ".fastmeta"
-}
-
-// CachedModuleDiag stores a diagnostic with worktree-relative file paths for cross-worktree reuse.
-type CachedModuleDiag struct {
-	RelFile  string `json:"rel_file,omitempty"`
-	Line     int    `json:"line"`
-	Col      int    `json:"col"`
-	EndLine  int    `json:"end_line,omitempty"`
-	EndCol   int    `json:"end_col,omitempty"`
-	Severity string `json:"severity"`
-	IsSorry  bool   `json:"is_sorry,omitempty"`
-	Message  string `json:"message"`
-}
-
-// countCachedWarnings returns the number of warning diagnostics in diags.
-func countCachedWarnings(diags []CachedModuleDiag) int {
-	n := 0
-	for _, d := range diags {
-		if d.Severity == "warning" {
-			n++
-		}
-	}
-	return n
-}
-
-func longestContainingDir(absTarget string, dirs []string) (string, int, string) {
-	bestDir := ""
-	bestIdx := -1
-	bestRel := ""
-	for idx, d := range dirs {
-		if strings.TrimSpace(d) == "" {
-			continue
-		}
-		cd := filepath.Clean(d)
-		rel, err := filepath.Rel(cd, absTarget)
-		if err != nil || !IsCleanSubpath(rel) {
-			continue
-		}
-		if len(cd) > len(bestDir) {
-			bestDir = cd
-			bestIdx = idx
-			bestRel = rel
-		}
-	}
-	return bestDir, bestIdx, bestRel
-}
-
-// DehydrateCachedDiagFile normalizes diagFile into a worktree-portable relative tag when possible.
-func DehydrateCachedDiagFile(diagFile, modAbsFile, projectRoot string, srcDirs ...string) string {
-	if diagFile == "" {
-		return ""
-	}
-	cleanMod := filepath.Clean(modAbsFile)
-	if filepath.Clean(diagFile) == cleanMod {
-		return ""
-	}
-	absDiag := ""
-	if filepath.IsAbs(diagFile) {
-		absDiag = filepath.Clean(diagFile)
-	} else if projectRoot != "" {
-		cand := filepath.Clean(filepath.Join(projectRoot, filepath.FromSlash(diagFile)))
-		if cand == cleanMod {
-			return ""
-		}
-		absDiag = cand
-	}
-	if !filepath.IsAbs(diagFile) {
-		for _, sd := range srcDirs {
-			if strings.TrimSpace(sd) == "" {
-				continue
-			}
-			if filepath.Clean(filepath.Join(sd, filepath.FromSlash(diagFile))) == cleanMod {
-				return ""
-			}
-		}
-	}
-	if absDiag == cleanMod && absDiag != "" {
-		return ""
-	}
-	if absDiag != "" {
-		if projectRoot != "" {
-			if rel, err := filepath.Rel(filepath.Clean(projectRoot), absDiag); err == nil && IsCleanSubpath(rel) {
-				return filepath.ToSlash(rel)
-			}
-		}
-		if modSrc, _, _ := longestContainingDir(cleanMod, srcDirs); modSrc != "" {
-			if rel, err := filepath.Rel(modSrc, absDiag); err == nil && IsCleanSubpath(rel) {
-				return cachedDiagModSrcPrefix + filepath.ToSlash(rel)
-			}
-		}
-		if sd, idx, rel := longestContainingDir(absDiag, srcDirs); sd != "" {
-			return fmt.Sprintf("%s%d:%s", cachedDiagSrcDirPrefix, idx, filepath.ToSlash(rel))
-		}
-	}
-	if filepath.IsAbs(diagFile) {
-		return filepath.Clean(diagFile)
-	}
-	return filepath.ToSlash(diagFile)
-}
-
-// RehydrateCachedDiagAbsFile expands a portable relFile tag back into an absolute path in projectRoot.
-func RehydrateCachedDiagAbsFile(relFile, modAbsFile, projectRoot string, srcDirs ...string) string {
-	if relFile == "" {
-		return modAbsFile
-	}
-	cleanMod := filepath.Clean(modAbsFile)
-	if strings.HasPrefix(relFile, cachedDiagModSrcPrefix) {
-		sub := filepath.FromSlash(strings.TrimPrefix(relFile, cachedDiagModSrcPrefix))
-		if modSrc, _, _ := longestContainingDir(cleanMod, srcDirs); modSrc != "" {
-			return filepath.Join(modSrc, sub)
-		}
-		return filepath.Join(filepath.Dir(cleanMod), sub)
-	}
-	if strings.HasPrefix(relFile, cachedDiagSrcDirPrefix) {
-		rest := strings.TrimPrefix(relFile, cachedDiagSrcDirPrefix)
-		if colon := strings.IndexByte(rest, ':'); colon > 0 {
-			if idx, err := strconv.Atoi(rest[:colon]); err == nil && idx >= 0 && idx < len(srcDirs) && strings.TrimSpace(srcDirs[idx]) != "" {
-				return filepath.Join(filepath.Clean(srcDirs[idx]), filepath.FromSlash(rest[colon+1:]))
-			}
-		}
-	}
-	if filepath.IsAbs(relFile) {
-		return relFile
-	}
-	if projectRoot != "" {
-		cand := filepath.Join(projectRoot, filepath.FromSlash(relFile))
-		if len(srcDirs) > 0 {
-			if _, err := os.Stat(cand); err != nil {
-				if modSrc, _, _ := longestContainingDir(cleanMod, srcDirs); modSrc != "" {
-					alt := filepath.Join(modSrc, filepath.FromSlash(relFile))
-					if st, aErr := os.Stat(alt); aErr == nil && !st.IsDir() {
-						return alt
-					}
-				}
-			}
-		}
-		return cand
-	}
-	return modAbsFile
-}
-
-// TrackedAssetStamp records file size and content digest for an included asset or native binary.
-type TrackedAssetStamp struct {
-	ModTimeUnixNano int64  `json:"mtime_ns"`
-	Size            int64  `json:"size"`
-	SHA256          string `json:"sha256"`
 }
 
 // FastModuleMeta stores CAS verification metadata next to `.olean*` / `.ir*` artifacts.
@@ -222,7 +64,6 @@ type FastModuleMeta struct {
 	Diagnostics          []CachedModuleDiag           `json:"diagnostics,omitempty"`
 }
 
-// loadFastModuleMeta reads and validates a `.fastmeta` JSON descriptor.
 func loadFastModuleMeta(overlayLib OverlayLibDir, mod string) (*FastModuleMeta, error) {
 	data, err := os.ReadFile(ModuleMetaPath(overlayLib, mod))
 	if err != nil {
@@ -232,7 +73,7 @@ func loadFastModuleMeta(overlayLib OverlayLibDir, mod string) (*FastModuleMeta, 
 	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, err
 	}
-	if m.SchemaVersion != fastMetaSchemaVersion {
+	if m.SchemaVersion != FastMetaSchemaVersion {
 		return nil, fmt.Errorf("unsupported fastmeta schema v=%d", m.SchemaVersion)
 	}
 	if m.HeaderRootStatus > HeaderRootMalformed {
@@ -249,7 +90,7 @@ func loadFastModuleMeta(overlayLib OverlayLibDir, mod string) (*FastModuleMeta, 
 
 // SaveFastModuleMeta atomically writes a `.fastmeta` JSON descriptor under overlayLib.
 func SaveFastModuleMeta(overlayLib OverlayLibDir, m FastModuleMeta) error {
-	m.SchemaVersion = fastMetaSchemaVersion
+	m.SchemaVersion = FastMetaSchemaVersion
 	m.WarningCount = countCachedWarnings(m.Diagnostics)
 	return fsutil.WriteJSONAtomic(ModuleMetaPath(overlayLib, m.Module), m)
 }
@@ -287,8 +128,6 @@ type ResolvedModuleArtifact struct {
 	Diagnostics             []CachedModuleDiag `json:"diagnostics,omitempty"`
 }
 
-// effectivePrivateExportHash returns the full/private export hash when present, falling back to
-// OleanExportHash for non-module files and legacy test fixtures.
 func (r ResolvedModuleArtifact) effectivePrivateExportHash() string {
 	if r.PrivateExportHash != "" {
 		return r.PrivateExportHash
@@ -305,133 +144,6 @@ func EffectiveUpstreamExportHash(pm *PlannedModule, depMod string, art ResolvedM
 	return art.OleanExportHash
 }
 
-// importAccessState describes how a root module accesses a transitive dependency under Lean 4.36's
-// module visibility rules (`Environment.lean:2489-2609`).
-type importAccessState struct {
-	visited      bool
-	ImportAll    bool
-	IsExported   bool
-	NeedsData    bool
-	needsIRTrans bool
-	NeedsIR      bool
-}
-
-// computeImportAccess walks rootHeader's transitive local import graph to compute the effective
-// visibility (import all, exported, data, and runtime IR requirements) of each local dependency.
-func computeImportAccess(
-	rootHeader ParsedHeader,
-	depHeaders map[string]ParsedHeader,
-) map[string]importAccessState {
-	states := make(map[string]importAccessState)
-
-	var visit func(imps []ImportSpec, importAll, isExported, needsData, needsIRTrans bool)
-	visit = func(imps []ImportSpec, pImportAll, pExported, pNeedsData, pNeedsIRTrans bool) {
-		for _, imp := range imps {
-			if _, ok := depHeaders[imp.Module]; !ok {
-				continue
-			}
-			nd := pNeedsData && (imp.IsExported || pImportAll)
-			ia := !rootHeader.IsModule || (pImportAll && imp.ImportAll)
-			ie := pExported && imp.IsExported
-			irT := pNeedsIRTrans || (nd && imp.IsMeta)
-			nIR := irT || ia || !rootHeader.IsModule
-			if !nd && !nIR {
-				continue
-			}
-			cur := states[imp.Module]
-			nextIA := cur.ImportAll || ia
-			nextIE := cur.IsExported || ie
-			nextND := cur.NeedsData || nd
-			nextIRT := cur.needsIRTrans || irT
-			nextNIR := cur.NeedsIR || nIR
-			changed := !cur.visited ||
-				nextIA != cur.ImportAll ||
-				nextIE != cur.IsExported ||
-				nextND != cur.NeedsData ||
-				nextIRT != cur.needsIRTrans ||
-				nextNIR != cur.NeedsIR
-			cur.visited = true
-			cur.ImportAll = nextIA
-			cur.IsExported = nextIE
-			cur.NeedsData = nextND
-			cur.needsIRTrans = nextIRT
-			cur.NeedsIR = nextNIR
-			states[imp.Module] = cur
-			if changed {
-				if dh, hasHdr := depHeaders[imp.Module]; hasHdr {
-					visit(dh.Imports, cur.ImportAll, cur.IsExported, cur.NeedsData, cur.needsIRTrans)
-				}
-			}
-		}
-	}
-
-	visit(rootHeader.Imports, true, rootHeader.IsModule, true, false)
-	return states
-}
-
-// BuildLocalArtsForModule filters each transitive local artifact's `.olean*` and `.ir*` slices to
-// the exact Lean 4.36 import lattice level (`Environment.lean:2489-2609`), preventing `.olean.private`
-// from leaking across plain `public import` / `import` boundaries when `rootHeader.IsModule` is true.
-func BuildLocalArtsForModule(
-	rootHeader ParsedHeader,
-	depHeaders map[string]ParsedHeader,
-	resolved map[string]ResolvedModuleArtifact,
-) ([]LocalArtSpec, error) {
-	resolvedHeaders := make(map[string]ParsedHeader, len(resolved))
-	for m := range resolved {
-		if dh, ok := depHeaders[m]; ok {
-			resolvedHeaders[m] = dh
-		} else {
-			resolvedHeaders[m] = ParsedHeader{}
-		}
-	}
-	states := computeImportAccess(rootHeader, resolvedHeaders)
-
-	mods := make([]string, 0, len(states))
-	for m := range states {
-		mods = append(mods, m)
-	}
-	sort.Strings(mods)
-
-	out := make([]LocalArtSpec, 0, len(mods))
-	for _, m := range mods {
-		st := states[m]
-		art := resolved[m]
-		var oParts []string
-		if st.NeedsData {
-			if !art.IsModule {
-				if len(art.OleanParts) > 0 {
-					oParts = []string{art.OleanParts[0]}
-				}
-			} else if st.ImportAll {
-				if len(art.OleanParts) < 3 {
-					return nil, fmt.Errorf("local module %s requires .olean.server/.olean.private for import all", m)
-				}
-				oParts = append([]string(nil), art.OleanParts[:3]...)
-			} else {
-				if len(art.OleanParts) < 1 {
-					return nil, fmt.Errorf("local module %s missing exported .olean", m)
-				}
-				oParts = []string{art.OleanParts[0]}
-			}
-		}
-		var iParts []string
-		if st.NeedsIR && art.IsModule {
-			if len(art.IRParts) < 2 {
-				return nil, fmt.Errorf("local module %s missing .ir.sig/.ir required by meta or non-module importer", m)
-			}
-			iParts = append([]string(nil), art.IRParts[:2]...)
-		}
-		out = append(out, LocalArtSpec{
-			Module:             m,
-			OleanParts:         oParts,
-			IRParts:            iParts,
-			HasStubbedTheorems: art.HasStubbedTheorems,
-		})
-	}
-	return out, nil
-}
-
 func sortedStringsIfNeeded(in []string) []string {
 	if slices.IsSorted(in) {
 		return in
@@ -439,15 +151,6 @@ func sortedStringsIfNeeded(in []string) []string {
 	out := slices.Clone(in)
 	slices.Sort(out)
 	return out
-}
-
-func upstreamExportHash(usePrivate bool, depMod string, resolved map[string]ResolvedModuleArtifact) string {
-	if usePrivate {
-		if ph := resolved[depMod].PrivateExportHash; ph != "" {
-			return ph
-		}
-	}
-	return resolved[depMod].OleanExportHash
 }
 
 // ComputeLocalAutoDigest computes a deterministic digest of transitive dependency automation hashes.
@@ -532,12 +235,10 @@ func ComputeModuleCASKeyForModule(
 		h.WriteFramedBool(imp.IsExported)
 		h.WriteFramedBool(imp.IsMeta)
 	}
-	isNonModule := !pm.Header.IsModule
 	for _, td := range sorted {
 		h.WriteFramedString(td)
-		isPriv := pm.PrivateExportDeps[td]
-		h.WriteFramedBool(isPriv)
-		h.WriteFramedString(upstreamExportHash(isNonModule || isPriv, td, resolved))
+		h.WriteFramedBool(pm.PrivateExportDeps[td])
+		h.WriteFramedString(EffectiveUpstreamExportHash(&pm, td, resolved[td]))
 	}
 	h.WriteFramedBool(pm.InspectsAxioms)
 	if pm.InspectsAxioms {
@@ -553,8 +254,6 @@ func ComputeModuleCASKeyForModule(
 }
 
 // ModuleCASOverlayLib returns `<cacheRoot>/modules/<prefix>/<casKey>/lib/lean`.
-// Prior `<cacheRoot>/overlays/` trees from earlier layouts are not read or migrated
-// automatically; remove old `overlays/` directories directly until CleanFn cleanup is wired.
 func ModuleCASOverlayLib(cacheRoot, casKey string) OverlayLibDir {
 	return OverlayLibDir(filepath.Join(cacheRoot, "modules", casKey[:2], casKey, "lib", "lean"))
 }
@@ -623,35 +322,9 @@ func IsCompatibleStrongerModuleCASKey(
 	return matched
 }
 
-// MatchCASArtifact probes `<cacheRoot>/modules` for pm's exact key and compatible stronger keys on a miss.
+// MatchCASArtifact probes exactKey (computed when empty) and compatible stronger keys on a miss,
+// returning the matched artifact and physical CAS key.
 func MatchCASArtifact(
-	cacheRoot string,
-	tcDigest Hash256,
-	pkgName string,
-	pm PlannedModule,
-	resolved map[string]ResolvedModuleArtifact,
-) (ResolvedModuleArtifact, bool) {
-	art, _, ok := MatchCASArtifactAndKey(cacheRoot, tcDigest, pkgName, pm, resolved)
-	return art, ok
-}
-
-// MatchCASArtifactAndKey probes pm's exact key and compatible stronger keys on a miss, returning the matched physical key.
-func MatchCASArtifactAndKey(
-	cacheRoot string,
-	tcDigest Hash256,
-	pkgName string,
-	pm PlannedModule,
-	resolved map[string]ResolvedModuleArtifact,
-) (ResolvedModuleArtifact, string, bool) {
-	if cacheRoot == "" || pm.IsVolatile {
-		return ResolvedModuleArtifact{}, "", false
-	}
-	exactKey := ComputeModuleCASKeyForModule(tcDigest, pkgName, pm, resolved)
-	return MatchCASArtifactWithExactKey(cacheRoot, tcDigest, pkgName, pm, resolved, exactKey)
-}
-
-// MatchCASArtifactWithExactKey probes exactKey first and compatible stronger keys on a miss, returning the matched physical key.
-func MatchCASArtifactWithExactKey(
 	cacheRoot string,
 	tcDigest Hash256,
 	pkgName string,
@@ -659,7 +332,13 @@ func MatchCASArtifactWithExactKey(
 	resolved map[string]ResolvedModuleArtifact,
 	exactKey string,
 ) (ResolvedModuleArtifact, string, bool) {
-	if cacheRoot == "" || len(exactKey) < 2 || pm.IsVolatile {
+	if cacheRoot == "" || pm.IsVolatile {
+		return ResolvedModuleArtifact{}, "", false
+	}
+	if exactKey == "" {
+		exactKey = ComputeModuleCASKeyForModule(tcDigest, pkgName, pm, resolved)
+	}
+	if len(exactKey) < 2 {
 		return ResolvedModuleArtifact{}, "", false
 	}
 	if art, ok := MatchCASArtifactWithKey(cacheRoot, exactKey, pm, resolved); ok {
@@ -681,8 +360,7 @@ func MatchCASArtifactWithExactKey(
 	return matchedArt, matchedKey, found
 }
 
-// MatchCASArtifactWithKey probes `<cacheRoot>/modules` using a precomputed
-// CAS key from ComputeModuleCASKeyForModule.
+// MatchCASArtifactWithKey probes `<cacheRoot>/modules` using a precomputed CAS key.
 func MatchCASArtifactWithKey(
 	cacheRoot string,
 	casKey string,
@@ -777,7 +455,7 @@ func metaMatchesModule(meta *FastModuleMeta, pm *PlannedModule, resolved map[str
 	}
 	if meta.TrackedInputsDigest != pm.TrackedInputsDigest ||
 		!trackedAssetsEqual(meta.TrackedAssets, pm.TrackedAssets) ||
-		!trackedEnvVarsEqual(meta.TrackedEnvVars, pm.TrackedEnvVars) {
+		!maps.Equal(meta.TrackedEnvVars, pm.TrackedEnvVars) {
 		return false
 	}
 	return meta.OleanExportHash != "" && meta.AxiomDigest != ""
@@ -796,182 +474,6 @@ func trackedAssetsEqual(a, b map[string]TrackedAssetStamp) bool {
 	return true
 }
 
-func trackedEnvVarsEqual(a, b map[string]string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, va := range a {
-		vb, ok := b[k]
-		if !ok || va != vb {
-			return false
-		}
-	}
-	return true
-}
-
-// resolveTrackedAssetPath resolves a relative `include_str`/`include_bin` path against the module or project root.
-func resolveTrackedAssetPath(projectRoot, modAbsFile, rel string) string {
-	if filepath.IsAbs(rel) {
-		return filepath.Clean(rel)
-	}
-	if modAbsFile != "" {
-		cand := filepath.Join(filepath.Dir(modAbsFile), rel)
-		if _, err := os.Stat(cand); err == nil {
-			return cand
-		}
-		if projectRoot == "" {
-			return cand
-		}
-	}
-	if projectRoot != "" {
-		candRoot := filepath.Join(projectRoot, rel)
-		if _, err := os.Stat(candRoot); err == nil || modAbsFile == "" {
-			return candRoot
-		}
-	}
-	return filepath.Join(filepath.Dir(modAbsFile), rel)
-}
-
-// trackedAssetKey computes a canonical forward-slash map key for a tracked asset path.
-func trackedAssetKey(projectRoot, resolvedPath, rawRel string) string {
-	if projectRoot != "" {
-		if rel, err := filepath.Rel(projectRoot, resolvedPath); err == nil && IsCleanSubpath(rel) {
-			return filepath.ToSlash(rel)
-		}
-	}
-	return filepath.ToSlash(rawRel)
-}
-
-// readTrackedAssetStamp returns a content SHA-256 + stat size stamp for absPath.
-func readTrackedAssetStamp(absPath string) TrackedAssetStamp {
-	st, err := os.Stat(absPath)
-	if err != nil || st.IsDir() {
-		return TrackedAssetStamp{ModTimeUnixNano: -1, Size: -1, SHA256: "missing"}
-	}
-	sum, err := fsutil.StrictHashFileWithOptions(absPath, st, fsutil.HashOptions{})
-	if err != nil {
-		return TrackedAssetStamp{ModTimeUnixNano: -1, Size: -1, SHA256: "missing"}
-	}
-	return TrackedAssetStamp{
-		ModTimeUnixNano: st.ModTime().UnixNano(),
-		Size:            st.Size(),
-		SHA256:          sum.Hex(),
-	}
-}
-
-// ResolveProjectBinaryPath resolves a relative dynlib/plugin binary path against projectRoot.
-func ResolveProjectBinaryPath(projectRoot, raw string) string {
-	cleaned := filepath.Clean(raw)
-	if filepath.IsAbs(cleaned) || projectRoot == "" {
-		return cleaned
-	}
-	return filepath.Join(projectRoot, cleaned)
-}
-
-func stampTrackedArtifactGroup(assets map[string]TrackedAssetStamp, projectRoot string, raws []string) []string {
-	if len(raws) == 0 {
-		return nil
-	}
-	keys := make([]string, 0, len(raws))
-	for _, raw := range raws {
-		absPath := ResolveProjectBinaryPath(projectRoot, raw)
-		key := trackedAssetKey(projectRoot, absPath, raw)
-		if _, exists := assets[key]; !exists {
-			assets[key] = readTrackedAssetStamp(absPath)
-		}
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
-func writeStampedKeyList(h io.Writer, assets map[string]TrackedAssetStamp, keys []string) {
-	fsutil.WriteFramed(h, []byte(strconv.Itoa(len(keys))))
-	for _, k := range keys {
-		st := assets[k]
-		fsutil.WriteFramed(h, []byte(k))
-		fsutil.WriteFramed(h, []byte(strconv.FormatInt(st.Size, 10)))
-		fsutil.WriteFramed(h, []byte(st.SHA256))
-	}
-}
-
-// collectTrackedModuleInputsWithAnalysis hashes tracked `include_str`/`include_bin` files, `IO.getEnv` keys
-// (strictly from clientEnv, zero ambient `os.LookupEnv` fallback), and native plugins/dynlibs
-// using a precomputed SourceAnalysis.
-func collectTrackedModuleInputsWithAnalysis(
-	projectRoot string,
-	absFile string,
-	an leanlex.SourceAnalysis,
-	dynlibs []string,
-	plugins []string,
-	clientEnv map[string]string,
-) (map[string]TrackedAssetStamp, map[string]string, bool, string) {
-	assetPaths := an.LiteralIncludePaths
-	envKeys := an.LiteralGetEnvKeys
-	dynEnv := an.DynamicIOGetEnv || an.NonLiteralInclude
-	if len(assetPaths) == 0 && len(dynlibs) == 0 && len(plugins) == 0 && len(envKeys) == 0 && !dynEnv {
-		return nil, nil, false, ""
-	}
-
-	var assets map[string]TrackedAssetStamp
-	if len(assetPaths) > 0 || len(dynlibs) > 0 || len(plugins) > 0 {
-		assets = make(map[string]TrackedAssetStamp, len(assetPaths)+len(dynlibs)+len(plugins))
-		for _, rawRel := range assetPaths {
-			absAsset := resolveTrackedAssetPath(projectRoot, absFile, rawRel)
-			key := trackedAssetKey(projectRoot, absAsset, rawRel)
-			assets[key] = readTrackedAssetStamp(absAsset)
-		}
-	}
-	dynlibKeys := stampTrackedArtifactGroup(assets, projectRoot, dynlibs)
-	pluginKeys := stampTrackedArtifactGroup(assets, projectRoot, plugins)
-
-	var envVars map[string]string
-	type envState struct {
-		key     string
-		present bool
-		val     string
-	}
-	envStates := make([]envState, 0, len(envKeys))
-	for _, k := range envKeys {
-		v, ok := clientEnv[k]
-		if ok {
-			if envVars == nil {
-				envVars = make(map[string]string)
-			}
-			envVars[k] = v
-		}
-		envStates = append(envStates, envState{key: k, present: ok, val: v})
-	}
-
-	h := sha256.New()
-	fsutil.WriteFramed(h, []byte("LFINP2"))
-	assetKeys := make([]string, 0, len(assets))
-	for k := range assets {
-		assetKeys = append(assetKeys, k)
-	}
-	sort.Strings(assetKeys)
-	writeStampedKeyList(h, assets, assetKeys)
-	writeStampedKeyList(h, assets, dynlibKeys)
-	writeStampedKeyList(h, assets, pluginKeys)
-	fsutil.WriteFramed(h, []byte(strconv.Itoa(len(envStates))))
-	for _, es := range envStates {
-		fsutil.WriteFramed(h, []byte(es.key))
-		if es.present {
-			fsutil.WriteFramed(h, []byte{1})
-			fsutil.WriteFramed(h, []byte(es.val))
-		} else {
-			fsutil.WriteFramed(h, []byte{0})
-		}
-	}
-	if dynEnv {
-		fsutil.WriteFramed(h, []byte{1})
-	} else {
-		fsutil.WriteFramed(h, []byte{0})
-	}
-	return assets, envVars, dynEnv, fmt.Sprintf("%x", h.Sum(nil))
-}
-
-// checkModuleDiskParts verifies expected `.olean*` and `.ir*` files exist alongside baseOlean.
 func checkModuleDiskParts(baseOlean string, isModule, wantIR bool) ([]string, []string, bool) {
 	oParts := []string{baseOlean}
 	if isModule {
@@ -998,194 +500,4 @@ func checkModuleDiskParts(baseOlean string, isModule, wantIR bool) ([]string, []
 		}
 	}
 	return oParts, iParts, true
-}
-
-// donorPartFreshMTime returns the effective freshness timestamp of a donor artifact
-// part, accounting for Lake cache hardlinks whose `<part>.hash` sidecar records the
-// cache-restore time while the hardlinked part keeps an older mtime.
-func donorPartFreshMTime(partPath string, st os.FileInfo) time.Time {
-	mtime := st.ModTime()
-	if hSt, err := os.Stat(partPath + ".hash"); err == nil && !hSt.IsDir() && hSt.Size() > 0 && hSt.ModTime().After(mtime) {
-		return hSt.ModTime()
-	}
-	return mtime
-}
-
-// checkDonorFreshParts verifies donor `.olean*`/`.ir*` exist and are newer than source & config files.
-func checkDonorFreshParts(baseOlean string, isModule, wantIR bool, srcStat os.FileInfo, minFreshMTime time.Time) ([]string, []string, time.Time, bool) {
-	oParts, iParts, ok := checkModuleDiskParts(baseOlean, isModule, wantIR)
-	if !ok {
-		return nil, nil, time.Time{}, false
-	}
-	srcTime := srcStat.ModTime()
-	maxPartTime := srcTime
-	if minFreshMTime.After(maxPartTime) {
-		maxPartTime = minFreshMTime
-	}
-	for _, group := range [2][]string{oParts, iParts} {
-		for _, p := range group {
-			st, err := os.Stat(p)
-			if err != nil {
-				return nil, nil, time.Time{}, false
-			}
-			partTime := donorPartFreshMTime(p, st)
-			if partTime.Before(srcTime) {
-				return nil, nil, time.Time{}, false
-			}
-			if !minFreshMTime.IsZero() && partTime.Before(minFreshMTime) {
-				return nil, nil, time.Time{}, false
-			}
-			if partTime.After(maxPartTime) {
-				maxPartTime = partTime
-			}
-		}
-	}
-	return oParts, iParts, maxPartTime, true
-}
-
-// hashDonorExportedOlean hashes a fresh donor module's stat stamps and transitive exports.
-func hashDonorExportedOlean(pm *PlannedModule, oParts, iParts []string, resolved map[string]ResolvedModuleArtifact) (string, string, error) {
-	h := fsutil.AcquireFramedSHA256()
-	defer h.Release()
-
-	h.WriteFramedString("LFDONOREXP2")
-	h.WriteFramedString(pm.Module)
-	if pm.Header.IsModule {
-		h.WriteRawByte(1)
-	} else {
-		h.WriteRawByte(0)
-	}
-	h.WriteRawByte(byte(pm.HeaderRootStatus))
-	h.WriteFramedString(pm.HeaderRootHash)
-	h.WriteFramed(pm.OptsHash[:])
-
-	hashParts := func(tag byte, parts []string) error {
-		h.WriteRawByte(tag)
-		h.WriteFramedInt(len(parts))
-		for _, p := range parts {
-			st, err := os.Stat(p)
-			if err != nil {
-				return err
-			}
-			h.WriteFramedString(p)
-			h.WriteStatStamp(st)
-		}
-		return nil
-	}
-	if err := hashParts('O', oParts); err != nil {
-		return "", "", err
-	}
-	if err := hashParts('I', iParts); err != nil {
-		return "", "", err
-	}
-	isNonModule := !pm.Header.IsModule
-	for _, td := range pm.TransitiveDeps {
-		h.WriteFramedString(td)
-		h.WriteFramedString(upstreamExportHash(isNonModule || pm.PrivateExportDeps[td], td, resolved))
-	}
-	exp := h.SumHex()
-	var autoBuf [len("LFDONORAUTO2:") + 64]byte
-	copy(autoBuf[:], "LFDONORAUTO2:")
-	copy(autoBuf[len("LFDONORAUTO2:"):], exp)
-	ah := sha256.Sum256(autoBuf[:])
-	return exp, hex.EncodeToString(ah[:]), nil
-}
-
-func leanFileStem(p string) string {
-	base := filepath.Base(p)
-	ext := filepath.Ext(base)
-	if ext != "" {
-		return strings.TrimSuffix(base, ext)
-	}
-	return base
-}
-
-func leanWithExtension(p, ext string) string {
-	stem := strings.TrimSuffix(p, filepath.Ext(p))
-	if ext == "" {
-		return stem
-	}
-	return stem + "." + ext
-}
-
-// modPathToRootPath computes the parent aggregator `<Root>.lean` file for submodule mod.
-func modPathToRootPath(absFile, mod string) (string, bool) {
-	segs := leanlex.SplitModuleSegments(mod)
-	if len(segs) == 0 || strings.TrimSpace(absFile) == "" {
-		return "", false
-	}
-	cur := filepath.Clean(absFile)
-	for i := len(segs) - 1; i >= 1; i-- {
-		if leanFileStem(cur) != segs[i] {
-			return "", false
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", false
-		}
-		cur = parent
-	}
-	if leanFileStem(cur) != segs[0] {
-		return "", false
-	}
-	return leanWithExtension(cur, "lean"), true
-}
-
-type cachedRootHeader struct {
-	state         HeaderRootStatus
-	imports       map[string]struct{}
-	malformedHash string
-}
-
-func classifyHeaderRootCached(absFile, mod string, cache map[string]cachedRootHeader) (HeaderRootStatus, string) {
-	segs := leanlex.SplitModuleSegments(mod)
-	if len(segs) <= 1 {
-		return HeaderRootSelf, ""
-	}
-	rootPath, ok := modPathToRootPath(absFile, mod)
-	if !ok {
-		return HeaderRootAbsent, ""
-	}
-	cleanRoot := filepath.Clean(rootPath)
-	var entry cachedRootHeader
-	hasEntry := false
-	if cache != nil {
-		entry, hasEntry = cache[cleanRoot]
-	}
-	if !hasEntry {
-		raw, err := os.ReadFile(cleanRoot)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				entry = cachedRootHeader{state: HeaderRootAbsent}
-			} else {
-				entry = cachedRootHeader{state: HeaderRootMalformed, malformedHash: "read_err"}
-			}
-		} else if hdr, hErr := leanlex.ScanHeader(raw); hErr != nil {
-			sum := sha256.Sum256(raw)
-			entry = cachedRootHeader{
-				state:         HeaderRootMalformed,
-				malformedHash: fmt.Sprintf("%x", sum[:]),
-			}
-		} else {
-			imps := make(map[string]struct{}, len(hdr.Imports))
-			for _, imp := range hdr.Imports {
-				imps[imp.Module] = struct{}{}
-			}
-			entry = cachedRootHeader{state: HeaderRootListed, imports: imps}
-		}
-		if cache != nil {
-			cache[cleanRoot] = entry
-		}
-	}
-	switch entry.state {
-	case HeaderRootAbsent:
-		return HeaderRootAbsent, ""
-	case HeaderRootMalformed:
-		return HeaderRootMalformed, entry.malformedHash
-	default:
-		if _, listed := entry.imports[mod]; listed {
-			return HeaderRootListed, ""
-		}
-		return HeaderRootUnlisted, ""
-	}
 }

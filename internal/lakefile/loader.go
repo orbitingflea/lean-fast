@@ -20,7 +20,6 @@ import (
 type LibTargetSpec struct {
 	Name                 string       `json:"name"`
 	SrcDir               string       `json:"src_dir"`
-	RelSrcDir            string       `json:"rel_src_dir,omitempty"`
 	Roots                []string     `json:"roots"`
 	Globs                []string     `json:"globs,omitempty"`
 	WeakArgOpts          []LeanOption `json:"weak_arg_opts,omitempty"`
@@ -44,7 +43,6 @@ type Config struct {
 	RequiresModuleSystem bool
 	AllowNonModules      bool
 	Requires             []string
-	ExternLibs           []string
 	PkgDynlibs           []string
 	PkgPlugins           []string
 	DefaultTargets       []string
@@ -236,15 +234,6 @@ func parseTOMLConfig(projRoot string, data []byte) (Config, error) {
 			}
 		}
 	}
-	if extAny, ok := doc["extern_lib"].([]any); ok {
-		for _, item := range extAny {
-			if em, ok := item.(map[string]any); ok {
-				if name, _ := em["name"].(string); strings.TrimSpace(name) != "" {
-					out.ExternLibs = append(out.ExternLibs, CleanTargetName(name))
-				}
-			}
-		}
-	}
 	defTargets, err := parseTOMLStringArrayField(doc, "defaultTargets")
 	if err != nil {
 		return Config{}, err
@@ -267,130 +256,102 @@ func parseTOMLConfig(projRoot string, data []byte) (Config, error) {
 		return Config{}, err
 	}
 
-	if libsAny, ok := doc["lean_lib"].([]any); ok {
-		for _, item := range libsAny {
-			lm, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			name, _ := lm["name"].(string)
-			name = CleanTargetName(name)
-			relSrc := ""
-			if sd, ok := lm["srcDir"].(string); ok {
-				relSrc = sd
-			}
-			var libBT string
-			if rawBT, ok := lm["buildType"].(string); ok {
-				libBT, err = normalizeBuildType(rawBT)
-				if err != nil {
-					return Config{}, err
-				}
-			}
-			precompileLib, _ := lm["precompileModules"].(bool)
-			var roots []string
-			if _, hasRoots := lm["roots"]; hasRoots {
-				rawRoots, err := parseTOMLStringArrayField(lm, "roots")
-				if err != nil {
-					return Config{}, err
-				}
-				roots = cleanModList(rawRoots)
-			} else if name != "" {
-				roots = cleanModList([]string{name})
-			}
-			rawGlobs, err := parseTOMLStringOrArrayField(lm, "globs")
-			if err != nil {
-				return Config{}, err
-			}
-			globs := cleanModList(rawGlobs)
-			weakLibRes, err := parseTOMLLeanArgs(lm, "weakLeanArgs", "lean_lib."+name+".weakLeanArgs")
-			if err != nil {
-				return Config{}, err
-			}
-			moreLibRes, err := parseTOMLLeanArgs(lm, "moreLeanArgs", "lean_lib."+name+".moreLeanArgs")
-			if err != nil {
-				return Config{}, err
-			}
-			libOpts, err := parseTOMLLeanOptionsField(lm, "leanOptions")
-			if err != nil {
-				return Config{}, err
-			}
-			allowNonMod, _ := lm["allowNonModules"].(bool)
-			reqModSys, _ := lm["requiresModuleSystem"].(bool)
-			out.Libs = append(out.Libs, LibTargetSpec{
-				Name:                 name,
-				RelSrcDir:            relSrc,
-				Roots:                roots,
-				Globs:                globs,
-				WeakArgOpts:          weakLibRes.Opts,
-				MoreArgOpts:          moreLibRes.Opts,
-				LeanOpts:             libOpts,
-				BuildType:            libBT,
-				PrecompileModules:    precompileLib,
-				Dynlibs:              append(weakLibRes.Dynlibs, moreLibRes.Dynlibs...),
-				Plugins:              append(weakLibRes.Plugins, moreLibRes.Plugins...),
-				RequiresModuleSystem: reqModSys,
-				AllowNonModules:      allowNonMod,
-			})
+	for _, kind := range []struct {
+		key   string
+		isExe bool
+	}{
+		{"lean_lib", false},
+		{"lean_exe", true},
+	} {
+		items, ok := doc[kind.key].([]any)
+		if !ok {
+			continue
 		}
-	}
-
-	if exesAny, ok := doc["lean_exe"].([]any); ok {
-		for _, item := range exesAny {
-			em, ok := item.(map[string]any)
+		for _, item := range items {
+			tm, ok := item.(map[string]any)
 			if !ok {
 				continue
 			}
-			name, _ := em["name"].(string)
-			name = CleanTargetName(name)
-			relSrc := ""
-			if sd, ok := em["srcDir"].(string); ok {
-				relSrc = sd
-			}
-			var exeBT string
-			if rawBT, ok := em["buildType"].(string); ok {
-				exeBT, err = normalizeBuildType(rawBT)
-				if err != nil {
-					return Config{}, err
-				}
-			}
-			rootMod, _ := em["root"].(string)
-			rootMod = strings.TrimSpace(rootMod)
-			if rootMod == "" {
-				rootMod = name
-			}
-			weakExeRes, err := parseTOMLLeanArgs(em, "weakLeanArgs", "lean_exe."+name+".weakLeanArgs")
+			spec, err := parseTOMLTarget(tm, kind.isExe)
 			if err != nil {
 				return Config{}, err
 			}
-			moreExeRes, err := parseTOMLLeanArgs(em, "moreLeanArgs", "lean_exe."+name+".moreLeanArgs")
-			if err != nil {
-				return Config{}, err
-			}
-			exeOpts, err := parseTOMLLeanOptionsField(em, "leanOptions")
-			if err != nil {
-				return Config{}, err
-			}
-			allowNonMod, _ := em["allowNonModules"].(bool)
-			reqModSys, _ := em["requiresModuleSystem"].(bool)
-			out.Libs = append(out.Libs, LibTargetSpec{
-				Name:                 name,
-				RelSrcDir:            relSrc,
-				Roots:                cleanModList([]string{rootMod}),
-				WeakArgOpts:          weakExeRes.Opts,
-				MoreArgOpts:          moreExeRes.Opts,
-				LeanOpts:             exeOpts,
-				BuildType:            exeBT,
-				Dynlibs:              append(weakExeRes.Dynlibs, moreExeRes.Dynlibs...),
-				Plugins:              append(weakExeRes.Plugins, moreExeRes.Plugins...),
-				RequiresModuleSystem: reqModSys,
-				AllowNonModules:      allowNonMod,
-				IsExe:                true,
-			})
+			out.Libs = append(out.Libs, spec)
 		}
 	}
 
 	FinalizeConfig(&out, projRoot)
 	return out, nil
+}
+
+func parseTOMLTarget(m map[string]any, isExe bool) (LibTargetSpec, error) {
+	rawName, _ := m["name"].(string)
+	name := CleanTargetName(rawName)
+	relSrc, _ := m["srcDir"].(string)
+	var bt string
+	if rawBT, ok := m["buildType"].(string); ok {
+		var err error
+		bt, err = normalizeBuildType(rawBT)
+		if err != nil {
+			return LibTargetSpec{}, err
+		}
+	}
+	prefix := "lean_lib."
+	if isExe {
+		prefix = "lean_exe."
+	}
+	weakRes, err := parseTOMLLeanArgs(m, "weakLeanArgs", prefix+name+".weakLeanArgs")
+	if err != nil {
+		return LibTargetSpec{}, err
+	}
+	moreRes, err := parseTOMLLeanArgs(m, "moreLeanArgs", prefix+name+".moreLeanArgs")
+	if err != nil {
+		return LibTargetSpec{}, err
+	}
+	opts, err := parseTOMLLeanOptionsField(m, "leanOptions")
+	if err != nil {
+		return LibTargetSpec{}, err
+	}
+	allowNonMod, _ := m["allowNonModules"].(bool)
+	reqModSys, _ := m["requiresModuleSystem"].(bool)
+	spec := LibTargetSpec{
+		Name:                 name,
+		SrcDir:               relSrc,
+		WeakArgOpts:          weakRes.Opts,
+		MoreArgOpts:          moreRes.Opts,
+		LeanOpts:             opts,
+		BuildType:            bt,
+		Dynlibs:              append(weakRes.Dynlibs, moreRes.Dynlibs...),
+		Plugins:              append(weakRes.Plugins, moreRes.Plugins...),
+		RequiresModuleSystem: reqModSys,
+		AllowNonModules:      allowNonMod,
+		IsExe:                isExe,
+	}
+	if isExe {
+		rootMod, _ := m["root"].(string)
+		rootMod = strings.TrimSpace(rootMod)
+		if rootMod == "" {
+			rootMod = name
+		}
+		spec.Roots = cleanModList([]string{rootMod})
+		return spec, nil
+	}
+	spec.PrecompileModules, _ = m["precompileModules"].(bool)
+	if _, hasRoots := m["roots"]; hasRoots {
+		rawRoots, err := parseTOMLStringArrayField(m, "roots")
+		if err != nil {
+			return LibTargetSpec{}, err
+		}
+		spec.Roots = cleanModList(rawRoots)
+	} else if name != "" {
+		spec.Roots = cleanModList([]string{name})
+	}
+	rawGlobs, err := parseTOMLStringOrArrayField(m, "globs")
+	if err != nil {
+		return LibTargetSpec{}, err
+	}
+	spec.Globs = cleanModList(rawGlobs)
+	return spec, nil
 }
 
 func parseTOMLLeanArgs(m map[string]any, key, fieldName string) (extractedLeanArgs, error) {

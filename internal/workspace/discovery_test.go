@@ -2,10 +2,13 @@ package workspace
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/orbitingflea/lean-fast/internal/lakefile"
 )
 
 func TestFindLakeProjectRootPrefersLeanOverToml(t *testing.T) {
@@ -206,7 +209,7 @@ lean_lib RelLib
 			t.Fatalf("DiscoverProject: %v", err)
 		}
 		hasDbg := func(file string) bool {
-			for _, o := range layout.semanticOptsForFile(file) {
+			for _, o := range layout.SetupSpecForFile(file).SemanticOpts {
 				if o.Name == "debugAssertions" && o.Value == true {
 					return true
 				}
@@ -214,10 +217,10 @@ lean_lib RelLib
 			return false
 		}
 		if !hasDbg(filepath.Join(layout.ProjectRoot, "DbgLib.lean")) {
-			t.Fatalf("expected debugAssertions=true for DbgLib, got %v", layout.semanticOptsForFile(filepath.Join(layout.ProjectRoot, "DbgLib.lean")))
+			t.Fatalf("expected debugAssertions=true for DbgLib, got %v", layout.SetupSpecForFile(filepath.Join(layout.ProjectRoot, "DbgLib.lean")).SemanticOpts)
 		}
 		if hasDbg(filepath.Join(layout.ProjectRoot, "RelLib.lean")) {
-			t.Fatalf("did not expect debugAssertions=true for RelLib, got %v", layout.semanticOptsForFile(filepath.Join(layout.ProjectRoot, "RelLib.lean")))
+			t.Fatalf("did not expect debugAssertions=true for RelLib, got %v", layout.SetupSpecForFile(filepath.Join(layout.ProjectRoot, "RelLib.lean")).SemanticOpts)
 		}
 	})
 
@@ -256,6 +259,33 @@ lean_lib Foo
 		}
 		if !slices.Contains(layout.MissingPackages, "mydep") {
 			t.Fatalf("MissingPackages = %v, want mydep from unmaterialized require", layout.MissingPackages)
+		}
+	})
+
+	t.Run("explicit_donor_without_project_config_skips_dynamic_lakefile_eval", func(t *testing.T) {
+		cacheRoot := t.TempDir()
+		wt := t.TempDir()
+		donor := t.TempDir()
+		mustWriteFile(t, filepath.Join(wt, "lean-toolchain"), tcID+"\n")
+		mustWriteFile(t, filepath.Join(wt, "lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")
+		mustWriteFile(t, filepath.Join(donor, "lean-toolchain"), tcID+"\n")
+		mustWriteFile(t, filepath.Join(donor, "lakefile.lean"), "import Lake\nopen Lake DSL\ndef dyn := 1\npackage app\n")
+		mustWriteFile(t, filepath.Join(donor, ".lake", "build", "lib", "lean", "App.olean"), "x")
+
+		evalCalls := 0
+		_, err := discoverProjectWithOptions(ctx, cacheRoot, wt, donor, discoverOptions{
+			EvalHooks: &lakefile.EvalHooks{
+				AcquireSlot: func(context.Context) (func(), error) {
+					evalCalls++
+					return nil, errors.New("unexpected dynamic lakefile eval for donor without .proof-memory.json")
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("discoverProjectWithOptions: %v", err)
+		}
+		if evalCalls != 0 {
+			t.Fatalf("expected zero donor eval calls when .proof-memory.json is absent, got %d", evalCalls)
 		}
 	})
 }

@@ -134,9 +134,9 @@ func TestMatchCASArtifactStrongerProbingDirections(t *testing.T) {
 			storedKey := seedStrongerCASBundle(t, cacheRoot, tcDigest, "demo", storedPM, nil, "exp-stored", true, true, true)
 			wantMatch := (!query.ir || stored.ir) && (!query.backend || stored.backend) && (!query.unstub || stored.unstub)
 
-			art, matchedKey, ok := MatchCASArtifactAndKey(cacheRoot, tcDigest, "demo", queryPM, nil)
+			art, matchedKey, ok := MatchCASArtifact(cacheRoot, tcDigest, "demo", queryPM, nil, "")
 			if ok != wantMatch {
-				t.Fatalf("stored=%+v query=%+v: MatchCASArtifactAndKey ok=%v, want %v", stored, query, ok, wantMatch)
+				t.Fatalf("stored=%+v query=%+v: MatchCASArtifact ok=%v, want %v", stored, query, ok, wantMatch)
 			}
 			if wantMatch {
 				if matchedKey != storedKey {
@@ -147,9 +147,10 @@ func TestMatchCASArtifactStrongerProbingDirections(t *testing.T) {
 				}
 			}
 
-			art2, ok2 := MatchCASArtifact(cacheRoot, tcDigest, "demo", queryPM, nil)
-			if ok2 != wantMatch || (wantMatch && art2.OleanExportHash != art.OleanExportHash) {
-				t.Fatalf("stored=%+v query=%+v: MatchCASArtifact mismatch ok2=%v", stored, query, ok2)
+			queryExact := ComputeModuleCASKeyForModule(tcDigest, "demo", queryPM, nil)
+			art2, matchedKey2, ok2 := MatchCASArtifact(cacheRoot, tcDigest, "demo", queryPM, nil, queryExact)
+			if ok2 != wantMatch || (wantMatch && (matchedKey2 != matchedKey || art2.OleanExportHash != art.OleanExportHash)) {
+				t.Fatalf("stored=%+v query=%+v: MatchCASArtifact(exactKey) mismatch ok2=%v key2=%q", stored, query, ok2, matchedKey2)
 			}
 
 			strictlyStronger := wantMatch && stored != query
@@ -166,7 +167,7 @@ func TestMatchCASArtifactStrongerProbingDirections(t *testing.T) {
 		weakKey := seedStrongerCASBundle(t, cacheRoot, tcDigest, "demo", weakPM, nil, "exp-weak", false, true, true)
 		seedStrongerCASBundle(t, cacheRoot, tcDigest, "demo", strongPM, nil, "exp-strong", true, true, true)
 
-		art, matchedKey, ok := MatchCASArtifactAndKey(cacheRoot, tcDigest, "demo", weakPM, nil)
+		art, matchedKey, ok := MatchCASArtifact(cacheRoot, tcDigest, "demo", weakPM, nil, "")
 		if !ok || matchedKey != weakKey || art.OleanExportHash != "exp-weak" {
 			t.Fatalf("expected exact weak key hit first, got ok=%v key=%q hash=%q", ok, matchedKey, art.OleanExportHash)
 		}
@@ -178,7 +179,7 @@ func TestMatchCASArtifactStrongerProbingDirections(t *testing.T) {
 		strongKey := seedStrongerCASBundle(t, cacheRoot, tcDigest, "demo", strongPM, nil, "exp-strong", true, true, true)
 		volPM := makePM(false, true, false)
 		volPM.IsVolatile = true
-		if _, _, ok := MatchCASArtifactAndKey(cacheRoot, tcDigest, "demo", volPM, nil); ok {
+		if _, _, ok := MatchCASArtifact(cacheRoot, tcDigest, "demo", volPM, nil, ""); ok {
 			t.Fatalf("volatile module must not match stronger CAS key")
 		}
 		if IsCompatibleStrongerModuleCASKey(tcDigest, "demo", volPM, nil, strongKey) {

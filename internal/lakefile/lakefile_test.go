@@ -510,8 +510,8 @@ lean_exe DemoExe where
 		if libInherit.Name != "LibInherit" || libInherit.IsExe {
 			t.Fatalf("Libs[0] identity = (%q, isExe=%v), want (LibInherit, false)", libInherit.Name, libInherit.IsExe)
 		}
-		if wantDir := filepath.Join(liveProj, "pkgsrc"); libInherit.SrcDir != wantDir || libInherit.RelSrcDir != "pkgsrc" {
-			t.Fatalf("LibInherit srcDir = (%q, %q), want (%q, pkgsrc)", libInherit.SrcDir, libInherit.RelSrcDir, wantDir)
+		if wantDir := filepath.Join(liveProj, "pkgsrc"); libInherit.SrcDir != wantDir {
+			t.Fatalf("LibInherit srcDir = %q, want %q", libInherit.SrcDir, wantDir)
 		}
 		if !reflect.DeepEqual(libInherit.Roots, []string{"LibInherit"}) {
 			t.Fatalf("LibInherit Roots = %#v, want [LibInherit]", libInherit.Roots)
@@ -528,8 +528,8 @@ lean_exe DemoExe where
 		if libOverride.Name != "LibOverride" || libOverride.IsExe {
 			t.Fatalf("Libs[1] identity = (%q, isExe=%v), want (LibOverride, false)", libOverride.Name, libOverride.IsExe)
 		}
-		if wantDir := filepath.Join(liveProj, "pkgsrc", "sub"); libOverride.SrcDir != wantDir || libOverride.RelSrcDir != "pkgsrc/sub" {
-			t.Fatalf("LibOverride srcDir = (%q, %q), want (%q, pkgsrc/sub)", libOverride.SrcDir, libOverride.RelSrcDir, wantDir)
+		if wantDir := filepath.Join(liveProj, "pkgsrc", "sub"); libOverride.SrcDir != wantDir {
+			t.Fatalf("LibOverride srcDir = %q, want %q", libOverride.SrcDir, wantDir)
 		}
 		if !reflect.DeepEqual(libOverride.Roots, []string{"CustomRoot", "OtherRoot"}) {
 			t.Fatalf("LibOverride Roots = %#v, want [CustomRoot OtherRoot]", libOverride.Roots)
@@ -553,8 +553,8 @@ lean_exe DemoExe where
 		if demoExe.Name != "DemoExe" || !demoExe.IsExe {
 			t.Fatalf("Libs[2] identity = (%q, isExe=%v), want (DemoExe, true)", demoExe.Name, demoExe.IsExe)
 		}
-		if wantDir := filepath.Join(liveProj, "pkgsrc", "exe"); demoExe.SrcDir != wantDir || demoExe.RelSrcDir != "pkgsrc/exe" {
-			t.Fatalf("DemoExe srcDir = (%q, %q), want (%q, pkgsrc/exe)", demoExe.SrcDir, demoExe.RelSrcDir, wantDir)
+		if wantDir := filepath.Join(liveProj, "pkgsrc", "exe"); demoExe.SrcDir != wantDir {
+			t.Fatalf("DemoExe srcDir = %q, want %q", demoExe.SrcDir, wantDir)
 		}
 		if !reflect.DeepEqual(demoExe.Roots, []string{"ExeMain"}) {
 			t.Fatalf("DemoExe Roots = %#v, want [ExeMain]", demoExe.Roots)
@@ -1234,6 +1234,41 @@ func TestDelimBalanceEquivalenceAndBadConditions(t *testing.T) {
 	for i, src := range badSrcs {
 		if _, err := parseDeclarativeLean(proj, []byte(src)); !errors.Is(err, ErrEvalRequired) {
 			t.Fatalf("badSrcs[%d]: got err=%v, want ErrEvalRequired", i, err)
+		}
+	}
+}
+
+func TestDeclarativeBOMCRLFAndOptionConstructors(t *testing.T) {
+	proj := t.TempDir()
+	src := "\xEF\xBB\xBFimport Lake\r\nopen Lake DSL\r\npackage bompkg where\r\n" +
+		"  leanOptions := #[\r\n" +
+		"    \u27e8`autoImplicit, .ofBool (false)\u27e9,\r\n" +
+		"    \u27e8`maxHeartbeats, LeanOptionValue.ofNat (400000)\u27e9,\r\n" +
+		"    \u27e8\"quoted,name\", .ofString \"ok\"\u27e9\r\n" +
+		"  ]\r\n" +
+		"lean_lib BomLib\r\n"
+	cfg, err := parseDeclarativeLean(proj, []byte(src))
+	if err != nil {
+		t.Fatalf("parseDeclarativeLean(BOM+CRLF): %v", err)
+	}
+	want := []LeanOption{
+		{Name: "autoImplicit", Value: false},
+		{Name: "maxHeartbeats", Value: int64(400000)},
+		{Name: "quoted,name", Value: "ok"},
+	}
+	if !reflect.DeepEqual(cfg.PkgLeanOpts, want) {
+		t.Fatalf("PkgLeanOpts = %#v, want %#v", cfg.PkgLeanOpts, want)
+	}
+
+	for _, badExpr := range []string{
+		`.ofBool "true"`,
+		`.ofNat true`,
+		`.ofString 42`,
+		`.ofInt 5`,
+	} {
+		bad := "import Lake\nopen Lake DSL\npackage p where\n  leanOptions := #[\u27e8`opt, " + badExpr + "\u27e9]\n"
+		if _, err := parseDeclarativeLean(proj, []byte(bad)); !errors.Is(err, ErrEvalRequired) {
+			t.Fatalf("mismatched constructor %s: got err=%v, want ErrEvalRequired", badExpr, err)
 		}
 	}
 }
