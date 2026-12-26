@@ -324,7 +324,7 @@ func (s *Store) PruneFileStamps(ctx context.Context, maxRows int) (int, error) {
 		return 0, nil
 	}
 
-	res, err := tx.ExecContext(ctx, pruneFileStampsQuery, math.MaxInt64, excess)
+	res, err := tx.ExecContext(ctx, pruneFileStampsQuery, int64(math.MaxInt64), excess)
 	if err != nil {
 		return 0, err
 	}

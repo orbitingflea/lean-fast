@@ -249,7 +249,7 @@ func TestPruneFileStampsOrderAndQueryPlan(t *testing.T) {
 		t.Fatalf("expected only d.olean and e.olean surviving, got %+v", got)
 	}
 
-	prunePlan := explainQueryPlan(t, s.writeDB, pruneFileStampsQuery, math.MaxInt64, 10)
+	prunePlan := explainQueryPlan(t, s.writeDB, pruneFileStampsQuery, int64(math.MaxInt64), 10)
 	if !strings.Contains(prunePlan, "idx_file_stamps_updated") {
 		t.Fatalf("pruneFileStampsQuery plan does not use idx_file_stamps_updated:\n%s", prunePlan)
 	}
