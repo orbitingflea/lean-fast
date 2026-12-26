@@ -1,0 +1,400 @@
+//go:build formal
+
+package tickets
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/orbitingflea/lean-fast/abstract"
+)
+
+func countPref(dir, pref string) int {
+	m, _ := filepath.Glob(filepath.Join(dir, ticketsSubdir, pref+"*"))
+	return len(m)
+}
+
+func waitPref(t *testing.T, dir, pref string, want int) {
+	t.Helper()
+	for dl := time.Now().Add(3 * time.Second); time.Now().Before(dl); time.Sleep(time.Millisecond) {
+		if countPref(dir, pref) >= want {
+			return
+		}
+	}
+	t.Fatalf("timeout waiting for %d %q ticket(s)", want, pref)
+}
+
+func setLimits(t *testing.T, dir string, maxC int, maxR abstract.MiB) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, HostLimitsFile), []byte(fmt.Sprintf(`{"max_concurrent_checks":%d,"max_total_ram_mib":%d}`, maxC, maxR)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func acquireAny(kind string, ctx context.Context, dir string, s *Session, claim abstract.MiB, wait time.Duration) (func() error, abstract.MiB, *abstract.Failure) {
+	switch kind {
+	case "session":
+		x, _, f := AcquireSession(ctx, dir, wait)
+		return x.Release, 0, f
+	case "job-session":
+		x, _, f := AcquireJobSession(ctx, dir, wait)
+		return x.Release, 0, f
+	case "check":
+		l, _, f := AcquireCheck(ctx, dir, claim, wait)
+		return l.Release, l.ClaimMiB(), f
+	case "slot":
+		l, _, f := s.AcquireCheck(ctx, claim, wait)
+		return l.Release, l.ClaimMiB(), f
+	case "conc":
+		l, _, f := s.AcquireConcurrencySlot(ctx, wait)
+		return l.Release, l.ClaimMiB(), f
+	default:
+		l, _, f := AcquireExclusive(ctx, dir, wait)
+		return l.Release, l.ClaimMiB(), f
+	}
+}
+
+func assertFail(t *testing.T, tag string, f *abstract.Failure, k abstract.ErrorKind, r bool) {
+	t.Helper()
+	if f == nil || f.Kind != k || f.Retryable != r {
+		t.Fatalf("%s: got %+v, want {%s retry=%v}", tag, f, k, r)
+	}
+}
+
+func assertLease(t *testing.T, tag string, l *Lease, f *abstract.Failure, ok bool, k abstract.ErrorKind, r bool, claim abstract.MiB) {
+	t.Helper()
+	if ok {
+		if f != nil || l == nil || l.ClaimMiB() != claim {
+			_ = l.Release()
+			t.Fatalf("%s: got (lease=%v claim=%d fail=%+v), want grant claim=%d", tag, l != nil, l.ClaimMiB(), f, claim)
+		}
+		return
+	}
+	if l != nil {
+		_ = l.Release()
+		t.Fatalf("%s: unexpected grant, want %s", tag, k)
+	}
+	assertFail(t, tag, f, k, r)
+}
+
+// TestFormalTicketsAdmissionAndQuotas verifies I1 (exclusivity/session admission),
+// I2 (concurrency/RAM quotas + Inspect), and I3 (queue-jumping) on real locks/waiters.
+func TestFormalTicketsAdmissionAndQuotas(t *testing.T) {
+	if !flockSupported {
+		t.Skip("flock unsupported on this OS")
+	}
+	cases := []struct {
+		name                             string
+		maxC                             int
+		maxR                             abstract.MiB
+		exec, sess, w, sw, ew, swapAfter bool
+		checks                           []abstract.MiB
+	}{
+		{"empty_unbounded", 0, 0, false, false, false, false, false, false, nil},
+		{"empty_bounded", 2, 4, false, false, false, false, false, false, nil},
+		{"exec_only", 2, 4, true, false, false, false, false, false, nil},
+		{"exec_execwait_wait", 2, 4, true, false, true, false, true, false, nil},
+		{"sess_execwait", 2, 4, false, true, false, false, true, false, nil},
+		{"sess_1check", 2, 4, false, true, false, false, false, false, []abstract.MiB{2}},
+		{"sess_1check_execwait", 2, 4, false, true, false, false, true, false, []abstract.MiB{2}},
+		{"sess_fullram_wait", 2, 4, false, true, true, false, false, false, []abstract.MiB{4}},
+		{"sess_fullram_slotwait", 2, 4, false, true, false, true, false, false, []abstract.MiB{4}},
+		{"sess_fullconc", 2, 4, false, true, false, false, false, false, []abstract.MiB{1, 1}},
+		{"sess_wait_and_execwait", 2, 4, false, true, true, false, true, true, []abstract.MiB{4}},
+		{"standalone_execwait", 1, 4, false, false, false, false, true, false, []abstract.MiB{2}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir, ctx := t.TempDir(), context.Background()
+			setLimits(t, dir, c.maxC, c.maxR)
+			var execL *Lease
+			var sess *Session
+			var held []*Lease
+			var stops []func()
+			var res abstract.MiB
+			defer func() {
+				for _, s := range stops {
+					s()
+				}
+				for _, l := range held {
+					_ = l.Release()
+				}
+				_ = sess.Release()
+				_ = execL.Release()
+			}()
+			must := func(f *abstract.Failure) {
+				if f != nil {
+					t.Fatal(f)
+				}
+			}
+			if c.exec {
+				var f *abstract.Failure
+				execL, _, f = AcquireExclusive(ctx, dir, 0)
+				must(f)
+			}
+			if c.sess {
+				var f *abstract.Failure
+				sess, _, f = AcquireSession(ctx, dir, 0)
+				must(f)
+			}
+			for _, m := range c.checks {
+				var l *Lease
+				var f *abstract.Failure
+				if sess != nil {
+					l, _, f = sess.AcquireCheck(ctx, m, 0)
+				} else {
+					l, _, f = AcquireCheck(ctx, dir, m, 0)
+				}
+				must(f)
+				held, res = append(held, l), res+m
+			}
+			for _, w := range []struct {
+				on         bool
+				pref, kind string
+			}{{c.w, "wait-", "check"}, {c.sw, "slot-wait-", "slot"}, {c.ew, "exec-wait-", "exec"}} {
+				if !w.on {
+					continue
+				}
+				want := countPref(dir, w.pref) + 1
+				wctx, cancel := context.WithCancel(ctx)
+				done := make(chan *abstract.Failure, 1)
+				go func(k string) { rel, _, f := acquireAny(k, wctx, dir, sess, 1, 0); _ = rel(); done <- f }(w.kind)
+				waitPref(t, dir, w.pref, want)
+				stops = append(stops, func() { cancel(); <-done })
+			}
+			if c.swapAfter {
+				_ = held[0].Release()
+				l, f := sess.TryAcquireCheck(ctx, 2)
+				must(f)
+				held, res = []*Lease{l}, 2
+			}
+			if snap, err := Inspect(dir); err != nil || snap.ActiveChecks != len(held) || snap.ReservedRamMiB != res || snap.ExclusiveActive != c.exec {
+				t.Fatalf("I2 Inspect=%+v (err=%v), want checks=%d ram=%d exec=%v", snap, err, len(held), res, c.exec)
+			}
+			for _, sp := range []struct {
+				kind string
+				want bool
+			}{{"session", !c.exec && !c.ew}, {"job-session", !c.exec}} {
+				rel, _, f := acquireAny(sp.kind, ctx, dir, nil, 0, time.Nanosecond)
+				_ = rel()
+				if sp.want {
+					must(f)
+				} else {
+					assertFail(t, "I1 "+sp.kind, f, abstract.ErrQueueTimedOut, true)
+				}
+			}
+			lEx, fEx := TryAcquireExclusive(ctx, dir)
+			assertLease(t, "I1 TryAcquireExclusive", lEx, fEx, !c.exec && !c.sess && len(held) == 0 && !c.ew, abstract.ErrQueueTimedOut, true, 0)
+			_ = lEx.Release()
+
+			for _, inSess := range []bool{false, true} {
+				if inSess && sess == nil {
+					continue
+				}
+				for _, cl := range []abstract.MiB{-1, 0, 1, 2, 4, 5} {
+					l, f := func() (*Lease, *abstract.Failure) {
+						if inSess {
+							return sess.TryAcquireCheck(ctx, cl)
+						}
+						l, _, f := AcquireCheck(ctx, dir, cl, time.Nanosecond)
+						return l, f
+					}()
+					tag := fmt.Sprintf("I1-I3 inSess=%v(%d)", inSess, cl)
+					switch {
+					case cl < 0:
+						assertLease(t, tag, l, f, false, abstract.ErrInvalidInput, false, 0)
+					case c.maxR > 0 && cl > c.maxR:
+						assertLease(t, tag, l, f, false, abstract.ErrTotalRamExceeded, false, 0)
+					default:
+						eff := cl
+						if eff == 0 && c.maxR > 0 {
+							eff = c.maxR
+						}
+						blocked := c.ew || c.w || c.sw
+						if inSess {
+							blocked = c.sw || (!c.ew && c.w)
+						}
+						ok := !c.exec && !blocked && (c.maxC == 0 || len(held) < c.maxC) && (c.maxR == 0 || res+eff <= c.maxR)
+						assertLease(t, tag, l, f, ok, abstract.ErrQueueTimedOut, true, eff)
+						if l != nil {
+							if s2, err := Inspect(dir); err != nil || s2.ActiveChecks != len(held)+1 || s2.ReservedRamMiB != res+eff {
+								_ = l.Release()
+								t.Fatalf("I2 post-grant Inspect=%+v err=%v", s2, err)
+							}
+							_ = l.Release()
+						}
+					}
+				}
+			}
+			if sess != nil {
+				ls, fs := sess.TryAcquireConcurrencySlot(ctx)
+				assertLease(t, "I2 TryAcquireConcurrencySlot", ls, fs, !c.exec && !(c.sw || (!c.ew && c.w)) && (c.maxC == 0 || len(held) < c.maxC), abstract.ErrQueueTimedOut, true, 0)
+				_ = ls.Release()
+			}
+		})
+	}
+}
+
+// TestFormalTicketsFIFOOrdering verifies I3 head-of-line FIFO and drain ordering.
+func TestFormalTicketsFIFOOrdering(t *testing.T) {
+	if !flockSupported {
+		t.Skip("flock unsupported on this OS")
+	}
+	ctx := context.Background()
+	enq := func(dir, pref, kind string, want int, s *Session, claim abstract.MiB, ch chan string, tag string, done func()) {
+		go func() {
+			if rel, _, f := acquireAny(kind, ctx, dir, s, claim, 3*time.Second); f != nil {
+				ch <- tag + ":err:" + string(f.Kind)
+			} else {
+				ch <- tag
+				_ = rel()
+			}
+			if done != nil {
+				done()
+			}
+		}()
+		waitPref(t, dir, pref, want)
+	}
+
+	dir := t.TempDir()
+	setLimits(t, dir, 4, 4)
+	h1, _, f1 := AcquireCheck(ctx, dir, 2, 0)
+	h2, _, f2 := AcquireCheck(ctx, dir, 2, 0)
+	if f1 != nil || f2 != nil {
+		t.Fatalf("setup: %+v %+v", f1, f2)
+	}
+	order := make(chan string, 2)
+	enq(dir, "wait-", "check", 1, nil, 4, order, "first-4", nil)
+	enq(dir, "wait-", "check", 2, nil, 1, order, "second-1", nil)
+	_ = h1.Release()
+	select {
+	case got := <-order:
+		_ = h2.Release()
+		t.Fatalf("I3 FIFO violated: %q jumped ahead of first-4", got)
+	case <-time.After(80 * time.Millisecond):
+	}
+	_ = h2.Release()
+	if a, b := <-order, <-order; a != "first-4" || b != "second-1" {
+		t.Fatalf("I3 standalone FIFO = [%s %s], want [first-4 second-1]", a, b)
+	}
+
+	dir = t.TempDir()
+	setLimits(t, dir, 1, 4)
+	sess, _, fs := AcquireSession(ctx, dir, 0)
+	c1, _, fc := sess.AcquireCheck(ctx, 4, 0)
+	if fs != nil || fc != nil {
+		t.Fatalf("setup: %+v %+v", fs, fc)
+	}
+	drainCh, slotDone := make(chan string, 3), make(chan struct{})
+	enq(dir, "wait-", "check", 1, nil, 1, drainCh, "wait", nil)
+	enq(dir, "exec-wait-", "exec", 1, nil, 0, drainCh, "exec", nil)
+	enq(dir, "slot-wait-", "slot", 1, sess, 1, drainCh, "slot", func() { close(slotDone) })
+	_ = c1.Release()
+	<-slotDone
+	_ = sess.Release()
+	if a, b, c := <-drainCh, <-drainCh, <-drainCh; a != "slot" || b != "exec" || c != "wait" {
+		t.Fatalf("I3 drain order = [%s %s %s], want [slot exec wait]", a, b, c)
+	}
+
+	dir = t.TempDir()
+	sess, _, fs = AcquireSession(ctx, dir, 0)
+	if fs != nil {
+		t.Fatal(fs)
+	}
+	exCh := make(chan string, 2)
+	enq(dir, "exec-wait-", "exec", 1, nil, 0, exCh, "e1", nil)
+	enq(dir, "exec-wait-", "exec", 2, nil, 0, exCh, "e2", nil)
+	_ = sess.Release()
+	if a, b := <-exCh, <-exCh; a != "e1" || b != "e2" {
+		t.Fatalf("I3 exclusive FIFO = [%s %s], want [e1 e2]", a, b)
+	}
+}
+
+// TestFormalTicketsDeadlineAndCleanup verifies I4 timeout/cancel classification,
+// zero leaked waiter files, and released-session rejection.
+func TestFormalTicketsDeadlineAndCleanup(t *testing.T) {
+	if !flockSupported {
+		t.Skip("flock unsupported on this OS")
+	}
+	bg := context.Background()
+	for _, e := range []struct {
+		kind, pref string
+		inSess     bool
+	}{
+		{"session", "", false}, {"job-session", "", false}, {"check", "wait-", false},
+		{"slot", "slot-wait-", true}, {"conc", "slot-wait-", true}, {"exec", "exec-wait-", false},
+	} {
+		t.Run(e.kind, func(t *testing.T) {
+			dir := t.TempDir()
+			setLimits(t, dir, 1, 4)
+			var sess *Session
+			var blk *Lease
+			var fs, fl *abstract.Failure
+			if e.inSess {
+				sess, _, fs = AcquireSession(bg, dir, 0)
+				blk, _, fl = sess.AcquireCheck(bg, 4, 0)
+				defer sess.Release()
+			} else {
+				blk, _, fl = AcquireExclusive(bg, dir, 0)
+			}
+			if fs != nil || fl != nil {
+				t.Fatalf("setup: %+v %+v", fs, fl)
+			}
+			defer blk.Release()
+			run := func(c context.Context, w time.Duration) *abstract.Failure {
+				rel, _, f := acquireAny(e.kind, c, dir, sess, 1, w)
+				_ = rel()
+				return f
+			}
+			cctx, cancel := context.WithCancel(bg)
+			cancel()
+			assertFail(t, "I4 pre-cancel", run(cctx, time.Second), abstract.ErrCanceled, false)
+			dctx, dc := context.WithDeadline(bg, time.Now().Add(-time.Second))
+			defer dc()
+			assertFail(t, "I4 pre-deadline", run(dctx, time.Second), abstract.ErrTimedOut, true)
+			assertFail(t, "I4 maxQueueWait", run(bg, 40*time.Millisecond), abstract.ErrQueueTimedOut, true)
+			for _, cancelMode := range []bool{true, false} {
+				wctx, wc := context.WithTimeout(bg, 45*time.Millisecond)
+				if cancelMode {
+					wc()
+					wctx, wc = context.WithCancel(bg)
+				}
+				done := make(chan *abstract.Failure, 1)
+				go func() { done <- run(wctx, 0) }()
+				if cancelMode {
+					if e.pref != "" {
+						waitPref(t, dir, e.pref, 1)
+					} else {
+						time.Sleep(15 * time.Millisecond)
+					}
+					wc()
+				}
+				f := <-done
+				wc()
+				if cancelMode {
+					assertFail(t, "I4 mid-wait cancel", f, abstract.ErrCanceled, false)
+				} else {
+					assertFail(t, "I4 mid-wait deadline", f, abstract.ErrTimedOut, true)
+				}
+			}
+			for _, p := range []string{"wait-", "slot-wait-", "exec-wait-"} {
+				if n := countPref(dir, p); n != 0 {
+					t.Fatalf("I4 leaked %d %q ticket(s)", n, p)
+				}
+			}
+		})
+	}
+	sess, _, fs := AcquireSession(bg, t.TempDir(), 0)
+	if fs != nil {
+		t.Fatal(fs)
+	}
+	_ = sess.Release()
+	_, f1 := sess.TryAcquireCheck(bg, 1)
+	assertFail(t, "I2/I4 released TryAcquireCheck", f1, abstract.ErrInvalidInput, false)
+	_, f2 := sess.TryAcquireConcurrencySlot(bg)
+	assertFail(t, "I2/I4 released TryAcquireConcurrencySlot", f2, abstract.ErrInvalidInput, false)
+}
