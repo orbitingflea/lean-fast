@@ -34,6 +34,8 @@ const (
 	// must reach before SweepDeadWorktrees or EnforceBudget treats it as stale.
 	defaultOrphanTempGrace = time.Hour
 
+	defaultExactWalkInterval = time.Hour
+
 	// defaultBusyTimeoutMs is the SQLite PRAGMA busy_timeout in milliseconds.
 	defaultBusyTimeoutMs = 5000
 
@@ -105,7 +107,8 @@ CREATE TABLE IF NOT EXISTS worktrees (
 CREATE TABLE IF NOT EXISTS eviction_counters (
 	id INTEGER PRIMARY KEY CHECK (id = 1),
 	evicted_total INTEGER NOT NULL DEFAULT 0 CHECK (evicted_total >= 0),
-	evicted_under_24h INTEGER NOT NULL DEFAULT 0 CHECK (evicted_under_24h >= 0)
+	evicted_under_24h INTEGER NOT NULL DEFAULT 0 CHECK (evicted_under_24h >= 0),
+	last_exact_walk_unix INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS file_stamps (
@@ -129,6 +132,7 @@ type openConfig struct {
 	nowFn               func() time.Time
 	touchInterval       time.Duration
 	orphanTempGrace     time.Duration
+	exactWalkInterval   time.Duration
 	incVacuumBatchPages int
 }
 
@@ -174,6 +178,17 @@ func WithIncrementalVacuumBatch(pages int) Option {
 	}
 }
 
+// WithExactWalkInterval sets the minimum elapsed time between periodic exact
+// modules/ walks in EnforceBudget; zero or negative values walk every call.
+func WithExactWalkInterval(d time.Duration) Option {
+	return func(c *openConfig) {
+		if d < 0 {
+			d = 0
+		}
+		c.exactWalkInterval = d
+	}
+}
+
 // StoreStats holds a read-only point-in-time snapshot of cache size and counters.
 // CacheDiskBytes measures the LRU-budgeted footprint (cache.sqlite, -wal, -shm,
 // and <cacheDir>/modules/, deduplicated by inode). Live worktree scratch space
@@ -205,6 +220,7 @@ type Store struct {
 	nowFn               func() time.Time
 	touchInterval       time.Duration
 	orphanTempGrace     time.Duration
+	exactWalkInterval   time.Duration
 	incVacuumBatchPages int
 
 	// opMu lets ordinary reads/writes run concurrently against WAL while
@@ -223,6 +239,7 @@ func resolveOpenConfig(opts []Option) openConfig {
 		nowFn:               time.Now,
 		touchInterval:       defaultTouchInterval,
 		orphanTempGrace:     defaultOrphanTempGrace,
+		exactWalkInterval:   defaultExactWalkInterval,
 		incVacuumBatchPages: defaultIncrementalVacuumPages,
 	}
 	for _, opt := range opts {
@@ -335,6 +352,7 @@ func Open(cacheDir string, opts ...Option) (*Store, error) {
 		nowFn:               cfg.nowFn,
 		touchInterval:       cfg.touchInterval,
 		orphanTempGrace:     cfg.orphanTempGrace,
+		exactWalkInterval:   cfg.exactWalkInterval,
 		incVacuumBatchPages: cfg.incVacuumBatchPages,
 		writeDB:             writeDB,
 		readDB:              readDB,
@@ -547,12 +565,15 @@ func ensureSchemaV1(ctx context.Context, db *sql.DB, nowUnix int64) error {
 		`).Scan(&cnt); err == nil && cnt == 10 {
 			var counterRows int
 			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM eviction_counters WHERE id = 1`).Scan(&counterRows); err == nil && counterRows == 1 {
-				return nil
+				return ensureEvictionCountersColumns(ctx, db)
 			}
 		}
 	}
 	if err := applySchemaV1(ctx, db, nowUnix); err != nil {
 		return fmt.Errorf("store: migrate schema v1: %w", err)
+	}
+	if err := ensureEvictionCountersColumns(ctx, db); err != nil {
+		return fmt.Errorf("store: migrate eviction_counters: %w", err)
 	}
 	if err := db.QueryRowContext(ctx, `SELECT version FROM schema_meta WHERE id = 1`).Scan(&version); err != nil {
 		return fmt.Errorf("store: verify schema_meta: %w", err)
@@ -561,6 +582,53 @@ func ensureSchemaV1(ctx context.Context, db *sql.DB, nowUnix int64) error {
 		return fmt.Errorf("%w: found v%d, supported v%d", ErrUnsupportedSchema, version, SchemaVersion)
 	}
 	return nil
+}
+
+func hasEvictionCountersColumn(ctx context.Context, q rowQuerier, colName string) (bool, error) {
+	rows, err := q.QueryContext(ctx, `PRAGMA table_info(eviction_counters)`)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var (
+			cid     int
+			name    string
+			colType string
+			notNull int
+			dflt    sql.NullString
+			pk      int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == colName {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func ensureEvictionCountersColumns(ctx context.Context, db *sql.DB) error {
+	present, err := hasEvictionCountersColumn(ctx, db, "last_exact_walk_unix")
+	if err != nil || present {
+		return err
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	present, err = hasEvictionCountersColumn(ctx, tx, "last_exact_walk_unix")
+	if err != nil || present {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE eviction_counters ADD COLUMN last_exact_walk_unix INTEGER`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func buildDSN(dbPath string, readOnly, forInit bool) string {
@@ -676,6 +744,7 @@ func OpenReadOnly(ctx context.Context, cacheDir string, opts ...Option) (*Store,
 		nowFn:               cfg.nowFn,
 		touchInterval:       cfg.touchInterval,
 		orphanTempGrace:     cfg.orphanTempGrace,
+		exactWalkInterval:   cfg.exactWalkInterval,
 		incVacuumBatchPages: cfg.incVacuumBatchPages,
 		readDB:              readDB,
 	}, nil

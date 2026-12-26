@@ -657,7 +657,7 @@ func (s *Store) planDeadWorktreeSweep(ctx context.Context, now time.Time) (deadW
 	// Track live top-level segment names inside modulesDir so a registered module
 	// starting with "tmp." or "run." is never swept as an orphan temp entry.
 	liveModuleRoots := make(map[string]struct{})
-	modRows, err := s.readDB.QueryContext(ctx, `SELECT rel_dir FROM modules`)
+	modRows, err := s.readDB.QueryContext(ctx, tempModuleRelDirsQuery)
 	if err != nil {
 		return plan, err
 	}
@@ -686,6 +686,14 @@ func (s *Store) planDeadWorktreeSweep(ctx context.Context, now time.Time) (deadW
 	}
 	return plan, nil
 }
+
+const tempModuleRelDirsQuery = `
+SELECT rel_dir FROM modules
+WHERE rel_dir >= 'tmp.' AND rel_dir < 'tmp/'
+UNION ALL
+SELECT rel_dir FROM modules
+WHERE rel_dir >= 'run.' AND rel_dir < 'run/'
+`
 
 const orphanLivePIDMaxAge = 24 * time.Hour
 
