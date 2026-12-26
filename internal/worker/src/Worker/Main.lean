@@ -219,8 +219,15 @@ private def runCheckBody
 
   let initAudit ← auditRuntimeLinters (linterBaseline warm) cstate.env exploreOpts
   let skipStubReplay :=
-    (hasSubstr ictx.inputString "#print" && hasSubstr ictx.inputString "axioms") ||
+    hasSubstr ictx.inputString "#print" ||
+    hasSubstr ictx.inputString "#reduce" ||
     hasSubstr ictx.inputString "collectAxioms" ||
+    hasSubstr ictx.inputString "CollectAxioms" ||
+    hasSubstr ictx.inputString "ExportedAxiomsState" ||
+    hasSubstr ictx.inputString "exportedAxiomsExt" ||
+    hasSubstr ictx.inputString "elabPrintAxioms" ||
+    hasSubstr ictx.inputString "printAxiomsOf" ||
+    hasSubstr ictx.inputString "backward.dsimp.useDefEqAttr" ||
     hasSubstr ictx.inputString "#min_imports" ||
     hasSubstr ictx.inputString "logAllMinImports" ||
     hasSubstr ictx.inputString "minImportsRequests"
@@ -318,12 +325,12 @@ private def runCheckBody
     let cls := classifyCommand cmdStx sc parseHadErr
 
     match cls with
-    | .stubbableTheorem hasAttrs hdrDigest doclessDigest =>
+    | .stubbableTheorem hdrDigest doclessDigest =>
       theoremsTotal := theoremsTotal + 1
       let (anchorByte, clampedEnd) :=
         computeClampedSpanBounds ictx.fileMap srcBytes.size beginPos psNext.pos cmdStx
       let spanDigest := computeCommandSpanDigest srcBytes anchorByte clampedEnd doclessDigest
-      let identHash := computeIdentResolutionHash cstate.env sc cmdStx
+      let (identHash, surfaceConsts) := computeIdentResolutionHashAndSurfaceConsts cstate.env sc cmdStx
       let keyHex := computeProofCacheKeyHex
         warm.toolchainDigest warm.externalEnvDigest req.localModAutoDigest req.trackedInputsDigest
         warm.isModule modName req.packageName scopeFp fileAutoDigest identHash spanDigest
@@ -361,7 +368,7 @@ private def runCheckBody
         optsDirty := true
         let miss? : Option DeferredMiss :=
           if !allowCacheUse || parseHadErr || raw.syncErr then none
-          else some { keyHex, anchorByte, clampedEnd, preEnv, postEnv := cstate.env }
+          else some { keyHex, anchorByte, clampedEnd, preEnv, postEnv := cstate.env, surfaceConsts }
         outcomes := outcomes.push (some {
           cmdIdx := curIdx
           cmdStx := cmdStx
@@ -369,12 +376,11 @@ private def runCheckBody
           parseErr := parseErr
           payload := .asyncCmd raw parseHadErr preEnv cstate.env true false miss?
         })
-      if hasAttrs then
-        let mut hb := HashBuf.putStr HashBuf.empty "LFTHMAUTO"
-        hb := HashBuf.putRaw32 hb fileAutoDigest
-        hb := HashBuf.putRaw32 hb scopeFp
-        hb := HashBuf.putRaw32 hb hdrDigest
-        fileAutoDigest := sha256 hb
+      let mut hb := HashBuf.putStr HashBuf.empty "LFTHMAUTO"
+      hb := HashBuf.putRaw32 hb fileAutoDigest
+      hb := HashBuf.putRaw32 hb scopeFp
+      hb := HashBuf.putRaw32 hb hdrDigest
+      fileAutoDigest := sha256 hb
 
     | .pureNoop =>
       let preEnv := cstate.env
@@ -504,7 +510,7 @@ private def runCheckBody
             if !req.noCache && !parseHadErr && !bypassProofCache then
               if let some rec ← buildTheoremCacheRecord?
                   ictx m.anchorByte m.clampedEnd m.preEnv m.postEnv addedTop addedFull sorryOwners
-                  localModIdxs phase2Memo localAxiomOverlay axMemoRef cmdMsgs then
+                  m.surfaceConsts localModIdxs phase2Memo localAxiomOverlay axMemoRef cmdMsgs then
                 pendingProofStores := pendingProofStores.push (m.keyHex, rec)
           else if cmdHadSorryMsg then
             if let some a0 := addedTop[0]? then
@@ -956,13 +962,13 @@ unsafe def main (args : List String) : IO UInt32 := do
           if let some tk := tk? then
             tk.trigger
       | "shutdown" =>
-        let allC ← activeCancels.atomically do return (← get).toArray.map Prod.snd
-        for c in allC do
-          c.trigger
         break
       | _ =>
         pure ()
 
+  let allC ← activeCancels.atomically do return (← get).toArray.map Prod.snd
+  for c in allC do
+    c.trigger
   drainPendingProofGets
   let remaining ← inFlightTasks.atomically get
   for t in remaining do

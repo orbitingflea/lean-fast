@@ -302,7 +302,8 @@ private partial def collectDeclIdNsScopes (currNs : Name) (stx : Syntax) (acc : 
     out
   | _ => acc
 
-def computeIdentResolutionHash (env : Environment) (sc : Scope) (cmdStx : Syntax) : ByteArray := Id.run do
+def computeIdentResolutionHashAndSurfaceConsts (env : Environment) (sc : Scope) (cmdStx : Syntax) :
+    ByteArray × Array Name := Id.run do
   let (rawIds, extraNs) := collectSurfaceIdentsAndOpens cmdStx #[] #[]
   let sortedIds := rawIds.qsort Name.lt
   let mut dedupIds : Array Name := #[]
@@ -310,9 +311,9 @@ def computeIdentResolutionHash (env : Environment) (sc : Scope) (cmdStx : Syntax
     if dedupIds.back? != some id then
       dedupIds := dedupIds.push id
   let envLookup := env.setExporting false
+  let scopes := collectDeclIdNsScopes sc.currNamespace cmdStx #[sc.currNamespace]
   let mut nsAncestors : Array Name := #[]
   if !extraNs.isEmpty then
-    let scopes := collectDeclIdNsScopes sc.currNamespace cmdStx #[sc.currNamespace]
     let mut seenAnc : NameSet := {}
     for effNs in scopes do
       for a in collectNamespaceAncestors effNs do
@@ -321,9 +322,6 @@ def computeIdentResolutionHash (env : Environment) (sc : Scope) (cmdStx : Syntax
           nsAncestors := nsAncestors.push a
   let mut openDecls := sc.openDecls
   let mut b := HashBuf.putStr HashBuf.empty "LFIDENTv2"
-  -- `linter.ambiguousOpen` probes `env.isNamespace (pfx ++ id)` across every scope prefix `pfx`
-  -- of `currNamespace`, which `plainValueDecl` definitions in sibling namespaces mutate without
-  -- touching `fileAutoDigest` or `resolveGlobalName` on body identifiers.
   b := HashBuf.putNat b extraNs.size
   for ns in extraNs do
     b := HashBuf.putName b ns
@@ -339,6 +337,8 @@ def computeIdentResolutionHash (env : Environment) (sc : Scope) (cmdStx : Syntax
     let resolvedForScope := if resPriv.isEmpty then [ns] else resPriv
     for r in resolvedForScope do
       openDecls := OpenDecl.simple r [] :: openDecls
+  let mut surfaceConsts : Array Name := #[]
+  let mut seenConsts : NameSet := {}
   b := HashBuf.putNat b dedupIds.size
   for id in dedupIds do
     b := HashBuf.putName b id
@@ -349,7 +349,16 @@ def computeIdentResolutionHash (env : Environment) (sc : Scope) (cmdStx : Syntax
       b := HashBuf.putNat b projs.length
       for p in projs do
         b := HashBuf.putStr b p
-  return sha256 b
+      if !seenConsts.contains resolved then
+        seenConsts := seenConsts.insert resolved
+        surfaceConsts := surfaceConsts.push resolved
+    for i in [1:scopes.size] do
+      let extraCands := ResolveName.resolveGlobalName envLookup sc.opts scopes[i]! openDecls id
+      for (resolved, _) in extraCands do
+        if !seenConsts.contains resolved then
+          seenConsts := seenConsts.insert resolved
+          surfaceConsts := surfaceConsts.push resolved
+  return (sha256 b, surfaceConsts)
 
 -- Lean 4.36 `MutualDef.lean:1537` attaches implicit `@[defeq]` iff `declVal` syntactically matches
 -- `:= rfl`; including this bit in `headerNorm` invalidates downstream `dsimp`/`simp` when a theorem
@@ -375,15 +384,13 @@ private def mkThmHeaderDigest (mods idStx sigStx valStx : Syntax) : ByteArray :=
   b := HashBuf.putBool b (isSyntacticRfl valStx)
   return sha256 b
 
-private def matchSingleTheoremStx? (stx : Syntax) (sc : Scope) : Option (Bool × ByteArray) := Id.run do
-  -- Shape 1a: standard `Command.declaration` wrapping `Command.theorem`.
+private def matchSingleTheoremStx? (stx : Syntax) : Option ByteArray := Id.run do
   if stx.isOfKind ``Parser.Command.declaration && stx.getNumArgs == 2 then
     let mods := stx[0]
     let decl := stx[1]
     if mods.isOfKind ``Parser.Command.declModifiers &&
        decl.isOfKind ``Parser.Command.theorem && decl.getNumArgs == 4 then
-      return some (declModsHaveAttrs mods sc, mkThmHeaderDigest mods decl[1] decl[2] decl[3])
-  -- Shape 1b: Mathlib/Batteries `syntax declModifiers group("lemma " declId declSig declVal)`.
+      return some (mkThmHeaderDigest mods decl[1] decl[2] decl[3])
   if stx.getNumArgs == 2 && stx[0].isOfKind ``Parser.Command.declModifiers then
     let mods := stx[0]
     let body := stx[1]
@@ -392,14 +399,13 @@ private def matchSingleTheoremStx? (stx : Syntax) (sc : Scope) : Option (Bool ×
         if body[1].isOfKind ``Parser.Command.declId &&
            body[2].isOfKind ``Parser.Command.declSig &&
            isDeclValSyntax body[3] then
-          return some (declModsHaveAttrs mods sc, mkThmHeaderDigest mods body[1] body[2] body[3])
-  -- Shape 2: flat custom `macro mods:declModifiers "lemma" id:declId sig:declSig val:declVal`.
+          return some (mkThmHeaderDigest mods body[1] body[2] body[3])
   if stx.getNumArgs == 5 && stx[0].isOfKind ``Parser.Command.declModifiers then
     if let .atom _ "lemma" := stx[1] then
       if stx[2].isOfKind ``Parser.Command.declId &&
          stx[3].isOfKind ``Parser.Command.declSig &&
          isDeclValSyntax stx[4] then
-        return some (declModsHaveAttrs stx[0] sc, mkThmHeaderDigest stx[0] stx[2] stx[3] stx[4])
+        return some (mkThmHeaderDigest stx[0] stx[2] stx[3] stx[4])
   return none
 
 private def isPureScopeOnlyCmd (k : Name) : Bool :=
@@ -443,7 +449,7 @@ private def applySetOptionStx (opts : Options) (stx : Syntax) : Options :=
 
 inductive CmdClass where
   | pureNoop
-  | stubbableTheorem (hasAttrs : Bool) (headerDigest : ByteArray) (fullDigest : ByteArray)
+  | stubbableTheorem (headerDigest : ByteArray) (fullDigest : ByteArray)
   | plainValueDecl
   | automationMutator (fullDigest : ByteArray)
   deriving Inhabited
@@ -455,37 +461,35 @@ partial def classifyCommand (stx : Syntax) (sc : Scope) (parseHadErr : Bool) : C
   let k := stx.getKind
   if isPureQueryCmd k || isPureScopeOnlyCmd k then
     return .pureNoop
-  -- Deprecated old section variable mode allows proof-body references to alter theorem binders,
-  -- breaking header/body independence under `debug.proofAsSorry = true`.
-  let allowStub := !(sc.opts.getBool `deprecated.oldSectionVars false)
+  let allowStub :=
+    !(sc.opts.getBool `deprecated.oldSectionVars false) &&
+    sc.opts.getBool `backward.dsimp.useDefEqAttr true
   if allowStub then
-    if let some (hasAttrs, hdr) := matchSingleTheoremStx? stx sc then
-      return .stubbableTheorem hasAttrs hdr full
+    if let some hdr := matchSingleTheoremStx? stx then
+      return .stubbableTheorem hdr full
     if k == ``Parser.Command.mutual && stx.getNumArgs >= 3 then
       let elems := stx[1].getArgs
       if !elems.isEmpty then
         let mut allThms := true
-        let mut anyAttrs := false
         let mut hb := HashBuf.putStr HashBuf.empty "LFMUTTHMv1"
         hb := HashBuf.putNat hb elems.size
         for e in elems do
-          match matchSingleTheoremStx? e sc with
-          | some (ha, hd) =>
-            anyAttrs := anyAttrs || ha
+          match matchSingleTheoremStx? e with
+          | some hd =>
             hb := HashBuf.putRaw32 hb hd
           | none =>
             allThms := false
         if allThms then
-          return .stubbableTheorem anyAttrs (sha256 hb) full
+          return .stubbableTheorem (sha256 hb) full
     if k == ``Parser.Command.in && stx.getNumArgs == 3 then
       let c1 := stx[0]
       let c2 := stx[2]
       if isPureInPrefixCmd c1.getKind then
         let sc2 := { sc with opts := applySetOptionStx sc.opts c1 }
         match classifyCommand c2 sc2 false with
-        | .stubbableTheorem hasAttrs hdr _ =>
+        | .stubbableTheorem hdr _ =>
           let hb := HashBuf.putRaw32 (HashBuf.putRaw32 (HashBuf.putStr HashBuf.empty "LFINv1") (syntaxDoclessDigest c1)) hdr
-          return .stubbableTheorem hasAttrs (sha256 hb) full
+          return .stubbableTheorem (sha256 hb) full
         | _ => pure ()
   if k == ``Parser.Command.declaration && stx.getNumArgs == 2 then
     let mods := stx[0]
@@ -611,31 +615,30 @@ private def reducibilityStatusByte : Lean.ReducibilityStatus → UInt8
 def putConstModifierTags (buf : ByteArray) (envPriv envPub : Environment) (c : Name) : ByteArray :=
   let isPub := (envPub.findAsync? c (skipRealize := true)).isSome
   let hasDefEq := Lean.defeqAttr.hasTag envPriv c
+  let hasBackwardDefEq := Lean.backwardDefeqAttr.hasTag envPriv c
   let isMeta := Lean.isMarkedMeta envPriv c
   let isNoncomp := Lean.isNoncomputable envPriv c (asyncMode := .local)
   let isProt := Lean.isProtected envPriv c
   let redB := reducibilityStatusByte (Lean.getReducibilityStatusCore envPriv c)
   let buf := HashBuf.putBool buf isPub
   let buf := HashBuf.putBool buf hasDefEq
+  let buf := HashBuf.putBool buf hasBackwardDefEq
   let buf := HashBuf.putBool buf isMeta
   let buf := HashBuf.putBool buf isNoncomp
   let buf := HashBuf.putBool buf isProt
   buf.push redB
 
--- `(env.setExporting false).findAsync? c (skipRealize := true)` is mandatory so private and
--- non-`@[expose]` definitions in a `module` file expose their full `DefinitionVal.value` while
--- theorems hash only their signature + `defeqAttr` (preserving proof irrelevance).
-partial def computeMerkleConstSig
+private partial def computeMerkleConstSigCore
     (envPriv : Environment) (envPub : Environment)
     (localModIdxs : Std.HashSet ModuleIdx)
-    (memoRef : IO.Ref MerkleState) (c : Name) : BaseIO (Option ByteArray) := do
+    (memoRef : IO.Ref MerkleState) (c : Name) : BaseIO (Option (ByteArray × Bool)) := do
   unless isTrackedConst envPriv localModIdxs c do
     return none
   let st ← memoRef.get
   if let some d := st.memo.find? c then
-    return some d
+    return some (d, false)
   if st.visiting.contains c then
-    return some (sha256 (HashBuf.putName (HashBuf.putStr HashBuf.empty "LFCYCLE") c))
+    return some (sha256 (HashBuf.putName (HashBuf.putStr HashBuf.empty "LFCYCLE") c), true)
   let some ainfo := envPriv.findAsync? c (skipRealize := true) | return none
   memoRef.modify fun s => { s with visiting := s.visiting.insert c }
 
@@ -700,41 +703,49 @@ partial def computeMerkleConstSig
 
   let sortedUsed := usedArr.qsort Name.lt
   let mut depPairs : Array (Name × ByteArray) := #[]
+  let mut hitCycle := false
   let mut prev : Option Name := none
   for u in sortedUsed do
     if prev != some u && u != c then
       prev := some u
-      if let some ud ← resolveTrackedConstOrParentSig envPriv envPub localModIdxs memoRef u then
+      if let some (ud, cyc) ← resolveTrackedConstOrParentSig envPriv envPub localModIdxs memoRef u then
         depPairs := depPairs.push ud
+        if cyc then
+          hitCycle := true
   b := HashBuf.putNat b depPairs.size
   for (dn, dd) in depPairs do
     b := HashBuf.putName b dn
     b := HashBuf.putRaw32 b dd
 
   let digest := sha256 b
-  memoRef.modify fun s => { memo := s.memo.insert c digest, visiting := s.visiting.erase c }
-  return some digest
+  memoRef.modify fun s =>
+    { memo := if hitCycle then s.memo else s.memo.insert c digest
+      visiting := s.visiting.erase c }
+  return some (digest, hitCycle)
 where
-  -- Tactics like `simp [g]` reference realized equational theorems `g.eq_1` that do not yet exist
-  -- in `preEnv` before elaboration; resolving `g.eq_1` upward to its owning declaration `g` binds
-  -- the dependency cleanly to `g`'s definition signature without failing lookup in a fresh check.
   resolveTrackedConstOrParentSig
       (envPriv envPub : Environment) (localModIdxs : Std.HashSet ModuleIdx)
-      (memoRef : IO.Ref MerkleState) (u : Name) : BaseIO (Option (Name × ByteArray)) := do
+      (memoRef : IO.Ref MerkleState) (u : Name) : BaseIO (Option ((Name × ByteArray) × Bool)) := do
     unless isTrackedConst envPriv localModIdxs u do
       return none
-    if let some d ← computeMerkleConstSig envPriv envPub localModIdxs memoRef u then
-      return some (u, d)
+    if let some (d, cyc) ← computeMerkleConstSigCore envPriv envPub localModIdxs memoRef u then
+      return some ((u, d), cyc)
     let mut cur := u.getPrefix
     while !cur.isAnonymous do
       if !isTrackedConst envPriv localModIdxs cur then
         return none
       if (envPriv.findAsync? cur (skipRealize := true)).isSome then
-        if let some d ← computeMerkleConstSig envPriv envPub localModIdxs memoRef cur then
-          return some (cur, d)
+        if let some (d, cyc) ← computeMerkleConstSigCore envPriv envPub localModIdxs memoRef cur then
+          return some ((cur, d), cyc)
         return none
       cur := cur.getPrefix
     return none
+
+def computeMerkleConstSig
+    (envPriv : Environment) (envPub : Environment)
+    (localModIdxs : Std.HashSet ModuleIdx)
+    (memoRef : IO.Ref MerkleState) (c : Name) : BaseIO (Option ByteArray) := do
+  return (← computeMerkleConstSigCore envPriv envPub localModIdxs memoRef c).map Prod.fst
 
 
 end LeanFastWorker
