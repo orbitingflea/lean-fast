@@ -1230,6 +1230,35 @@ func TestDonorBaselineInheritedWithoutLibLean(t *testing.T) {
 		t.Fatalf("expected User rippled when donor commit diverged, got %v", promotedDiverged)
 	}
 
+	wtC2 := filepath.Join(wtParent, "wt-c2")
+	runGit(t, donor, "worktree", "add", "--detach", wtC2, "HEAD")
+	defer func() {
+		_ = exec.Command("git", "-C", donor, "worktree", "remove", "--force", wtC2).Run()
+	}()
+	wtC2Ov, _, _, err := overlayPaths(cacheDir, wtC2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userPlan := &CheckPlan{
+		Levels: [][]PlannedModule{{{Module: "User", IsTarget: true, HasAnalysis: true}}},
+		Layout: donorLayout,
+	}
+	runGit(t, donor, "checkout", "HEAD~1")
+	store.Update(donorLayout, userPlan, map[string]bool{"User": true}, map[string]ResolvedModuleArtifact{"User": {OleanExportHash: "u1"}})
+	runGit(t, donor, "checkout", "-")
+	store.Update(donorLayout, plan, map[string]bool{"Base": true}, waveV2)
+	mixedLayout := &ProjectLayout{ProjectRoot: wtC2, OverlayRoot: wtC2Ov, DonorOverlayLib: ol}
+	if got := store.Load(mixedLayout); len(got) != 0 {
+		t.Fatalf("expected mixed-HEAD donor baseline not to be partially inherited, got %+v", got)
+	}
+	_, promotedMixed, err := NextRippleTargets(plan, store.Load(mixedLayout), waveV2, &rev, nil, nil)
+	if err != nil {
+		t.Fatalf("NextRippleTargets mixed donor baseline: %v", err)
+	}
+	if !slices.Equal(promotedMixed, []string{"User"}) {
+		t.Fatalf("expected User rippled when donor baseline has mixed commits, got %v", promotedMixed)
+	}
+
 	recorded := t.TempDir()
 	mustWriteFile(t, filepath.Join(recorded, "lean-toolchain"), "tc\n")
 	recOv, _, _, err := overlayPaths(cacheDir, recorded)

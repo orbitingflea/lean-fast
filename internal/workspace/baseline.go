@@ -163,20 +163,16 @@ func (b *BaselineStore) Load(layout *ProjectLayout) map[string]ModuleBaseline {
 	}
 	out := make(map[string]ModuleBaseline, max(len(rawDonor), len(wt)))
 	if len(rawDonor) > 0 {
-		hasCleanHead := false
-		for _, mb := range rawDonor {
-			if mb.CleanGitHead != "" {
-				hasCleanHead = true
-				break
-			}
-		}
-		if hasCleanHead {
-			if wtHead := gitHeadCommit(layout.ProjectRoot); wtHead != "" {
-				for mod, mb := range rawDonor {
-					if mb.CleanGitHead == wtHead {
-						out[mod] = mb
-					}
+		if wtHead := gitHeadCommit(layout.ProjectRoot); wtHead != "" {
+			allMatch := true
+			for _, mb := range rawDonor {
+				if mb.CleanGitHead != wtHead {
+					allMatch = false
+					break
 				}
+			}
+			if allMatch {
+				maps.Copy(out, rawDonor)
 			}
 		}
 	}
