@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -846,55 +847,72 @@ func (c *externalImportCache) fallbackDirTreeHash(searchDir string) (Hash256, er
 	return sum, nil
 }
 
-func (c *externalImportCache) seedCacheKey(seeds []string, localMods map[string]bool) Hash256 {
+func (c *externalImportCache) seedCacheKey(tc Toolchain, seeds []string, localMods map[string]bool) (Hash256, bool) {
 	sortedSeeds := make([]string, 0, len(seeds))
-	seen := make(map[string]bool, len(seeds))
 	for _, s := range seeds {
-		if s == "" || localMods[s] || seen[s] {
+		if s == "" {
 			continue
 		}
-		seen[s] = true
+		if localMods[s] {
+			return Hash256{}, false
+		}
 		sortedSeeds = append(sortedSeeds, s)
 	}
-	sort.Strings(sortedSeeds)
-
-	sortedLocal := make([]string, 0, len(localMods))
-	for m, ok := range localMods {
-		if ok {
-			sortedLocal = append(sortedLocal, m)
-		}
-	}
-	sort.Strings(sortedLocal)
+	slices.Sort(sortedSeeds)
+	sortedSeeds = slices.Compact(sortedSeeds)
 
 	h := sha256.New()
 	fsutil.WriteFramed(h, []byte("ext_imports_v1"))
+	fsutil.WriteFramed(h, tc.Digest[:])
 	fsutil.WriteUint64(h, uint64(len(sortedSeeds)))
 	for _, s := range sortedSeeds {
 		fsutil.WriteFramed(h, []byte(s))
 	}
-	fsutil.WriteUint64(h, uint64(len(sortedLocal)))
-	for _, m := range sortedLocal {
-		fsutil.WriteFramed(h, []byte(m))
-	}
 	var key Hash256
 	copy(key[:], h.Sum(nil))
-	return key
+	return key, true
+}
+
+func (c *externalImportCache) hasLocalCollision(localMods map[string]bool) bool {
+	if len(localMods) == 0 || len(c.mods) == 0 {
+		return false
+	}
+	if len(localMods) <= len(c.mods) {
+		for m, isLocal := range localMods {
+			if isLocal {
+				if _, resolved := c.mods[m]; resolved {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for m := range c.mods {
+		if localMods[m] {
+			return true
+		}
+	}
+	return false
 }
 
 // computeDigest hashes the transitive external module closure starting from seedModules,
 // excluding any module listed in localMods (which are hashed via their local export digests).
-// Identical closures are memoized within a single PlanCheck call.
+// Identical unrestricted closures are memoized within a single PlanCheck call.
 func (c *externalImportCache) computeDigest(tc Toolchain, seedModules []string, localMods map[string]bool) (Hash256, error) {
-	cacheKey := c.seedCacheKey(seedModules, localMods)
-	if sum, hit := c.digestBySeeds[cacheKey]; hit {
-		return sum, nil
+	cacheKey, cacheable := c.seedCacheKey(tc, seedModules, localMods)
+	if cacheable {
+		if sum, hit := c.digestBySeeds[cacheKey]; hit && !c.hasLocalCollision(localMods) {
+			return sum, nil
+		}
 	}
 	extDigestComputeCounter.Add(1)
-	out, err := c.computeDigestUncached(tc, seedModules, localMods)
+	out, stoppedByLocal, err := c.computeDigestUncached(tc, seedModules, localMods)
 	if err != nil {
 		return Hash256{}, err
 	}
-	c.digestBySeeds[cacheKey] = out
+	if cacheable && !stoppedByLocal {
+		c.digestBySeeds[cacheKey] = out
+	}
 	return out, nil
 }
 
@@ -902,12 +920,20 @@ func (c *externalImportCache) computeDigestUncached(
 	tc Toolchain,
 	seedModules []string,
 	localMods map[string]bool,
-) (Hash256, error) {
+) (Hash256, bool, error) {
 	visited := make(map[string]externalModuleRecord)
 	queue := make([]string, 0, len(seedModules))
 	queued := make(map[string]bool, len(seedModules))
+	stoppedByLocal := false
 	enqueue := func(m string) {
-		if m == "" || localMods[m] || queued[m] {
+		if m == "" {
+			return
+		}
+		if localMods[m] {
+			stoppedByLocal = true
+			return
+		}
+		if queued[m] {
 			return
 		}
 		queued[m] = true
@@ -952,7 +978,7 @@ func (c *externalImportCache) computeDigestUncached(
 			}
 			loc, err := c.locateModule(mod)
 			if err != nil {
-				return Hash256{}, err
+				return Hash256{}, false, err
 			}
 			pending = append(pending, pendingWaveMod{mod: mod, loc: loc})
 			if needPrefetch && loc.status == 2 {
@@ -967,7 +993,7 @@ func (c *externalImportCache) computeDigestUncached(
 		for _, pm := range pending {
 			rec, err := c.resolveLocatedModule(pm.mod, pm.loc)
 			if err != nil {
-				return Hash256{}, err
+				return Hash256{}, false, err
 			}
 			recordVisited(pm.mod, rec)
 		}
@@ -1002,7 +1028,7 @@ func (c *externalImportCache) computeDigestUncached(
 	for sd := range usedDirs {
 		libs, err := c.nativeLibHashes(sd)
 		if err != nil {
-			return Hash256{}, err
+			return Hash256{}, false, err
 		}
 		natEntries = append(natEntries, libs...)
 	}
@@ -1023,7 +1049,7 @@ func (c *externalImportCache) computeDigestUncached(
 	for sd := range fallbackDirs {
 		sum, err := c.fallbackDirTreeHash(sd)
 		if err != nil {
-			return Hash256{}, err
+			return Hash256{}, false, err
 		}
 		fbSums = append(fbSums, sum)
 	}
@@ -1037,7 +1063,7 @@ func (c *externalImportCache) computeDigestUncached(
 
 	var out Hash256
 	copy(out[:], h.Sum(nil))
-	return out, nil
+	return out, stoppedByLocal, nil
 }
 
 // ComputeModuleExternalEnvDigestWithCache computes the strict per-module
