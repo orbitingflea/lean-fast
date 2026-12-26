@@ -2400,14 +2400,16 @@ func TestDynamicLakefileEvalOverLimitFailsEvenWhenChildExitsZero(t *testing.T) {
 			}
 			_ = os.WriteFile(filepath.Join(tcRoot, "lib", "lean", "Init.olean"), []byte("stub"), 0o644)
 
+			evalLog := filepath.Join(root, "eval.log")
 			var script string
 			if sleepChild {
 				script = "#!/bin/sh\nexec sleep 30\n"
 			} else {
-				script = `#!/bin/sh
+				script = fmt.Sprintf(`#!/bin/sh
+printf '%%d\n' "$$" >> %s
 echo 'LF_LAKEVAL_JSON={"pkg_name":"dyn","src_dir":".","packages_dir":".lake/packages","build_type":"release","precompile_modules":false,"requires_module_system":false,"allow_non_modules":true,"pkg_weak_args":[],"pkg_more_args":[],"pkg_lean_options":[],"requires":[],"extern_libs":[],"default_targets":[],"libs":[{"name":"Dyn","src_dir":".","roots":["Dyn"],"globs":["Dyn.+"],"build_type":"release","precompile_modules":false,"requires_module_system":false,"allow_non_modules":true,"weak_args":[],"more_args":[],"lean_options":[]}],"exes":[]}'
 exit 0
-`
+`, shellSingleQuote(evalLog))
 			}
 			if err := os.WriteFile(filepath.Join(tcRoot, "bin", "lean"), []byte(script), 0o755); err != nil {
 				t.Fatal(err)
@@ -2466,7 +2468,12 @@ exit 0
 			// A subsequent Check on the exact same lakefile.lean must not reuse a
 			// poisoned cached eval from the over-RAM exit-0 run.
 			if !sleepChild {
-				var secondSampled atomic.Bool
+				firstEvalPIDs := readPIDLog(t, evalLog)
+				if len(firstEvalPIDs) != 1 {
+					t.Fatalf("expected 1 dynamic lakefile eval on first Check, got %d (%v)", len(firstEvalPIDs), firstEvalPIDs)
+				}
+				var sampleMu sync.Mutex
+				secondSampledPIDs := make(map[int]bool)
 				res2 := Check(
 					context.Background(),
 					abstract.Config{ProjectDir: abstract.DirPath(projDir), CacheDir: abstract.DirPath(cacheDir)},
@@ -2475,12 +2482,22 @@ exit 0
 					withWorkerBinary(bin),
 					withSampleInterval(5*time.Millisecond),
 					withMemSampleFn(func(pid, pgid int) int64 {
-						secondSampled.Store(true)
+						sampleMu.Lock()
+						secondSampledPIDs[pid] = true
+						sampleMu.Unlock()
 						return 1 * mibBytes
 					}),
 				)
-				if !secondSampled.Load() {
-					t.Fatalf("expected second Check to re-evaluate dynamic lakefile rather than hitting a poisoned cache")
+				allEvalPIDs := readPIDLog(t, evalLog)
+				if len(allEvalPIDs) != 2 {
+					t.Fatalf("expected second Check to re-evaluate dynamic lakefile (2 evals total), got %d (%v)", len(allEvalPIDs), allEvalPIDs)
+				}
+				secondEvalPID := allEvalPIDs[1]
+				sampleMu.Lock()
+				evalSampled := secondSampledPIDs[secondEvalPID]
+				sampleMu.Unlock()
+				if !evalSampled {
+					t.Fatalf("expected second Check watchdog to sample lakefile evaluator pid %d, sampled %v", secondEvalPID, secondSampledPIDs)
 				}
 				if !res2.Passed || res2.Failure != nil {
 					t.Fatalf("expected second Check under RAM limit to pass, got passed=%v failure=%+v", res2.Passed, res2.Failure)
@@ -2488,6 +2505,26 @@ exit 0
 			}
 		})
 	}
+}
+
+func readPIDLog(t *testing.T, logPath string) []int {
+	t.Helper()
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read eval PID log %s: %v", logPath, err)
+	}
+	var pids []int
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var pid int
+		if _, err := fmt.Sscanf(strings.TrimSpace(line), "%d", &pid); err != nil || pid <= 0 {
+			t.Fatalf("invalid PID line %q in %s", line, logPath)
+		}
+		pids = append(pids, pid)
+	}
+	return pids
 }
 
 func readProcStatPPIDAndPGRP(pid int) (ppid, pgrp int, ok bool) {
@@ -2652,9 +2689,18 @@ func TestKillPGIDKillsSeparateGroupChildAndReparentedGroupMember(t *testing.T) {
 	}
 	pid := cmd.Process.Pid
 	pgid := procutil.ChildPGID(pid)
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	done := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = cmd.Wait()
+		close(done)
+	}()
 	t.Cleanup(func() {
+		select {
+		case <-done:
+			return
+		default:
+		}
 		_ = cmd.Process.Kill()
 		select {
 		case <-done:
@@ -2693,8 +2739,8 @@ func TestKillPGIDKillsSeparateGroupChildAndReparentedGroupMember(t *testing.T) {
 		t.Fatalf("killPGID(%d, %d) returned error: %v", pgid, pid, err)
 	}
 	select {
-	case err := <-done:
-		if err == nil {
+	case <-done:
+		if waitErr == nil {
 			t.Fatalf("expected leader to exit with kill signal, got nil")
 		}
 	case <-time.After(3 * time.Second):
