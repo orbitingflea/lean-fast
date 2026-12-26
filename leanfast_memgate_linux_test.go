@@ -187,14 +187,17 @@ func TestExecMemgate(t *testing.T) {
 		if f != nil {
 			t.Fatalf("AcquireSession: %+v", f)
 		}
+		defer session.Release()
 		done := make(chan abstract.ExecResult, 1)
 		go func() {
-			done <- leanfast.Exec(ctx, abstract.Config{ProjectDir: cfg.ProjectDir, CacheDir: cfg.CacheDir, MaxQueueWait: 2 * time.Second}, report(128))
+			done <- leanfast.Exec(ctx, abstract.Config{ProjectDir: cfg.ProjectDir, CacheDir: cfg.CacheDir, MaxQueueWait: time.Second}, report(128))
 		}()
-		memgatetest.WaitFor(t, 2*time.Second, "exec claim yielded", func() bool {
+		memgatetest.WaitFor(t, 5*time.Second, "exec claim yielded", func() bool {
 			c := newClaims(before)
 			return len(c) == 1 && slices.Contains(d.Released(), c[0].Unit)
 		})
+		time.Sleep(100 * time.Millisecond)
+		releasedAt := time.Now()
 		_ = session.Release()
 		res := <-done
 		claims := newClaims(before)
@@ -202,6 +205,37 @@ func TestExecMemgate(t *testing.T) {
 			t.Fatalf("claims = %+v, want a yielded claim and a claim under a fresh unit", claims)
 		}
 		checkScope(t, res, claims[1], 128)
+		if res.QueueWait < 250*time.Millisecond || res.QueueWait >= 900*time.Millisecond {
+			t.Fatalf("QueueWait = %s, want it after yield and well within the 1s queue budget", res.QueueWait)
+		}
+		if reclaim := claims[1].At.Sub(releasedAt); reclaim < 0 || reclaim > 500*time.Millisecond {
+			t.Fatalf("reclaim after session release took %s, want prompt reclaim", reclaim)
+		}
+	})
+
+	t.Run("queue budget expires after yielding to a check", func(t *testing.T) {
+		before := len(d.Claims())
+		session, _, f := tickets.AcquireSession(ctx, cacheDir, time.Second)
+		if f != nil {
+			t.Fatalf("AcquireSession: %+v", f)
+		}
+		defer session.Release()
+		tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		res := leanfast.Exec(tctx, abstract.Config{ProjectDir: cfg.ProjectDir, CacheDir: cfg.CacheDir, MaxQueueWait: 450 * time.Millisecond}, report(128))
+		if res.ExitCode != 2 || res.Failure == nil || res.Failure.Kind != abstract.ErrQueueTimedOut || !res.Failure.Retryable {
+			t.Fatalf("exec = exit %d %+v, want retryable ErrQueueTimedOut", res.ExitCode, res.Failure)
+		}
+		claims := newClaims(before)
+		if len(claims) != 1 {
+			t.Fatalf("claims = %+v, want a single yielded claim with no reclaim", claims)
+		}
+		memgatetest.WaitFor(t, 2*time.Second, "yielded claim release", func() bool {
+			return slices.Contains(d.Released(), claims[0].Unit)
+		})
+		if res.QueueWait < 400*time.Millisecond || res.QueueWait >= 850*time.Millisecond {
+			t.Fatalf("QueueWait = %s, want expiry bounded by the 450ms queue budget", res.QueueWait)
+		}
 	})
 
 	t.Run("nested in a memrun job does not wait on active checks", func(t *testing.T) {
