@@ -750,6 +750,55 @@ func TestExportResolvedArtifactsUnit(t *testing.T) {
 	})
 }
 
+type cancelWhen struct {
+	context.Context
+	cond   func() bool
+	cancel context.CancelFunc
+}
+
+func (c cancelWhen) Err() error {
+	if c.cond() {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestExportResolvedArtifactsGenerationConsistency(t *testing.T) {
+	runCase := func(t *testing.T, cond func(outDir, q string) bool) (string, *abstract.Failure, string, string) {
+		srcDir, outDir := t.TempDir(), t.TempDir()
+		p, q := filepath.Join(srcDir, "Main.olean"), filepath.Join(outDir, "Main.olean")
+		for _, s := range []string{"", ".server"} {
+			_ = os.WriteFile(p+s, []byte("new"), 0o644)
+			_ = os.WriteFile(q+s, []byte("old"), 0o644)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		f := exportResolvedArtifacts(cancelWhen{ctx, func() bool { return cond(outDir, q) }, cancel}, outDir, map[string]workspace.ResolvedModuleArtifact{
+			"Main": {Module: "Main", BaseOleanPath: p, OleanParts: []string{p, p + ".server"}, Unstubbed: true},
+		}, false)
+		v, _ := os.ReadFile(q)
+		w, _ := os.ReadFile(q + ".server")
+		return outDir, f, string(v), string(w)
+	}
+	_, _, v, w := runCase(t, func(_, q string) bool { b, _ := os.ReadFile(q); return string(b) == "new" })
+	if v != w {
+		t.Fatalf("mixed generation after cancel: .olean=%q .olean.server=%q", v, w)
+	}
+	hasTmp := func(dir string) bool {
+		ents, _ := os.ReadDir(dir)
+		for _, e := range ents {
+			if isExportTempFilename(e.Name()) {
+				return true
+			}
+		}
+		return false
+	}
+	outDir, f, v, w := runCase(t, func(dir, _ string) bool { return hasTmp(dir) })
+	if f == nil || f.Kind != abstract.ErrCanceled || v != "old" || w != "old" || hasTmp(outDir) {
+		t.Fatalf("mid-staging cancel: f=%+v v=%q w=%q hasTmp=%v", f, v, w, hasTmp(outDir))
+	}
+}
+
 func TestDonorSilentSorryMustElaborateUnit(t *testing.T) {
 	pm := workspace.PlannedModule{
 		Module:      "Sample.Dep",

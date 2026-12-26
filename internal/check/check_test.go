@@ -1770,6 +1770,43 @@ func TestPartialRecheckTransitiveRippleAndNoopBaselineSkip(t *testing.T) {
 	}
 }
 
+func TestRippleFailureDoesNotCommitUpstreamBaseline(t *testing.T) {
+	projDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{
+		"Demo/A.lean": "def a := 1\n",
+		"Demo/C.lean": "import Demo.A\n#check missingName\n",
+	})
+	cfg := abstract.Config{ProjectDir: abstract.DirPath(projDir), CacheDir: abstract.DirPath(cacheDir)}
+	bin := makeFakeWorker(t, fakeWorkerSpec{ExportHash: "d1", FailModules: map[string]bool{"Demo.C": true}})
+	if r := Check(context.Background(), cfg, abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/A.lean"}, SkipReverseDeps: true}, WithBaseEnv(baseEnv), withWorkerBinary(bin)); !r.Passed {
+		t.Fatalf("SkipReverseDeps run failed: %+v", r)
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		res := Check(context.Background(), cfg, abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/A.lean"}}, WithBaseEnv(baseEnv), withWorkerBinary(bin))
+		if res.Passed || res.Failure != nil || len(res.Modules) != 2 {
+			t.Fatalf("attempt %d: expected ripple failure with 2 modules, got %+v", attempt, res)
+		}
+	}
+}
+
+func TestRamKillRecordsClaimFloorOnLowSample(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	ctx, key := context.Background(), "ram_peak:demo/A.lean"
+	recordModuleRamEstimate(ctx, st, key, 150, true)
+	job := &moduleJob{w: &waveExecContext{store: st}, pm: &workspace.PlannedModule{Module: "Demo.A"}, ramKey: key}
+	job.finishWorker(ctx, workerAttempt{outcome: workerRunOutcome{PeakAnonBytes: 50 * mibBytes}, capMiB: 1024, softKilled: true, softCapMiB: 300})
+	if got, ok := loadModuleRamEstimate(ctx, st, key); !ok || got != 300 {
+		t.Fatalf("soft-killed retry estimate = (%d, %v), want (300, true)", got, ok)
+	}
+	job.finishWorker(ctx, workerAttempt{outcome: workerRunOutcome{KilledByRAM: true}, capMiB: 512})
+	if got, ok := loadModuleRamEstimate(ctx, st, key); !ok || got != 512 {
+		t.Fatalf("hard-killed zero-sample estimate = (%d, %v), want (512, true)", got, ok)
+	}
+}
+
 func TestWorkerProtocolErrorPaths(t *testing.T) {
 	projDir, _, baseEnv := makeFakeProject(t, map[string]string{
 		"Demo/A.lean": "def a := 1\n",

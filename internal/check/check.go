@@ -441,6 +441,12 @@ func (p *checkProgress) merge(mods []abstract.ModuleResult, laterWave bool, prom
 	}
 }
 
+type pendingBaselineUpdate struct {
+	plan     *workspace.CheckPlan
+	okMods   map[string]bool
+	resolved map[string]workspace.ResolvedModuleArtifact
+}
+
 // rippleState tracks the targets of each reverse-dependency wave.
 type rippleState struct {
 	targets   []string
@@ -450,6 +456,7 @@ type rippleState struct {
 	// wavePromoted holds the modules the previous wave promoted into this one.
 	wavePromoted map[string]bool
 	revDeps      *workspace.WorkspaceReverseDeps
+	pending      []pendingBaselineUpdate
 }
 
 func (r *checkRun) execute(ctx context.Context) abstract.CheckResult {
@@ -477,6 +484,11 @@ func (r *checkRun) execute(ctx context.Context) abstract.CheckResult {
 	for wave := 0; ; wave++ {
 		if !r.runWave(ctx, wave, &rip, &prog) {
 			break
+		}
+	}
+	if prog.allOK && prog.firstFailure == nil {
+		for _, u := range rip.pending {
+			rip.baselines.Update(u.plan.Layout, u.plan, u.okMods, u.resolved)
 		}
 	}
 
@@ -662,8 +674,8 @@ func (r *checkRun) executeWave(ctx context.Context, wave int, plan *workspace.Ch
 	if waveWrote {
 		prog.wroteCache = true
 	}
-	if !r.vin.isStdin && len(waveResolved) > 0 && len(okMods) > 0 {
-		rip.baselines.Update(plan.Layout, plan, okMods, waveResolved)
+	if !r.vin.isStdin && !r.req.SkipReverseDeps && len(waveResolved) > 0 && len(okMods) > 0 {
+		rip.pending = append(rip.pending, pendingBaselineUpdate{plan: plan, okMods: okMods, resolved: waveResolved})
 	}
 	if r.vin.exportOleanDir != "" {
 		for mod, art := range waveResolved {
@@ -1347,6 +1359,7 @@ type workerAttempt struct {
 	capMiB abstract.MiB
 	// softKilled is true when a first run at a shrunk claim was killed for RAM.
 	softKilled bool
+	softCapMiB abstract.MiB
 }
 
 // runWorker runs the worker at the module's RAM claim. Historical peaks may
@@ -1369,11 +1382,8 @@ func (m *moduleJob) runWorker(ctx context.Context, spec workerRunSpec) (workerAt
 	}
 
 	att.softKilled = true
-	// runAttempt already released the shrunk RAM slot (or memgated claim
-	// and concurrency slot) before re-acquiring the fixed cap so two
-	// retrying checks can never deadlock, while the outer session lease
-	// remains held against exclusive Clean/Exec.
-	m.recordRamEstimate(ctx, bytesToMiB(first.PeakAnonBytes), false)
+	att.softCapMiB = claimMiB
+	m.recordRamEstimate(ctx, max(bytesToMiB(first.PeakAnonBytes), claimMiB), false)
 	if f := m.resetEmitDir(); f != nil {
 		return att, f
 	}
@@ -1462,9 +1472,11 @@ func (m *moduleJob) finishWorker(ctx context.Context, att workerAttempt) moduleO
 	if !outcome.Canceled {
 		switch {
 		case !outcome.KilledByRAM && !outcome.TimedOut && outcome.Err == nil && !outcome.InitRejected:
-			m.recordRamEstimate(ctx, peakMiB, true)
-		case outcome.KilledByRAM || att.softKilled:
-			m.recordRamEstimate(ctx, peakMiB, false)
+			m.recordRamEstimate(ctx, max(peakMiB, att.softCapMiB), true)
+		case outcome.KilledByRAM:
+			m.recordRamEstimate(ctx, max(peakMiB, att.capMiB), false)
+		case att.softKilled:
+			m.recordRamEstimate(ctx, max(peakMiB, att.softCapMiB), false)
 		}
 	}
 	elapsed := outcome.Elapsed
@@ -1597,21 +1609,33 @@ func (m *moduleJob) publishStagedCAS(
 		return reloc, true, m.w.registerCASBundle(ctx, m.casKey), true
 	}
 
-	// Destination already exists (concurrent check race or upgrade of a stale,
-	// incomplete, stubbed, or non-IR entry). Reuse a valid concurrent winner
-	// before merging our staged artifacts into place.
 	if existing, reg, ok := m.matchCAS(ctx, false); ok {
 		return existing, true, reg, false
 	}
-
-	if err := mergeStagedOverlay(m.stageLib, targetLib, m.pm.Module, checked.resp.OleanParts, checked.resp.IRParts); err == nil {
-		reloc := relocateResolvedArtifact(m.stageLib, targetLib, stagedArt)
-		return reloc, true, m.w.registerCASBundle(ctx, m.casKey), false
+	unlock, err := fsutil.AcquireDirLock(ctx, filepath.Dir(bundleDir))
+	if err != nil {
+		return stagedArt, false, false, false
 	}
-	// If a concurrent eviction removed bundleDir during the probe, retry rename once.
+	defer unlock()
+
+	if existing, reg, ok := m.matchCAS(ctx, false); ok {
+		return existing, true, reg, false
+	}
+	if _, ok := workspace.MatchCASArtifactWithKey(m.w.cacheDir, m.casKey, *m.pm, m.resolved); ok {
+		return stagedArt, false, false, false
+	}
+	trashDir := filepath.Join(m.w.cacheDir, store.ModulesDirName, fmt.Sprintf("tmp.stale.%d.%d", os.Getpid(), runScratchSeq.Add(1)))
+	if err := os.Rename(bundleDir, trashDir); err == nil {
+		defer func() { _ = os.RemoveAll(trashDir) }()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return stagedArt, false, false, false
+	}
 	if err := os.Rename(m.stageRoot, bundleDir); err == nil {
 		reloc := relocateResolvedArtifact(m.stageLib, targetLib, stagedArt)
 		return reloc, true, m.w.registerCASBundle(ctx, m.casKey), true
+	}
+	if existing, reg, ok := m.matchCAS(ctx, false); ok {
+		return existing, true, reg, false
 	}
 	return stagedArt, false, false, false
 }
