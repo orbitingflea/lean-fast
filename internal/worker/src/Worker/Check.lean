@@ -100,6 +100,21 @@ private def stubSkipTokens : Array String := #[
   "#min_imports", "logAllMinImports", "minImportsRequests"
 ]
 
+private def filterVisibleMsgs (msgs : Array Message) : Array Message :=
+  msgs.filter fun m => !(m.isSilent && m.severity != .error)
+
+private structure SorryTracker where
+  count : Nat := 0
+  decls : Array String := #[]
+  seen  : NameSet := {}
+
+private def SorryTracker.record (t : SorryTracker) (n : Name) : SorryTracker :=
+  if t.seen.contains n then t
+  else { count := t.count + 1, decls := t.decls.push n.toString, seen := t.seen.insert n }
+
+private def SorryTracker.recordAll (t : SorryTracker) (ns : Array Name) : SorryTracker :=
+  ns.foldl SorryTracker.record t
+
 def runCheck
     (warm : WarmState) (proofCache : ProofCache)
     (req : CheckRequest) (cancelTk : RequestCancelState) : IO CheckResult := do
@@ -131,8 +146,7 @@ def runCheck
   let depMsgs := Elab.checkDeprecatedImports env0 depImps exploreOpts ictx
     (Elab.HeaderSyntax.startPos hdrStx) .empty
     (headerStx? := some hdrStx) (origHeaderStx? := some hdrStx)
-  let hdrVisible := (hdrParseMsgs ++ portMsgs ++ depMsgs).toArray.filter
-    fun m => !(m.isSilent && m.severity != .error)
+  let hdrVisible := filterVisibleMsgs (hdrParseMsgs ++ portMsgs ++ depMsgs).toArray
   let mut allMsgs : Array Message := hdrVisible
   let mut hasErrors := hdrParseMsgs.hasErrors || portMsgs.hasErrors || depMsgs.hasErrors
 
@@ -152,9 +166,7 @@ def runCheck
   let mut fileAutoDigest := sha256 (HashBuf.putBool (HashBuf.putStr HashBuf.empty "LFAUTOv1") warm.isModule)
   let mut theoremsTotal : Nat := 0
   let mut theoremHits : Nat := 0
-  let mut sorryCount : Nat := 0
-  let mut sorryDecls : Array String := #[]
-  let mut sorrySeen : NameSet := {}
+  let mut sorrySt : SorryTracker := {}
   let mut cancelled := false
   let mut seenPostHeaderCmd := false
   let mut priorCmds : Array Syntax := #[]
@@ -167,10 +179,6 @@ def runCheck
   let isOverLimit (peak : Nat) : Bool :=
     req.limitAnonBytes > 0 && peak > req.limitAnonBytes
   let mut peakSelfAnon : Nat := ← sampleSelfPeak 0
-
-  let recordSorryDecl := fun (n : Name) (cnt : Nat) (arr : Array String) (seen : NameSet) =>
-    if seen.contains n then (cnt, arr, seen)
-    else (cnt + 1, arr.push n.toString, seen.insert n)
 
   while !cancelled do
     if (← cancelTk.isSet) then
@@ -328,7 +336,7 @@ def runCheck
           cancelled := true
           break
         if endErr then hasErrors := true
-        let visEnd := endMsgs.filter (fun m => !(m.isSilent && m.severity != .error))
+        let visEnd := filterVisibleMsgs endMsgs
         allMsgs := allMsgs ++ visEnd
         if emitOlean && (hasLinterMsg out.parseMsgs || hasLinterMsg visEnd) then
           cmdLintBatches := cmdLintBatches.push (none, msgsToLog (out.parseMsgs ++ visEnd))
@@ -336,11 +344,9 @@ def runCheck
         allMsgs := allMsgs ++ hitMsgs
         if emitOlean && (hasLinterMsg out.parseMsgs || hasLinterMsg hitMsgs) then
           cmdLintBatches := cmdLintBatches.push (some out.cmdStx, msgsToLog (out.parseMsgs ++ hitMsgs))
-        for n in hitSorryDecls do
-          let (c', a', s') := recordSorryDecl n sorryCount sorryDecls sorrySeen
-          sorryCount := c'; sorryDecls := a'; sorrySeen := s'
+        sorrySt := sorrySt.recordAll hitSorryDecls
         if hitSorryDecls.isEmpty && hitMsgs.any isSorryMessage then
-          sorryCount := sorryCount + 1
+          sorrySt := { sorrySt with count := sorrySt.count + 1 }
       | .asyncCmd raw parseHadErr preEnv postEnv checkDecls resetMemoAfter miss? =>
         if emitOlean then
           cqTasks := cqTasks ++ raw.cqTasks
@@ -351,7 +357,7 @@ def runCheck
           cancelled := true
           break
         if cmdErr then hasErrors := true
-        let visibleMsgs := cmdMsgs.filter (fun m => !(m.isSilent && m.severity != .error))
+        let visibleMsgs := filterVisibleMsgs cmdMsgs
         allMsgs := allMsgs ++ visibleMsgs
         if emitOlean && (hasLinterMsg out.parseMsgs || hasLinterMsg visibleMsgs) then
           cmdLintBatches := cmdLintBatches.push (some out.cmdStx, msgsToLog (out.parseMsgs ++ visibleMsgs))
@@ -361,11 +367,9 @@ def runCheck
           if !cmdErr then
             let addedFull := diffCheckedLocalConsts preEnv postEnv
             let sorryOwners := collectCmdSorryOwners addedTop addedFull cmdHadSorryMsg
-            for n in sorryOwners do
-              let (c', a', s') := recordSorryDecl n sorryCount sorryDecls sorrySeen
-              sorryCount := c'; sorryDecls := a'; sorrySeen := s'
+            sorrySt := sorrySt.recordAll sorryOwners
             if sorryOwners.isEmpty && cmdHadSorryMsg && addedTop.isEmpty then
-              sorryCount := sorryCount + 1
+              sorrySt := { sorrySt with count := sorrySt.count + 1 }
             if let some m := miss? then
               if !req.noCache && !parseHadErr && !bypassProofCache then
                 if let some rec ← buildTheoremCacheRecord?
@@ -373,13 +377,11 @@ def runCheck
                     m.surfaceConsts raw.elabDeps.get localModIdxs phase2Memo localAxiomOverlay axMemoRef cmdMsgs then
                   pendingProofStores := pendingProofStores.push (m.keyHex, rec)
           else if cmdHadSorryMsg then
-            if let some a0 := addedTop[0]? then
-              let (c', a', s') := recordSorryDecl a0.name sorryCount sorryDecls sorrySeen
-              sorryCount := c'; sorryDecls := a'; sorrySeen := s'
-            else
-              sorryCount := sorryCount + 1
+            match addedTop[0]? with
+            | some a0 => sorrySt := sorrySt.record a0.name
+            | none => sorrySt := { sorrySt with count := sorrySt.count + 1 }
         else if cmdHadSorryMsg then
-          sorryCount := sorryCount + 1
+          sorrySt := { sorrySt with count := sorrySt.count + 1 }
         if resetMemoAfter then
           phase2Memo.set {}
 
@@ -442,13 +444,20 @@ def runCheck
   let mut stagedMap : Std.HashMap String String := {}
   if !cancelled && !exceededLimit && emitErrMsg.isNone then
     for (keyHex, rec) in pendingProofStores do
+      if (← cancelTk.isSet) then
+        cancelled := true
+        break
       let payload ← proofCache.stageRecord keyHex rec
+      if (← cancelTk.isSet) then
+        cancelled := true
+        break
       if !stagedMap.contains keyHex then
         stagedOrder := stagedOrder.push keyHex
       stagedMap := stagedMap.insert keyHex payload
       peakSelfAnon ← sampleSelfPeak peakSelfAnon
-    if isOverLimit peakSelfAnon then
-      exceededLimit := true
+    if cancelled || isOverLimit peakSelfAnon then
+      if isOverLimit peakSelfAnon then
+        exceededLimit := true
       for p in oleanParts ++ irParts do
         removeFileQuiet p
       oleanParts := #[]
@@ -464,12 +473,12 @@ def runCheck
     diagJsons := diagJsons.push (mkFileErrorDiagJson req.fileName s!"failed to write exploration .olean: {em}")
   return {
     reqId := req.reqId
-    ok := ok && !exceededLimit && emitErrMsg.isNone
+    ok := !cancelled && !hasErrors && !exceededLimit && emitErrMsg.isNone
     cancelled
     theoremsTotal
     theoremHits
-    sorryCount
-    sorryDecls
+    sorryCount := sorrySt.count
+    sorryDecls := sorrySt.decls
     oleanParts
     irParts
     exportHash

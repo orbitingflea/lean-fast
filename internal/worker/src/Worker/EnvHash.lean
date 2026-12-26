@@ -339,36 +339,37 @@ structure AxiomCollectorState where
 
 private partial def collectDeclAxiomsMemoCore
     (envPriv : Environment) (localAxiomOverlay : NameMap (Array Name))
-    (stRef : IO.Ref AxiomCollectorState) (c : Name) : BaseIO (Array Name × Bool) := do
+    (stRef : IO.Ref AxiomCollectorState) (c : Name) : BaseIO (Array Name × NameSet) := do
   if let some ov := localAxiomOverlay.find? c then
-    return (ov, false)
+    return (ov, {})
   let st ← stRef.get
   if let some cached := st.memo.find? c then
-    return (cached, false)
+    return (cached, {})
   if st.visiting.contains c then
-    return (#[], true)
+    return (#[], NameSet.empty.insert c)
   stRef.modify fun s => { s with visiting := s.visiting.insert c }
-  let collectExprs (exprs : Array Expr) : BaseIO (Array Name × Bool) := do
+  let collectExprs (exprs : Array Expr) : BaseIO (Array Name × NameSet) := do
     let mut seen : NameSet := {}
     let mut acc : Array Name := #[]
-    let mut hitCycle := false
+    let mut openCycles : NameSet := {}
     for ex in exprs do
       for d in ex.getUsedConstants do
         if !seen.contains d then
           seen := seen.insert d
-          let (sub, cyc) ← collectDeclAxiomsMemoCore envPriv localAxiomOverlay stRef d
-          if cyc then hitCycle := true
+          let (sub, subOpen) ← collectDeclAxiomsMemoCore envPriv localAxiomOverlay stRef d
+          for cyc in subOpen do
+            openCycles := openCycles.insert cyc
           for ax in sub do
             acc := acc.push ax
-    return (dedupSortNames acc, hitCycle)
-  let (res, hitCycle) ←
+    return (dedupSortNames acc, openCycles)
+  let (res, openCycles) ←
     if (envPriv.getModuleIdxFor? c).isSome then
-      pure (dedupSortNames (@Lean.collectAxioms (ReaderT Environment Id) _ ⟨read, fun _ => pure ()⟩ c envPriv), false)
+      pure (dedupSortNames (@Lean.collectAxioms (ReaderT Environment Id) _ ⟨read, fun _ => pure ()⟩ c envPriv), {})
     else
       match envPriv.checked.get.find? c with
       | some (.axiomInfo v) =>
         if c == `Lean.ofReduceBool || c == `Lean.ofReduceNat then
-          pure (#[c], false)
+          pure (#[c], {})
         else
           let (rest, cyc) ← collectExprs #[v.type]
           pure (dedupSortNames (#[v.name] ++ rest), cyc)
@@ -378,15 +379,18 @@ private partial def collectDeclAxiomsMemoCore
       | some (.inductInfo v) => collectExprs #[v.type]
       | some (.ctorInfo v) => collectExprs #[v.type]
       | some (.recInfo v) => collectExprs (#[v.type] ++ v.rules.toArray.map (·.rhs))
-      | some (.quotInfo _) => pure (#[], false)
+      | some (.quotInfo _) => pure (#[], {})
       | none =>
         match envPriv.findAsync? c (skipRealize := true) with
         | some a => collectExprs #[a.toConstantVal.type]
-        | none => pure (#[], false)
+        | none => pure (#[], {})
+  -- Once all back-edges resolve at or below `c`, `res` is the complete axiom set of `c`'s SCC
+  -- and can be memoized so acyclic callers above a mutual cycle stay linear-time.
+  let remaining := openCycles.erase c
   stRef.modify fun s =>
-    { memo := if hitCycle then s.memo else s.memo.insert c res
+    { memo := if remaining.isEmpty then s.memo.insert c res else s.memo
       visiting := s.visiting.erase c }
-  return (res, hitCycle)
+  return (res, remaining)
 
 def collectDeclAxiomsMemo
     (envPriv : Environment) (localAxiomOverlay : NameMap (Array Name))

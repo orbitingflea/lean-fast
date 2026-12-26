@@ -366,6 +366,26 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		}
 	})
 
+	t.Run("function_receiver_dot_notation_caches_and_replays", func(t *testing.T) {
+		proofs := make(map[string]string)
+		v1 := strings.Join([]string{
+			"def f (n : Nat) : Nat := n + 1",
+			"def g (n : Nat) : Nat := n * 2",
+			"theorem useComp (n : Nat) : (f.comp g) n = n * 2 + 1 := rfl",
+			"def tail := 1",
+			"",
+		}, "\n")
+		r1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, v1)
+		if !r1.OK || len(proofs) == 0 {
+			t.Fatalf("v1 should pass and store proof for f.comp g, ok=%v stored=%d diags=%+v", r1.OK, len(proofs), r1.Diags)
+		}
+		v2 := strings.Replace(v1, "def tail := 1", "def tail := 2", 1)
+		r2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, v2)
+		if !r2.OK || r2.TheoremHits != 1 {
+			t.Fatalf("v2 should replay cached theorem using f.comp g, got ok=%v hits=%d diags=%+v", r2.OK, r2.TheoremHits, r2.Diags)
+		}
+	})
+
 	t.Run("nested_where_and_let_rec_attrs_invalidate_downstream", func(t *testing.T) {
 		for _, tcCase := range []struct {
 			name, before, after, tail string
@@ -434,6 +454,7 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 			"    | 0 => 0",
 			"    | n + 1 => mA n",
 			"end",
+			"unsafe def aboveCycle (n : Nat) : Nat := mA n + mA (n + 1)",
 			"",
 		}, "\n")
 		fixtureLean := filepath.Join(buildDir, "CycleFixture.lean")
@@ -480,12 +501,16 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 			"  let axA ← collectDeclAxiomsMemo localPriv {} axShared `mA",
 			"  let axSt ← axShared.get",
 			"  if !axSt.memo.contains `acyc then throw <| IO.userError \"expected acyc axiom memoized\"",
-			"  if axSt.memo.contains `mA || axSt.memo.contains `mB then",
-			"    throw <| IO.userError \"cycle-truncated mutual axiom entry was memoized\"",
+			"  if !axSt.memo.contains `mA then throw <| IO.userError \"expected complete SCC root mA memoized\"",
+			"  if axSt.memo.contains `mB then",
+			"    throw <| IO.userError \"cycle-truncated mutual axiom entry mB was memoized\"",
+			"  let axAbove ← collectDeclAxiomsMemo localPriv {} axShared `aboveCycle",
+			"  if !(← axShared.get).memo.contains `aboveCycle then",
+			"    throw <| IO.userError \"acyclic caller aboveCycle above mutual recursion was not memoized\"",
 			"  let axBShared ← collectDeclAxiomsMemo localPriv {} axShared `mB",
 			"  let axBFresh ← collectDeclAxiomsMemo localPriv {} axFresh `mB",
-			"  if axA != #[`myAx] || axBShared != #[`myAx] || axBShared != axBFresh then",
-			"    throw <| IO.userError s!\"axiom mismatch: A={axA} BShared={axBShared} BFresh={axBFresh}\"",
+			"  if axA != #[`myAx] || axAbove != #[`myAx] || axBShared != #[`myAx] || axBShared != axBFresh then",
+			"    throw <| IO.userError s!\"axiom mismatch: A={axA} above={axAbove} BShared={axBShared} BFresh={axBFresh}\"",
 			"  -- Verify privateDeclModule? parses from root downward even when the private name ends in .0.",
 			"  let localPrivDotZero := Name.num (Lean.mkPrivateNameCore `MyMod `foo) 0",
 			"  let foreignPrivDotZero := Name.num (Lean.mkPrivateNameCore `OtherMod `foo) 0",

@@ -20,7 +20,7 @@ import (
 )
 
 // FastMetaSchemaVersion is the current `.fastmeta` JSON schema version.
-const FastMetaSchemaVersion = 6
+const FastMetaSchemaVersion = 7
 
 const fastMetaSchemaVersion = FastMetaSchemaVersion
 
@@ -514,7 +514,7 @@ func ComputeModuleCASKeyForModule(
 	h := fsutil.AcquireFramedSHA256()
 	defer h.Release()
 
-	h.WriteFramedString("LFMODCAS7")
+	h.WriteFramedString("LFMODCAS8")
 	h.WriteFramed(tcDigest[:])
 	h.WriteFramedString(pkgName)
 	h.WriteFramedString(pm.Module)
