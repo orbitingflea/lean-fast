@@ -48,18 +48,10 @@ func killPGID(pgid, pid int) error {
 // waitWorkerAndSweep waits for the worker leader (cmd) to exit and ensures any
 // surviving grandchildren remaining in its process group (-pgid) are killed.
 // Using waitid(P_PID, pid, ..., WEXITED|WNOWAIT) holds the leader as an
-// unreaped zombie until the -pgid SIGKILL completes, eliminating both PID/PGID
-// reuse hazards and cmd.Wait pipe-drain hangs from leaked descendants holding
-// inherited stdout/stderr descriptors.
-func waitWorkerAndSweep(cmd *exec.Cmd, pid, pgid int) {
-	waitWorkerAndSweepBeforeReap(cmd, pid, pgid, nil)
-}
-
-func init() {
-	waitWorkerWithBeforeReap = waitWorkerAndSweepBeforeReap
-}
-
-func waitWorkerAndSweepBeforeReap(cmd *exec.Cmd, pid, pgid int, beforeReap func()) {
+// unreaped zombie until the -pgid SIGKILL and beforeReap callback complete,
+// eliminating PID/PGID reuse hazards, post-reap watchdog races, and cmd.Wait
+// pipe-drain hangs from leaked descendants holding inherited descriptors.
+func waitWorkerAndSweep(cmd *exec.Cmd, pid, pgid int, beforeReap func()) {
 	if cmd == nil {
 		return
 	}

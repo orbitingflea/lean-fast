@@ -441,9 +441,9 @@ func (p *checkProgress) merge(mods []abstract.ModuleResult, laterWave bool, prom
 	}
 }
 
-type pendingBaselineUpdate struct {
-	plan     *workspace.CheckPlan
-	okMods   map[string]bool
+type pendingBaseline struct {
+	layout   *workspace.ProjectLayout
+	mods     map[string]workspace.PlannedModule
 	resolved map[string]workspace.ResolvedModuleArtifact
 }
 
@@ -454,33 +454,58 @@ type rippleState struct {
 	// promoted holds every module already checked as a target.
 	promoted map[string]bool
 	// wavePromoted holds the modules the previous wave promoted into this one.
-	wavePromoted   map[string]bool
-	revDeps        *workspace.WorkspaceReverseDeps
-	pending        []pendingBaselineUpdate
-	queuedBaseline map[string]bool
+	wavePromoted map[string]bool
+	revDeps      *workspace.WorkspaceReverseDeps
+	pending      map[string]*pendingBaseline
 }
 
-func (rip *rippleState) queueBaseline(plan *workspace.CheckPlan, okMods map[string]bool, resolved map[string]workspace.ResolvedModuleArtifact) {
-	if plan == nil || len(okMods) == 0 || len(resolved) == 0 {
+func (rip *rippleState) stageBaseline(plan *workspace.CheckPlan, okMods map[string]bool, resolved map[string]workspace.ResolvedModuleArtifact) {
+	if plan == nil || plan.Layout == nil || len(okMods) == 0 || len(resolved) == 0 {
 		return
 	}
-	if rip.queuedBaseline == nil {
-		rip.queuedBaseline = make(map[string]bool, len(okMods))
+	if rip.pending == nil {
+		rip.pending = make(map[string]*pendingBaseline, 1)
 	}
-	var kept []workspace.PlannedModule
+	key := string(plan.Layout.OverlayRoot)
+	pb := rip.pending[key]
+	if pb == nil {
+		pb = &pendingBaseline{
+			layout:   plan.Layout,
+			mods:     make(map[string]workspace.PlannedModule, len(okMods)),
+			resolved: make(map[string]workspace.ResolvedModuleArtifact, len(resolved)),
+		}
+		rip.pending[key] = pb
+	}
+	pb.layout = plan.Layout
+	for mod, art := range resolved {
+		pb.resolved[mod] = art
+	}
 	for _, lvl := range plan.Levels {
 		for _, pm := range lvl {
-			if okMods[pm.Module] && (!rip.queuedBaseline[pm.Module] || rip.wavePromoted[pm.Module]) {
-				rip.queuedBaseline[pm.Module] = true
-				kept = append(kept, pm)
+			if okMods[pm.Module] {
+				pb.mods[pm.Module] = pm
 			}
 		}
 	}
-	if len(kept) == 0 {
-		return
+}
+
+func (rip *rippleState) commitBaselines() {
+	for _, pb := range rip.pending {
+		if len(pb.mods) == 0 {
+			continue
+		}
+		mods := make([]workspace.PlannedModule, 0, len(pb.mods))
+		okMods := make(map[string]bool, len(pb.mods))
+		for mod, pm := range pb.mods {
+			mods = append(mods, pm)
+			okMods[mod] = true
+		}
+		plan := &workspace.CheckPlan{
+			Layout: pb.layout,
+			Levels: [][]workspace.PlannedModule{mods},
+		}
+		rip.baselines.Update(pb.layout, plan, okMods, pb.resolved)
 	}
-	plan.Levels = [][]workspace.PlannedModule{kept}
-	rip.pending = append(rip.pending, pendingBaselineUpdate{plan: plan, okMods: okMods, resolved: resolved})
 }
 
 func (r *checkRun) execute(ctx context.Context) abstract.CheckResult {
@@ -511,9 +536,7 @@ func (r *checkRun) execute(ctx context.Context) abstract.CheckResult {
 		}
 	}
 	if prog.allOK && prog.firstFailure == nil {
-		for _, u := range rip.pending {
-			rip.baselines.Update(u.plan.Layout, u.plan, u.okMods, u.resolved)
-		}
+		rip.commitBaselines()
 	}
 
 	if r.vin.exportOleanDir != "" && prog.allOK && prog.firstFailure == nil {
@@ -578,18 +601,12 @@ func (r *checkRun) runWave(ctx context.Context, wave int, rip *rippleState, prog
 		syncPlanFileStamps(ctx, r.store, plan, &r.metrics)
 	}
 
-	okMods, waveResolved, waveFail := r.executeWave(ctx, wave, plan, rip, prog)
+	waveResolved, waveFail := r.executeWave(ctx, wave, plan, rip, prog)
 	if waveFail != nil {
 		prog.fail(waveFail)
 		return false
 	}
-	if !prog.allOK {
-		return false
-	}
-	if !shouldRipple || len(waveResolved) == 0 {
-		if !r.vin.isStdin && !r.req.SkipReverseDeps {
-			rip.queueBaseline(plan, okMods, waveResolved)
-		}
+	if !prog.allOK || !shouldRipple || len(waveResolved) == 0 {
 		return false
 	}
 
@@ -602,7 +619,6 @@ func (r *checkRun) runWave(ctx context.Context, wave int, rip *rippleState, prog
 		prog.fail(f)
 		return false
 	}
-	rip.queueBaseline(plan, okMods, waveResolved)
 	return more
 }
 
@@ -680,7 +696,7 @@ func (r *checkRun) adoptFirstPlan(ctx context.Context, plan *workspace.CheckPlan
 // executeWave runs the plan's modules and folds the results into prog and the
 // ripple baselines. It returns the wave's resolved artifacts and any failure
 // that aborts the run.
-func (r *checkRun) executeWave(ctx context.Context, wave int, plan *workspace.CheckPlan, rip *rippleState, prog *checkProgress) (map[string]bool, map[string]workspace.ResolvedModuleArtifact, *abstract.Failure) {
+func (r *checkRun) executeWave(ctx context.Context, wave int, plan *workspace.CheckPlan, rip *rippleState, prog *checkProgress) (map[string]workspace.ResolvedModuleArtifact, *abstract.Failure) {
 	if !r.hasDispRoot || r.dispRoot.root != projectDisplayRoot(plan.Layout, r.vin.canonProj) {
 		r.dispRoot = resolveDisplayRoot(plan.Layout, r.vin.canonProj)
 		r.hasDispRoot = true
@@ -705,6 +721,9 @@ func (r *checkRun) executeWave(ctx context.Context, wave int, plan *workspace.Ch
 	if waveWrote {
 		prog.wroteCache = true
 	}
+	if !r.vin.isStdin && !r.req.SkipReverseDeps && len(waveResolved) > 0 && len(okMods) > 0 {
+		rip.stageBaseline(plan, okMods, waveResolved)
+	}
 	if r.vin.exportOleanDir != "" {
 		for mod, art := range waveResolved {
 			prog.resolvedAll[mod] = art
@@ -714,7 +733,7 @@ func (r *checkRun) executeWave(ctx context.Context, wave int, plan *workspace.Ch
 		prog.allOK = false
 	}
 	prog.merge(waveMods, wave > 0, rip.wavePromoted)
-	return okMods, waveResolved, waveFail
+	return waveResolved, waveFail
 }
 
 // advance computes the next wave's targets from the reverse dependencies of

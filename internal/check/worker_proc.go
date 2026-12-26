@@ -142,8 +142,6 @@ func ctxErrOutcome(err error, peak int64, elapsed time.Duration) workerRunOutcom
 	}
 }
 
-var waitWorkerWithBeforeReap func(cmd *exec.Cmd, pid, pgid int, beforeReap func())
-
 // workerProc is a started one-shot worker: its process group, its NDJSON
 // stdin and response pipes, and the RAM watchdog and cancel watcher around it.
 type workerProc struct {
@@ -219,16 +217,10 @@ func startWorkerProc(ctx, runCtx context.Context, spec workerRunSpec, binPath st
 	p.monExited = make(chan struct{})
 	p.mon = startMemWatchdog(p.pid, p.pgid, spec.LimitAnonBytes, spec.SampleInterval, spec.MemSampleFn, killPGID, p.monExited)
 	go func() {
-		beforeReap := func() {
+		waitWorkerAndSweep(cmd, p.pid, p.pgid, func() {
 			close(p.monExited)
 			_, _ = p.mon.stop(false)
-		}
-		if waitWorkerWithBeforeReap != nil {
-			waitWorkerWithBeforeReap(cmd, p.pid, p.pgid, beforeReap)
-		} else {
-			waitWorkerAndSweep(cmd, p.pid, p.pgid)
-			beforeReap()
-		}
+		})
 		close(p.procDone)
 	}()
 

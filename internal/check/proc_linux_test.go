@@ -527,7 +527,7 @@ func TestWaitWorkerAndSweepStopsWatchdogBeforeReap(t *testing.T) {
 		v, _ := readProcStatusAnonBytes(p)
 		return v
 	}, killPGID, monExited)
-	waitWorkerAndSweepBeforeReap(cmd, pid, pid, func() {
+	waitWorkerAndSweep(cmd, pid, pid, func() {
 		_, err := os.Stat(fmt.Sprintf("/proc/%d/stat", pid))
 		statExistedBeforeReap = err == nil
 		close(monExited)

@@ -39,12 +39,15 @@ func readProcessTreeAnonBytesWithGroup(int, int, bool) int64 {
 // leftover process-group descendants via kill(-pgid, SIGKILL). Non-Linux Unix
 // targets lack portable waitid(WNOWAIT) without stop quirks, so the group
 // sweep runs immediately after cmd.Wait returns.
-func waitWorkerAndSweep(cmd *exec.Cmd, _ int, pgid int) {
+func waitWorkerAndSweep(cmd *exec.Cmd, _ int, pgid int, beforeReap func()) {
 	if cmd == nil {
 		return
 	}
 	_ = cmd.Wait()
 	if pgid > 0 && pgid != syscall.Getpgrp() {
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	}
+	if beforeReap != nil {
+		beforeReap()
 	}
 }
