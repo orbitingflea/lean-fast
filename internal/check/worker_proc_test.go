@@ -19,15 +19,15 @@ func TestModuleTimeoutWithDetachedOutputPipes(t *testing.T) {
 	proj, cache, env := makeFakeProject(t, map[string]string{"Demo/A.lean": "def a := 1\n"})
 	bin := filepath.Join(proj, "worker")
 	script := `#!/bin/sh
-setsid sh -c '
-  echo ready > ready
+setsid -f sh -c '
   i=0
   while test -f worker && test $i -lt 100; do
     sleep 0.05
     i=$((i + 1))
   done
   echo done > done
-' 3>&- &
+' 3>&- </dev/null || exit 1
+echo ready > ready
 exec sleep 30
 `
 	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
