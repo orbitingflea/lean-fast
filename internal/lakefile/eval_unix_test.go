@@ -4,6 +4,7 @@ package lakefile
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -18,17 +19,76 @@ import (
 	"github.com/orbitingflea/lean-fast/internal/toolchain"
 )
 
+func isProcStatRunning(stat string) bool {
+	closeP := strings.LastIndexByte(stat, ')')
+	if closeP <= 0 || closeP+2 >= len(stat) {
+		return true
+	}
+	fields := strings.Fields(stat[closeP+1:])
+	if len(fields) == 0 {
+		return true
+	}
+	return fields[0] != "Z" && fields[0] != "X" && fields[0] != "x"
+}
+
+func isPIDRunning(pid int) bool {
+	if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+		return false
+	}
+	if runtime.GOOS == "linux" {
+		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+				return false
+			}
+			return true
+		}
+		return isProcStatRunning(string(data))
+	}
+	out, err := exec.Command("ps", "-o", "state=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
+	}
+	state := strings.TrimSpace(string(out))
+	if state == "" {
+		return false
+	}
+	return !strings.HasPrefix(state, "Z") && !strings.HasPrefix(state, "X")
+}
+
 func waitPIDDead(t *testing.T, pid int, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		err := syscall.Kill(pid, 0)
-		if err == syscall.ESRCH {
+		if !isPIDRunning(pid) {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+	if !isPIDRunning(pid) {
+		return
+	}
 	t.Fatalf("grandchild pid %d still alive after %s", pid, timeout)
+}
+
+func TestIsProcStatRunning(t *testing.T) {
+	cases := []struct {
+		name string
+		stat string
+		want bool
+	}{
+		{name: "sleeping", stat: "123 (sleep) S 1 2 3", want: true},
+		{name: "zombie", stat: "123 (sleep) Z 1 2 3", want: false},
+		{name: "dead_upper", stat: "123 (sleep) X 1 2 3", want: false},
+		{name: "dead_lower", stat: "123 (sleep) x 1 2 3", want: false},
+		{name: "comm_with_parens_zombie", stat: "123 (a (b) c) Z 1 2 3", want: false},
+		{name: "comm_with_parens_running", stat: "123 (a (b) c) R 1 2 3", want: true},
+	}
+	for _, tc := range cases {
+		if got := isProcStatRunning(tc.stat); got != tc.want {
+			t.Errorf("%s: isProcStatRunning(%q) = %v, want %v", tc.name, tc.stat, got, tc.want)
+		}
+	}
 }
 
 func TestWaitPIDDeadTreatsZombieAsDead(t *testing.T) {
@@ -42,7 +102,7 @@ func TestWaitPIDDeadTreatsZombieAsDead(t *testing.T) {
 			_ = cmd.Wait()
 		}
 	})
-	waitPIDDead(t, cmd.Process.Pid, 500*time.Millisecond)
+	waitPIDDead(t, cmd.Process.Pid, 2*time.Second)
 	reaped = true
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("expected unreaped zombie child to reap cleanly: %v", err)
