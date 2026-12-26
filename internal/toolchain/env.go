@@ -145,8 +145,7 @@ func lookPathInEnv(file string, clientEnv map[string]string) (string, bool) {
 	}
 	pathVal, ok := clientEnv["PATH"]
 	if !ok || pathVal == "" {
-		p, err := exec.LookPath(file)
-		return p, err == nil
+		return "", false
 	}
 	for _, dir := range filepath.SplitList(pathVal) {
 		if dir == "" {

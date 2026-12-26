@@ -95,7 +95,7 @@ func EnsureWorkerBinary(ctx context.Context, cacheRoot string, tc toolchain.Tool
 		return "", fmt.Errorf("write worker_io.c: %w", err)
 	}
 
-	cleanEnv := append(toolchain.StripUnsafeToolchainEnv(os.Environ(), nil), "LEAN_PATH="+tmpBuildDir)
+	cleanEnv := workerBuildEnv(os.Environ(), tmpBuildDir)
 	cFiles := make([]string, 0, len(workerModuleOrder)+1)
 	cFiles = append(cFiles, cSupportFile)
 
@@ -316,6 +316,12 @@ func workerBuildKey(tc toolchain.Toolchain) (string, error) {
 	}
 	sum := hex.EncodeToString(h.Sum(nil))
 	return fmt.Sprintf("%s-%s", tc.Sanitized, sum[:16]), nil
+}
+
+func workerBuildEnv(environ []string, tmpBuildDir string) []string {
+	clientEnv := toolchain.SanitizeClientEnv(environ, nil, nil)
+	clientEnv["LAKE_CACHE_DIR"] = ""
+	return append(toolchain.StripUnsafeToolchainEnv(nil, clientEnv), "LEAN_PATH="+tmpBuildDir)
 }
 
 func workerExeName() string {

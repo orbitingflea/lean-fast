@@ -517,6 +517,9 @@ func resolveElanHome(clientEnv map[string]string) (string, error) {
 	if home, ok := envLookup(clientEnv, "HOME"); ok && strings.TrimSpace(home) != "" {
 		return filepath.Join(filepath.Clean(strings.TrimSpace(home)), ".elan"), nil
 	}
+	if clientEnv != nil {
+		return "", nil
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
@@ -557,7 +560,11 @@ func resolveViaElanCLI(ctx context.Context, rawID string, clientEnv map[string]s
 	}
 	args = append(args, "lean")
 	cmd := exec.CommandContext(ctx, elanBin, args...)
-	cmd.Env = StripUnsafeToolchainEnv(os.Environ(), clientEnv)
+	if clientEnv != nil {
+		cmd.Env = StripUnsafeToolchainEnv(nil, clientEnv)
+	} else {
+		cmd.Env = StripUnsafeToolchainEnv(nil, SanitizeClientEnv(os.Environ(), nil, nil))
+	}
 	out, err := cmd.Output()
 	if err != nil {
 		return "", "", fmt.Errorf("elan which lean: %w", err)
