@@ -3,9 +3,11 @@ package worker
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -79,19 +81,29 @@ func TestWorkerCompilesCleanlyWithLean(t *testing.T) {
 	}
 
 	cacheDir := t.TempDir()
-	bin1, err := ensureWorkerBinary(ctx, cacheDir, tc, []string{"-DwarningAsError=true"}, true)
+	strictTC, countFile := strictLeanToolchain(t, tc)
+	bin1, err := EnsureWorkerBinary(ctx, cacheDir, strictTC)
 	if err != nil {
-		t.Fatalf("ensureWorkerBinary (miss, warningAsError): %v", err)
+		t.Fatalf("EnsureWorkerBinary (miss): %v", err)
 	}
 	if !fsutil.IsExecutableFile(bin1) {
 		t.Fatalf("built worker binary is not executable: %s", bin1)
 	}
-	bin2, err := ensureWorkerBinary(ctx, cacheDir, tc, []string{"-DwarningAsError=true"}, true)
+	bin2, err := EnsureWorkerBinary(ctx, cacheDir, strictTC)
 	if err != nil {
-		t.Fatalf("ensureWorkerBinary (hit): %v", err)
+		t.Fatalf("EnsureWorkerBinary (hit): %v", err)
 	}
 	if bin1 != bin2 {
 		t.Fatalf("cache hit path mismatch: %q != %q", bin1, bin2)
+	}
+	if countFile != "" {
+		rawCount, err := os.ReadFile(countFile)
+		if err != nil {
+			t.Fatalf("read lean invocation log: %v", err)
+		}
+		if got := len(strings.Fields(string(rawCount))); got != len(workerModuleOrder) {
+			t.Fatalf("expected %d lean invocations across miss+hit, got %d", len(workerModuleOrder), got)
+		}
 	}
 
 	rpcFlag := exec.CommandContext(ctx, bin1, "--proof-cache-rpc")
@@ -124,4 +136,46 @@ func TestWorkerCompilesCleanlyWithLean(t *testing.T) {
 	if !strings.Contains(string(framesRaw), `"check already executed in this worker process"`) {
 		t.Fatalf("expected second check rejection frame, got:\n%s", string(framesRaw))
 	}
+}
+
+func strictLeanToolchain(t *testing.T, tc toolchain.Toolchain) (toolchain.Toolchain, string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return tc, ""
+	}
+	wrapSysroot := t.TempDir()
+	binDir := filepath.Join(wrapSysroot, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(tc.Sysroot.String(), "lib"), filepath.Join(wrapSysroot, "lib")); err != nil {
+		t.Fatal(err)
+	}
+	countFile := filepath.Join(wrapSysroot, "lean-invocations.log")
+	leanWrapper := fmt.Sprintf(`#!/bin/sh
+printf '1\n' >> %s
+out=$(%s -DwarningAsError=true "$@" 2>&1)
+status=$?
+if [ -n "$out" ]; then
+  printf '%%s\n' "$out" >&2
+  if [ "$status" -eq 0 ]; then
+    exit 1
+  fi
+fi
+exit "$status"
+`, shSingleQuote(countFile), shSingleQuote(tc.Sysroot.BinLean()))
+	if err := os.WriteFile(filepath.Join(binDir, "lean"), []byte(leanWrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	leancWrapper := fmt.Sprintf("#!/bin/sh\nexec %s \"$@\"\n", shSingleQuote(tc.Sysroot.BinLeanc()))
+	if err := os.WriteFile(filepath.Join(binDir, "leanc"), []byte(leancWrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wrapped := tc
+	wrapped.Sysroot = toolchain.SysrootDir(wrapSysroot)
+	return wrapped, countFile
+}
+
+func shSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

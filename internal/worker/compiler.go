@@ -38,15 +38,11 @@ var workerModuleOrder = []string{
 // EnsureWorkerBinary returns the compiled path to the cached `lean-fast-worker` native binary
 // for tc, compiling the modular `Worker/*.lean` sources on cache miss under a file lock.
 func EnsureWorkerBinary(ctx context.Context, cacheRoot string, tc toolchain.Toolchain) (string, error) {
-	return ensureWorkerBinary(ctx, cacheRoot, tc, nil, false)
-}
-
-func ensureWorkerBinary(ctx context.Context, cacheRoot string, tc toolchain.Toolchain, extraLeanFlags []string, rejectOutput bool) (string, error) {
 	resolvedCache, err := fsutil.ResolveCacheDir(cacheRoot)
 	if err != nil {
 		return "", fmt.Errorf("resolve cache root: %w", err)
 	}
-	key, err := workerBuildKey(tc, extraLeanFlags...)
+	key, err := workerBuildKey(tc)
 	if err != nil {
 		return "", err
 	}
@@ -102,11 +98,15 @@ func ensureWorkerBinary(ctx context.Context, cacheRoot string, tc toolchain.Tool
 		srcFile := filepath.Join(pkgDir, mod+".lean")
 		oleanFile := filepath.Join(pkgDir, mod+".olean")
 		cFile := filepath.Join(pkgDir, mod+".c")
-		leanArgs := make([]string, 0, 8+len(extraLeanFlags))
-		leanArgs = append(leanArgs, "-R", tmpBuildDir, "-Dweak.compiler.postponeCompile=false")
-		leanArgs = append(leanArgs, extraLeanFlags...)
-		leanArgs = append(leanArgs, "-o", oleanFile, "-c", cFile, srcFile)
-		cmd := exec.CommandContext(ctx, tc.Sysroot.BinLean(), leanArgs...)
+		cmd := exec.CommandContext(
+			ctx,
+			tc.Sysroot.BinLean(),
+			"-R", tmpBuildDir,
+			"-Dweak.compiler.postponeCompile=false",
+			"-o", oleanFile,
+			"-c", cFile,
+			srcFile,
+		)
 		cmd.Dir = tmpBuildDir
 		cmd.Env = cleanEnv
 		var out bytes.Buffer
@@ -114,9 +114,6 @@ func ensureWorkerBinary(ctx context.Context, cacheRoot string, tc toolchain.Tool
 		cmd.Stderr = &out
 		if err := cmd.Run(); err != nil {
 			return "", fmt.Errorf("compile Worker/%s.lean for %s: %w: %s", mod, tc.RawID, err, strings.TrimSpace(out.String()))
-		}
-		if rejectOutput && strings.TrimSpace(out.String()) != "" {
-			return "", fmt.Errorf("Worker/%s.lean emitted unexpected compiler output/warnings:\n%s", mod, strings.TrimSpace(out.String()))
 		}
 		cFiles = append(cFiles, cFile)
 	}
@@ -159,15 +156,12 @@ func ensureWorkerBinary(ctx context.Context, cacheRoot string, tc toolchain.Tool
 	return binPath, nil
 }
 
-func workerBuildKey(tc toolchain.Toolchain, extraLeanFlags ...string) (string, error) {
+func workerBuildKey(tc toolchain.Toolchain) (string, error) {
 	h := sha256.New()
 	fsutil.WriteFramed(h, []byte("LFWBIN2"))
 	fsutil.WriteFramed(h, tc.Digest[:])
 	fsutil.WriteFramed(h, []byte(runtime.GOOS+"/"+runtime.GOARCH))
 	fsutil.WriteFramed(h, embeddedWorkerCSupport)
-	for _, flag := range extraLeanFlags {
-		fsutil.WriteFramed(h, []byte("FLAG:"+flag))
-	}
 
 	var paths []string
 	err := fs.WalkDir(embeddedWorkerFS, "src/Worker", func(p string, d fs.DirEntry, wErr error) error {
