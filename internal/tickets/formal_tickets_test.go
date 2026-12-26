@@ -4,24 +4,39 @@ package tickets
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/orbitingflea/lean-fast/abstract"
 )
 
-func countPref(dir, pref string) int {
-	m, _ := filepath.Glob(filepath.Join(dir, ticketsSubdir, pref+"*"))
-	return len(m)
+func countPref(t *testing.T, dir, pref string) int {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(dir, ticketsSubdir))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0
+	}
+	if err != nil {
+		t.Fatalf("read tickets dir: %v", err)
+	}
+	n := 0
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), pref) {
+			n++
+		}
+	}
+	return n
 }
 
 func waitPref(t *testing.T, dir, pref string, want int) {
 	t.Helper()
 	for dl := time.Now().Add(3 * time.Second); time.Now().Before(dl); time.Sleep(time.Millisecond) {
-		if countPref(dir, pref) >= want {
+		if countPref(t, dir, pref) >= want {
 			return
 		}
 	}
@@ -35,37 +50,54 @@ func setLimits(t *testing.T, dir string, maxC int, maxR abstract.MiB) {
 	}
 }
 
-func acquireAny(kind string, ctx context.Context, dir string, s *Session, claim abstract.MiB, wait time.Duration) (func() error, abstract.MiB, *abstract.Failure) {
+func acquireAny(kind string, ctx context.Context, dir string, s *Session, claim abstract.MiB, wait time.Duration) (func() error, time.Duration, *abstract.Failure) {
 	switch kind {
 	case "session":
-		x, _, f := AcquireSession(ctx, dir, wait)
-		return x.Release, 0, f
+		x, w, f := AcquireSession(ctx, dir, wait)
+		return x.Release, w, f
 	case "job-session":
-		x, _, f := AcquireJobSession(ctx, dir, wait)
-		return x.Release, 0, f
+		x, w, f := AcquireJobSession(ctx, dir, wait)
+		return x.Release, w, f
 	case "check":
-		l, _, f := AcquireCheck(ctx, dir, claim, wait)
-		return l.Release, l.ClaimMiB(), f
+		l, w, f := AcquireCheck(ctx, dir, claim, wait)
+		return l.Release, w, f
 	case "slot":
-		l, _, f := s.AcquireCheck(ctx, claim, wait)
-		return l.Release, l.ClaimMiB(), f
+		l, w, f := s.AcquireCheck(ctx, claim, wait)
+		return l.Release, w, f
 	case "conc":
-		l, _, f := s.AcquireConcurrencySlot(ctx, wait)
-		return l.Release, l.ClaimMiB(), f
+		l, w, f := s.AcquireConcurrencySlot(ctx, wait)
+		return l.Release, w, f
 	default:
-		l, _, f := AcquireExclusive(ctx, dir, wait)
-		return l.Release, l.ClaimMiB(), f
+		l, w, f := AcquireExclusive(ctx, dir, wait)
+		return l.Release, w, f
+	}
+}
+
+func holdTicket(t *testing.T, dir, kind string, claim abstract.MiB) func() {
+	t.Helper()
+	tdir := filepath.Join(dir, ticketsSubdir)
+	if err := os.MkdirAll(tdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f, _, p, err := createTicket(tdir, kind, claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := releaseTicket(tdir, p, f); err != nil {
+			t.Errorf("release held %s ticket: %v", kind, err)
+		}
 	}
 }
 
 func spawnWaiter(t *testing.T, dir, pref, kind string, s *Session, claim abstract.MiB) func() {
 	t.Helper()
-	want := countPref(dir, pref) + 1
+	want := countPref(t, dir, pref) + 1
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan *abstract.Failure, 1)
 	go func() { rel, _, f := acquireAny(kind, ctx, dir, s, claim, 0); _ = rel(); done <- f }()
 	for dl := time.Now().Add(3 * time.Second); time.Now().Before(dl); time.Sleep(time.Millisecond) {
-		if countPref(dir, pref) >= want {
+		if countPref(t, dir, pref) >= want {
 			return func() { cancel(); <-done }
 		}
 		select {
@@ -119,6 +151,7 @@ func TestFormalTicketsAdmissionAndQuotas(t *testing.T) {
 	}{
 		{"empty_unbounded", 0, 0, false, false, false, false, false, false, nil},
 		{"empty_bounded", 2, 4, false, false, false, false, false, false, nil},
+		{"execwait_only", 2, 4, false, false, false, false, true, false, nil},
 		{"exec_only", 2, 4, true, false, false, false, false, false, nil},
 		{"exec_execwait_wait", 2, 4, true, false, true, false, true, false, nil},
 		{"sess_execwait", 2, 4, false, true, false, false, true, false, nil},
@@ -180,9 +213,14 @@ func TestFormalTicketsAdmissionAndQuotas(t *testing.T) {
 				pref, kind string
 				claim      abstract.MiB
 			}{{c.w, "wait-", "check", 4}, {c.sw, "slot-wait-", "slot", 4}, {c.ew, "exec-wait-", "exec", 0}} {
-				if w.on {
-					stops = append(stops, spawnWaiter(t, dir, w.pref, w.kind, sess, w.claim))
+				if !w.on {
+					continue
 				}
+				if w.kind == "exec" && !c.exec && !c.sess && len(held) == 0 {
+					stops = append(stops, holdTicket(t, dir, "exec-wait", 0))
+					continue
+				}
+				stops = append(stops, spawnWaiter(t, dir, w.pref, w.kind, sess, w.claim))
 			}
 			if c.swapAfter {
 				_ = held[0].Release()
@@ -347,6 +385,7 @@ func TestFormalTicketsDeadlineAndCleanup(t *testing.T) {
 		{"slot", "slot-wait-", true}, {"conc", "slot-wait-", true}, {"exec", "exec-wait-", false},
 	} {
 		t.Run(e.kind, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			setLimits(t, dir, 1, 4)
 			var sess *Session
@@ -363,54 +402,82 @@ func TestFormalTicketsDeadlineAndCleanup(t *testing.T) {
 				t.Fatalf("setup: %+v %+v", fs, fl)
 			}
 			defer blk.Release()
-			run := func(c context.Context, w time.Duration) *abstract.Failure {
-				rel, _, f := acquireAny(e.kind, c, dir, sess, 1, w)
+			type waitRes struct {
+				waited time.Duration
+				f      *abstract.Failure
+			}
+			run := func(c context.Context, w time.Duration) waitRes {
+				rel, waited, f := acquireAny(e.kind, c, dir, sess, 1, w)
 				_ = rel()
-				return f
+				return waitRes{waited: waited, f: f}
 			}
 			assertNoWaiters := func(step string) {
 				for _, p := range []string{"wait-", "slot-wait-", "exec-wait-"} {
-					if n := countPref(dir, p); n != 0 {
+					if n := countPref(t, dir, p); n != 0 {
 						t.Fatalf("I4 %s leaked %d %q ticket(s)", step, n, p)
 					}
 				}
 			}
+			waitForWaiter := func(step string, done <-chan waitRes) {
+				for dl := time.Now().Add(3 * time.Second); time.Now().Before(dl); time.Sleep(time.Millisecond) {
+					if countPref(t, dir, e.pref) >= 1 {
+						return
+					}
+					select {
+					case r := <-done:
+						t.Fatalf("I4 %s exited before creating %q ticket: %+v", step, e.pref, r.f)
+					default:
+					}
+				}
+				t.Fatalf("I4 %s timeout waiting for %q ticket", step, e.pref)
+			}
 			cctx, cancel := context.WithCancel(bg)
 			cancel()
-			assertFail(t, "I4 pre-cancel", run(cctx, time.Second), abstract.ErrCanceled, false)
+			assertFail(t, "I4 pre-cancel", run(cctx, time.Second).f, abstract.ErrCanceled, false)
 			assertNoWaiters("pre-cancel")
 			dctx, dc := context.WithDeadline(bg, time.Now().Add(-time.Second))
 			defer dc()
-			assertFail(t, "I4 pre-deadline", run(dctx, time.Second), abstract.ErrTimedOut, true)
+			assertFail(t, "I4 pre-deadline", run(dctx, time.Second).f, abstract.ErrTimedOut, true)
 			assertNoWaiters("pre-deadline")
-			assertFail(t, "I4 maxQueueWait", run(bg, 40*time.Millisecond), abstract.ErrQueueTimedOut, true)
+			assertFail(t, "I4 maxQueueWait", run(bg, 40*time.Millisecond).f, abstract.ErrQueueTimedOut, true)
 			assertNoWaiters("maxQueueWait")
-			for _, cancelMode := range []bool{true, false} {
-				wctx, wc := context.WithTimeout(bg, 45*time.Millisecond)
-				if cancelMode {
-					wc()
-					wctx, wc = context.WithCancel(bg)
-				}
-				done := make(chan *abstract.Failure, 1)
-				go func() { done <- run(wctx, 0) }()
-				if cancelMode {
-					if e.pref != "" {
-						waitPref(t, dir, e.pref, 1)
-					} else {
-						time.Sleep(15 * time.Millisecond)
-					}
-					wc()
-				}
-				f := <-done
-				wc()
-				if cancelMode {
-					assertFail(t, "I4 mid-wait cancel", f, abstract.ErrCanceled, false)
-					assertNoWaiters("mid-wait cancel")
-				} else {
-					assertFail(t, "I4 mid-wait deadline", f, abstract.ErrTimedOut, true)
-					assertNoWaiters("mid-wait deadline")
-				}
+
+			wctx, wc := context.WithCancel(bg)
+			done := make(chan waitRes, 1)
+			started := make(chan struct{})
+			go func() {
+				close(started)
+				done <- run(wctx, 0)
+			}()
+			<-started
+			if e.pref != "" {
+				waitForWaiter("mid-wait cancel", done)
+			} else {
+				time.Sleep(35 * time.Millisecond)
 			}
+			wc()
+			r := <-done
+			assertFail(t, "I4 mid-wait cancel", r.f, abstract.ErrCanceled, false)
+			if e.pref == "" && r.waited <= 0 {
+				t.Fatalf("I4 mid-wait cancel did not enter wait loop (waited=%s)", r.waited)
+			}
+			assertNoWaiters("mid-wait cancel")
+
+			done = make(chan waitRes, 1)
+			go func() {
+				dctx, dc := context.WithTimeout(bg, 200*time.Millisecond)
+				defer dc()
+				done <- run(dctx, 0)
+			}()
+			if e.pref != "" {
+				waitForWaiter("mid-wait deadline", done)
+			}
+			r = <-done
+			assertFail(t, "I4 mid-wait deadline", r.f, abstract.ErrTimedOut, true)
+			if r.waited <= 0 {
+				t.Fatalf("I4 mid-wait deadline did not enter wait loop (waited=%s)", r.waited)
+			}
+			assertNoWaiters("mid-wait deadline")
 		})
 	}
 	sess, _, fs := AcquireSession(bg, t.TempDir(), 0)

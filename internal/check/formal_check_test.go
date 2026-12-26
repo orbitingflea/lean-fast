@@ -141,11 +141,11 @@ func TestFormalExportDirIsolation(t *testing.T) {
 	wr := func(p, s string) { mk(filepath.Dir(p)); ok(os.WriteFile(p, []byte(s), 0o644)) }
 	sym := func(tgt, lnk string) { mk(filepath.Dir(lnk)); ok(os.Symlink(tgt, lnk)) }
 
-	primary, wt := mk(base, "primary"), mk(base, "wt")
-	mk(primary, ".git", "worktrees", "wt1")
-	wr(j(primary, ".git", "worktrees", "wt1", "commondir"), "../..\n")
+	primary, wt, wtGitDir := mk(base, "primary"), mk(base, "wt"), mk(base, "wt-gitdir")
+	mk(primary, ".git")
+	wr(j(wtGitDir, "commondir"), "../primary/.git\n")
 	mk(primary, ".lake", "build", "lib", "lean")
-	wr(j(wt, ".git"), "gitdir: "+j(primary, ".git", "worktrees", "wt1")+"\n")
+	wr(j(wt, ".git"), "gitdir: "+wtGitDir+"\n")
 	wtLakeTgt, wtSrc := mk(base, "wt-lake-target"), mk(wt, "src")
 	sym(wtLakeTgt, j(wt, ".lake"))
 	wr(j(wtSrc, "A.lean"), "def a := 1\n")
@@ -190,7 +190,7 @@ func TestFormalExportDirIsolation(t *testing.T) {
 	// Pre-layout checks: validateExportOleanDir alone must reject project/cache/shared-deps/.lake/.git/commondir/invalid paths.
 	for _, cand := range []string{
 		wt, base, j(wt, ".lake"), wtLakeTgt, j(wtLakeTgt, "sub"), j(wt, ".git"),
-		j(primary, ".git", "worktrees", "wt1"), j(primary, ".git"), j(primary, ".git", "objects"),
+		wtGitDir, j(wtGitDir, "sub"), j(primary, ".git"), j(primary, ".git", "objects"),
 		cacheDir, j(cacheDir, "modules"), sharedDeps, j(sharedDeps, "sub"),
 		j(sharedDeps, ".lake", "build"), j(sharedDeps, ".git", "HEAD"),
 		safeAlias, regFile, j(regFile, "sub"), j(dangling, "sub"), j(symFile, "sub"),
