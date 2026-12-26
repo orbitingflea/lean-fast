@@ -38,14 +38,15 @@ var runScratchSeq atomic.Uint64
 type Option func(*checkOptions)
 
 type checkOptions struct {
-	nowFn          func() time.Time
-	baseEnv        []string
-	hasBaseEnv     bool
-	workerBin      string
-	sampleInterval time.Duration
-	memSampleFn    func(pid, pgid int) int64
-	stampObserver  func(stampMetrics)
-	claimObserver  func(module string, claimMiB abstract.MiB, isRetry bool)
+	nowFn            func() time.Time
+	baseEnv          []string
+	hasBaseEnv       bool
+	workerBin        string
+	sampleInterval   time.Duration
+	memSampleFn      func(pid, pgid int) int64
+	stampObserver    func(stampMetrics)
+	claimObserver    func(module string, claimMiB abstract.MiB, isRetry bool)
+	moduleTimeoutCtx func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 }
 
 // WithNow overrides the wall clock used for cache timestamps and LRU disk budget
@@ -94,6 +95,12 @@ func withStampObserver(fn func(stampMetrics)) Option {
 func withClaimObserver(fn func(module string, claimMiB abstract.MiB, isRetry bool)) Option {
 	return func(o *checkOptions) {
 		o.claimObserver = fn
+	}
+}
+
+func withModuleTimeoutCtx(fn func(context.Context, time.Duration) (context.Context, context.CancelFunc)) Option {
+	return func(o *checkOptions) {
+		o.moduleTimeoutCtx = fn
 	}
 }
 
@@ -1201,6 +1208,7 @@ func (m *moduleJob) workerSpec() (workerRunSpec, *abstract.Failure) {
 		WriteIR:                 pm.NeedsRuntimeIR || pm.NeedsBackendCompile,
 		EmitOleanBase:           m.emitBase,
 		Timeout:                 m.w.req.ModuleTimeout,
+		TimeoutCtxFn:            m.w.opts.moduleTimeoutCtx,
 		SampleInterval:          m.w.opts.sampleInterval,
 		MemSampleFn:             m.w.opts.memSampleFn,
 	}, nil

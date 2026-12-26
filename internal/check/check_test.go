@@ -71,6 +71,7 @@ type fakeWorkerSpec struct {
 	ProofReplyPath    string                      `json:"proof_reply_path,omitempty"`
 	PIDFilePath       string                      `json:"pid_file_path,omitempty"`
 	ChildPIDFilePath  string                      `json:"child_pid_file_path,omitempty"`
+	ReadyFilePath     string                      `json:"ready_file_path,omitempty"`
 	CheckFrameLogPath string                      `json:"check_frame_log_path,omitempty"`
 	FailModules       map[string]bool             `json:"fail_modules,omitempty"`
 	DiagsByMod        map[string][]workerDiagJSON `json:"diags_by_mod,omitempty"`
@@ -97,7 +98,7 @@ func runFakeWorkerProcess() int {
 		_ = os.WriteFile(spec.ArgsDumpPath, []byte(strings.Join(os.Args[1:], "\n")+"\n"), 0o600)
 	}
 	if spec.PIDFilePath != "" {
-		_ = os.WriteFile(spec.PIDFilePath, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600)
+		writeTestFileAtomic(spec.PIDFilePath, []byte(fmt.Sprintf("%d\n", os.Getpid())))
 	}
 	if spec.CallCountPath != "" {
 		f, oErr := os.OpenFile(spec.CallCountPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
@@ -141,7 +142,7 @@ func runFakeWorkerProcess() int {
 			c.Stderr = os.Stderr
 		}
 		if err := c.Start(); err == nil && c.Process != nil && spec.ChildPIDFilePath != "" {
-			_ = os.WriteFile(spec.ChildPIDFilePath, []byte(fmt.Sprintf("%d\n", c.Process.Pid)), 0o600)
+			writeTestFileAtomic(spec.ChildPIDFilePath, []byte(fmt.Sprintf("%d\n", c.Process.Pid)))
 		}
 		if spec.Mode == "leak_child_early_exit" || spec.Mode == "leak_child_early_exit_stderr" {
 			_, _ = fmt.Fprintln(os.Stderr, "worker exited after spawning child")
@@ -183,6 +184,9 @@ func runFakeWorkerProcess() int {
 	writeJSON(workerInitAck{Op: "init_ack", OK: true, ImportMS: 1, Diags: spec.InitDiags})
 
 	if spec.Mode == "stall_before_check" {
+		if spec.ReadyFilePath != "" {
+			writeTestFileAtomic(spec.ReadyFilePath, []byte("ready\n"))
+		}
 		time.Sleep(15 * time.Second)
 		return 0
 	}
@@ -212,6 +216,9 @@ func runFakeWorkerProcess() int {
 		_, _ = outFile.WriteString("{broken\n")
 		return 0
 	case "hang_check", "leak_child":
+		if spec.ReadyFilePath != "" {
+			writeTestFileAtomic(spec.ReadyFilePath, []byte("ready\n"))
+		}
 		time.Sleep(15 * time.Second)
 		return 0
 	}
@@ -1010,20 +1017,29 @@ func TestContextCanceledBeforeAndDuring(t *testing.T) {
 	}
 
 	// Cancel mid-flight during a hung worker check + spawned grandchild process.
-	pidFile := filepath.Join(t.TempDir(), "worker.pid")
-	childPIDFile := filepath.Join(t.TempDir(), "child.pid")
+	tmpDir := t.TempDir()
+	pidFile := filepath.Join(tmpDir, "worker.pid")
+	childPIDFile := filepath.Join(tmpDir, "child.pid")
+	readyFile := filepath.Join(tmpDir, "ready")
 	bin := makeFakeWorker(t, fakeWorkerSpec{
 		Mode:             "leak_child",
 		PIDFilePath:      pidFile,
 		ChildPIDFilePath: childPIDFile,
+		ReadyFilePath:    readyFile,
 	})
 	midCtx, cancelMid := context.WithCancel(context.Background())
+	defer cancelMid()
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelWait()
+	var canceledAt atomic.Int64
+	waitDone := make(chan struct{})
 	go func() {
-		waitForFile(pidFile, 3*time.Second)
-		waitForFile(childPIDFile, 3*time.Second)
+		defer close(waitDone)
+		if waitForFiles(waitCtx, nil, pidFile, childPIDFile, readyFile) {
+			canceledAt.Store(time.Now().UnixNano())
+		}
 		cancelMid()
 	}()
-	start := time.Now()
 	resMid := Check(
 		midCtx,
 		abstract.Config{ProjectDir: abstract.DirPath(projDir), CacheDir: abstract.DirPath(cacheDir)},
@@ -1031,11 +1047,17 @@ func TestContextCanceledBeforeAndDuring(t *testing.T) {
 		WithBaseEnv(baseEnv),
 		withWorkerBinary(bin),
 	)
+	cancelWait()
+	<-waitDone
+	ts := canceledAt.Load()
+	if ts == 0 {
+		t.Fatalf("worker did not reach ready state before cancel: %+v", resMid)
+	}
 	if resMid.Passed || resMid.Failure == nil || resMid.Failure.Kind != abstract.ErrCanceled {
 		t.Fatalf("expected ErrCanceled mid-flight, got %+v", resMid)
 	}
-	if time.Since(start) > 5*time.Second {
-		t.Fatalf("cancellation took too long: %s", time.Since(start))
+	if elapsed := time.Since(time.Unix(0, ts)); elapsed > 5*time.Second {
+		t.Fatalf("cancellation took too long: %s", elapsed)
 	}
 	assertProcessDeadFromFile(t, pidFile)
 	assertProcessDeadFromFile(t, childPIDFile)
@@ -1045,24 +1067,34 @@ func TestModuleTimeoutKillsWorkerAndGrandchild(t *testing.T) {
 	projDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{
 		"Demo/A.lean": "def a := 1\n",
 	})
-	pidFile := filepath.Join(t.TempDir(), "worker.pid")
-	childPIDFile := filepath.Join(t.TempDir(), "child.pid")
+	tmpDir := t.TempDir()
+	pidFile := filepath.Join(tmpDir, "worker.pid")
+	childPIDFile := filepath.Join(tmpDir, "child.pid")
+	readyFile := filepath.Join(tmpDir, "ready")
 	bin := makeFakeWorker(t, fakeWorkerSpec{
 		Mode:             "leak_child",
 		PIDFilePath:      pidFile,
 		ChildPIDFilePath: childPIDFile,
+		ReadyFilePath:    readyFile,
 	})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var firedAt atomic.Int64
 	res := Check(
-		context.Background(),
+		ctx,
 		abstract.Config{ProjectDir: abstract.DirPath(projDir), CacheDir: abstract.DirPath(cacheDir)},
 		abstract.CheckRequest{
 			Targets:         []abstract.FilePath{"Demo/A.lean"},
-			ModuleTimeout:   400 * time.Millisecond,
+			ModuleTimeout:   50 * time.Millisecond,
 			SkipReverseDeps: true,
 		},
 		WithBaseEnv(baseEnv),
 		withWorkerBinary(bin),
+		withTimeoutAfterFiles(&firedAt, pidFile, childPIDFile, readyFile),
 	)
+	if firedAt.Load() == 0 {
+		t.Fatalf("module timeout never fired after worker startup: %+v", res)
+	}
 	if res.Passed || res.Failure == nil || res.Failure.Kind != abstract.ErrTimedOut || !res.Failure.Retryable {
 		t.Fatalf("expected retryable ErrTimedOut, got %+v", res)
 	}
@@ -2310,29 +2342,38 @@ func TestStalledStdinPipeDoesNotDeadlockOnTimeout(t *testing.T) {
 	projDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{
 		"Demo/A.lean": "def a := 1\n",
 	})
-	pidFile := filepath.Join(t.TempDir(), "worker.pid")
+	tmpDir := t.TempDir()
+	pidFile := filepath.Join(tmpDir, "worker.pid")
+	readyFile := filepath.Join(tmpDir, "ready")
 	bin := makeFakeWorker(t, fakeWorkerSpec{
-		Mode:        "stall_before_check",
-		PIDFilePath: pidFile,
+		Mode:          "stall_before_check",
+		PIDFilePath:   pidFile,
+		ReadyFilePath: readyFile,
 	})
 	// Content > 512 KiB exceeds Linux pipe capacity (64 KiB) so write(checkFrame)
 	// blocks inside the OS stdin pipe while the worker refuses to read it.
 	huge := []byte("-- " + strings.Repeat("x", 600*1024) + "\ndef a := 1\n")
-	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var firedAt atomic.Int64
 	res := Check(
-		context.Background(),
+		ctx,
 		abstract.Config{ProjectDir: abstract.DirPath(projDir), CacheDir: abstract.DirPath(cacheDir)},
 		abstract.CheckRequest{
 			StdinFile:     "Demo/A.lean",
 			StdinContent:  huge,
-			ModuleTimeout: 400 * time.Millisecond,
+			ModuleTimeout: 150 * time.Millisecond,
 		},
 		WithBaseEnv(baseEnv),
 		withWorkerBinary(bin),
+		withTimeoutAfterFiles(&firedAt, pidFile, readyFile),
 	)
-	elapsed := time.Since(start)
-	if elapsed > 4*time.Second {
-		t.Fatalf("Check deadlocked on stalled stdin pipe write: took %s", elapsed)
+	ts := firedAt.Load()
+	if ts == 0 {
+		t.Fatalf("module timeout never fired after worker startup: %+v", res)
+	}
+	if elapsed := time.Since(time.Unix(0, ts)); elapsed > 4*time.Second {
+		t.Fatalf("Check deadlocked on stalled stdin pipe write: took %s after timeout", elapsed)
 	}
 	if res.Passed || res.Failure == nil || res.Failure.Kind != abstract.ErrTimedOut {
 		t.Fatalf("expected ErrTimedOut on stalled stdin write, got passed=%v failure=%+v", res.Passed, res.Failure)
@@ -2521,14 +2562,97 @@ func snapshotTree(t *testing.T, root string) string {
 	return strings.Join(rows, "\n")
 }
 
-func waitForFile(path string, timeout time.Duration) {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if raw, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(raw)) != "" {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+func writeTestFileAtomic(path string, data []byte) {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err == nil {
+		_ = os.Rename(tmp, path)
 	}
+}
+
+func waitForFiles(ctx context.Context, stop <-chan struct{}, paths ...string) bool {
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for _, path := range paths {
+		for {
+			if raw, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(raw)) != "" {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return false
+			case <-stop:
+				return false
+			case <-ticker.C:
+			}
+		}
+	}
+	return true
+}
+
+type deferredTimeoutCtx struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+	mu   sync.Mutex
+	err  error
+}
+
+func (c *deferredTimeoutCtx) Done() <-chan struct{} { return c.done }
+
+func (c *deferredTimeoutCtx) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+func (c *deferredTimeoutCtx) finish(err error) {
+	c.once.Do(func() {
+		c.mu.Lock()
+		c.err = err
+		c.mu.Unlock()
+		close(c.done)
+	})
+}
+
+func withTimeoutAfterFiles(firedAt *atomic.Int64, paths ...string) Option {
+	return withModuleTimeoutCtx(func(parent context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+		c := &deferredTimeoutCtx{
+			Context: parent,
+			done:    make(chan struct{}),
+		}
+		stop := make(chan struct{})
+		waitDone := make(chan struct{})
+		stopAfter := context.AfterFunc(parent, func() {
+			c.finish(parent.Err())
+		})
+		go func() {
+			defer close(waitDone)
+			if !waitForFiles(parent, stop, paths...) {
+				return
+			}
+			timer := time.NewTimer(d)
+			defer timer.Stop()
+			select {
+			case <-parent.Done():
+			case <-stop:
+			case <-timer.C:
+				if firedAt != nil {
+					firedAt.Store(time.Now().UnixNano())
+				}
+				c.finish(context.DeadlineExceeded)
+			}
+		}()
+		var cancelOnce sync.Once
+		cancel := func() {
+			cancelOnce.Do(func() {
+				stopAfter()
+				close(stop)
+				c.finish(context.Canceled)
+				<-waitDone
+			})
+		}
+		return c, cancel
+	})
 }
 
 func assertProcessDeadFromFile(t *testing.T, pidFile string) {

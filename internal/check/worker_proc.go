@@ -60,6 +60,7 @@ type workerRunSpec struct {
 	// to start it in a scope; the wrapper execs the worker in place.
 	WrapCommand    func(bin string, args, env []string) (string, []string, []string)
 	Timeout        time.Duration
+	TimeoutCtxFn   func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	SampleInterval time.Duration
 	MemSampleFn    func(pid, pgid int) int64
 }
@@ -105,8 +106,12 @@ func runOneShotWorker(ctx context.Context, spec workerRunSpec) workerRunOutcome 
 
 	runCtx := ctx
 	if spec.Timeout > 0 {
+		timeoutCtx := spec.TimeoutCtxFn
+		if timeoutCtx == nil {
+			timeoutCtx = context.WithTimeout
+		}
 		var cancelTimeout context.CancelFunc
-		runCtx, cancelTimeout = context.WithTimeout(ctx, spec.Timeout)
+		runCtx, cancelTimeout = timeoutCtx(ctx, spec.Timeout)
 		defer cancelTimeout()
 	}
 
