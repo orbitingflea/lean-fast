@@ -447,3 +447,12 @@ end Core
 		}
 	}
 }
+
+func TestPrintRequiresFullProofs(t *testing.T) {
+	if !AnalyzeSource([]byte("import Example\n#guard_msgs in #print Example.thm\n")).InspectsAxioms {
+		t.Fatal("#print needs full proofs from imported modules")
+	}
+	if AnalyzeSource([]byte("-- #print ignored\ndef s := \"#print ignored\"\n")).InspectsAxioms {
+		t.Fatal("comments and strings must not require full proofs")
+	}
+}

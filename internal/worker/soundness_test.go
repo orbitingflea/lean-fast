@@ -225,6 +225,45 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		}
 	})
 
+	const plusOne = "def Nat.plusOne (n : Nat) := n + 1\n"
+	const alias = plusOne + "abbrev Count := Nat\n"
+	const opened = alias + "def Foo.other := 5\nopen Foo\n"
+	const optional = alias + "def counter (_x : Nat := 0) : Count := 1\n"
+	const hierarchy = "structure Base where\n  x : Nat\nstructure Mid extends Base\nstructure Child extends Mid\n" +
+		"def Base.plusOne (b : Base) := b.x + 1\n"
+	for _, test := range []struct {
+		name, before, after, proof string
+	}{
+		{"method_body", plusOne, "def Nat.plusOne (n : Nat) := n + 2\n",
+			"theorem useDot (n : Nat) : n + 1 > n := by\n  change n.plusOne > n\n  exact Nat.lt_succ_self n\n"},
+		{"alias_shadow", alias, alias + "def Count.plusOne (n : Count) := n + 2\n",
+			"theorem useDot (n : Count) : n + 1 > n := by\n  change n.plusOne > n\n  exact Nat.lt_succ_self n\n"},
+		{"open_shadow", opened, opened + "def Foo.Count.plusOne (n : Count) := n + 2\n",
+			"theorem useDot (n : Count) : n + 1 > n := by\n  change n.plusOne > n\n  exact Nat.lt_succ_self n\n"},
+		{"optional_arg_shadow", optional, optional + "def Count.plusOne (n : Count) := n + 2\n",
+			"theorem useDot : 2 > 1 := by\n  change counter.plusOne > 1\n  exact Nat.lt_succ_self 1\n"},
+		{"parent_shadow", hierarchy, hierarchy + "def Mid.plusOne (b : Mid) := b.x + 2\n",
+			"theorem useDot (b : Child) : b.x + 1 > b.x := by\n  change b.plusOne > b.x\n  exact Nat.lt_succ_self b.x\n"},
+		{"expected_type_shadow", alias, alias + "def Count.zero : Count := 2\n",
+			"theorem useDot : True := by\n  have : (.zero : Count) = 0 := rfl\n  trivial\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			proofs := make(map[string]string)
+			check := func(src string) workerCheckResp {
+				return runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, src+test.proof)
+			}
+			if r := check(test.before); !r.OK || len(proofs) == 0 {
+				t.Fatalf("expected a stored proof, got %+v", r.Diags)
+			}
+			if r := check(test.before + "def Other.plusOne (n : Nat) := n + 3\n"); !r.OK || r.TheoremHits != 1 {
+				t.Fatalf("expected a cache hit after unrelated edit, got hits=%d diags=%+v", r.TheoremHits, r.Diags)
+			}
+			if r := check(test.after); r.OK || r.TheoremHits != 0 {
+				t.Fatalf("expected proof to fail, got ok=%v hits=%d", r.OK, r.TheoremHits)
+			}
+		})
+	}
+
 	t.Run("decl_namespace_shadowing_invalidates_cached_theorem", func(t *testing.T) {
 		proofs := make(map[string]string)
 		v1 := strings.Join([]string{

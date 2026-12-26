@@ -1535,3 +1535,21 @@ func TestBuildModuleGraphRejectsDuplicateTargetModule(t *testing.T) {
 		t.Fatalf("unexpected plan for identical target path: %+v", planSame.Levels)
 	}
 }
+
+func TestPrintRequiresUnstubbedImports(t *testing.T) {
+	ws := t.TempDir()
+	mustWriteFile(t, filepath.Join(ws, "lean-toolchain"), mockTestToolchain(t)+"\n")
+	mustWriteFile(t, filepath.Join(ws, "lakefile.toml"), "name = \"demo\"\n[[lean_lib]]\nname = \"Demo\"\n")
+	mustWriteFile(t, filepath.Join(ws, "Demo/Base.lean"), "theorem exampleThm : True := trivial\n")
+	mustWriteFile(t, filepath.Join(ws, "Demo/Mid.lean"), "import Demo.Base\n")
+	mustWriteFile(t, filepath.Join(ws, "Demo/Print.lean"), "import Demo.Mid\n#print exampleThm\n")
+	plan, err := PlanCheck(context.Background(), t.TempDir(), CheckPlanInput{WorktreeDir: ws, Targets: []string{"Demo/Print.lean"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mod := range []string{"Demo.Base", "Demo.Mid"} {
+		if !planModuleByName(t, plan, mod).RequireUnstubbed {
+			t.Errorf("#print needs unstubbed %s", mod)
+		}
+	}
+}
