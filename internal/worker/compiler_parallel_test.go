@@ -59,6 +59,7 @@ func TestCompileWorkerCFilesFixedErrorOrder(t *testing.T) {
 		}
 		dFailed := make(chan struct{})
 		aStarted := make(chan struct{})
+		bStarted := make(chan struct{})
 		cStarted := make(chan struct{})
 		var aCanceled atomic.Bool
 
@@ -76,11 +77,13 @@ func TestCompileWorkerCFilesFixedErrorOrder(t *testing.T) {
 				return ctx.Err()
 			case "d.c":
 				<-aStarted
+				<-bStarted
 				<-cStarted
 				_, _ = io.WriteString(out, "err-from-d\n")
 				close(dFailed)
 				return errors.New("exit status 1")
 			case "b.c":
+				close(bStarted)
 				<-dFailed
 				<-ctx.Done()
 				_, _ = io.WriteString(out, "err-from-b\n")

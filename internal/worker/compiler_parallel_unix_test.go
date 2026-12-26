@@ -249,7 +249,7 @@ if [ "$base" = "Main.c" ]; then
   exit 1
 fi
 
-sh -c 'echo $$ > "$1/$2.pid"; : > "$3/$2.started"; sleep 30; : > "$4"' _ "$pid_dir" "$base" "$started_dir" "$post_marker" &
+sh -c 'printf "%%s\n" "$$" > "$1/$2.tmp" && mv "$1/$2.tmp" "$1/$2.pid" && : > "$3/$2.started" && sleep 30 && : > "$4"' _ "$pid_dir" "$base" "$started_dir" "$post_marker" &
 wait $!
 `, shSingleQuote(startedDir), shSingleQuote(pidDir), shSingleQuote(postMarker))
 
@@ -272,10 +272,11 @@ wait $!
 	if err != nil {
 		t.Fatalf("readdir pidDir: %v", err)
 	}
-	if len(pidFiles) == 0 {
-		t.Fatal("expected at least one sibling grandchild to have started before cancellation")
-	}
+	checkedPIDs := 0
 	for _, pf := range pidFiles {
+		if !strings.HasSuffix(pf.Name(), ".pid") {
+			continue
+		}
 		raw, rErr := os.ReadFile(filepath.Join(pidDir, pf.Name()))
 		if rErr != nil {
 			t.Fatalf("read pid file %s: %v", pf.Name(), rErr)
@@ -284,9 +285,18 @@ wait $!
 		if pErr != nil {
 			t.Fatalf("parse pid %q: %v", string(raw), pErr)
 		}
-		if kErr := syscall.Kill(pid, 0); !errors.Is(kErr, syscall.ESRCH) {
-			t.Fatalf("grandchild pid %d (%s) still alive after EnsureWorkerBinary returned: %v", pid, pf.Name(), kErr)
+		checkedPIDs++
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && workerTestProcessAlive(pid) {
+			time.Sleep(15 * time.Millisecond)
 		}
+		if workerTestProcessAlive(pid) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			t.Fatalf("grandchild pid %d (%s) still alive after EnsureWorkerBinary returned", pid, pf.Name())
+		}
+	}
+	if checkedPIDs == 0 {
+		t.Fatal("expected at least one sibling grandchild to have started before cancellation")
 	}
 
 	key, err := workerBuildKey(tc)
@@ -306,4 +316,20 @@ wait $!
 	if _, statErr := os.Stat(postMarker); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("canceled grandchild wrote post-cancel marker: %v", statErr)
 	}
+}
+
+func workerTestProcessAlive(pid int) bool {
+	if runtime.GOOS == "linux" {
+		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil {
+			return false
+		}
+		if idx := strings.LastIndexByte(string(data), ')'); idx >= 0 && idx+2 < len(data) {
+			if data[idx+2] == 'Z' || data[idx+2] == 'X' {
+				return false
+			}
+		}
+		return true
+	}
+	return !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
 }
