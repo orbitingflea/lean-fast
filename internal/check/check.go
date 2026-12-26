@@ -442,8 +442,8 @@ func (p *checkProgress) merge(mods []abstract.ModuleResult, laterWave bool, prom
 }
 
 type pendingBaseline struct {
-	layout   *workspace.ProjectLayout
-	mods     map[string]workspace.PlannedModule
+	plan     *workspace.CheckPlan
+	okMods   map[string]bool
 	resolved map[string]workspace.ResolvedModuleArtifact
 }
 
@@ -456,56 +456,25 @@ type rippleState struct {
 	// wavePromoted holds the modules the previous wave promoted into this one.
 	wavePromoted map[string]bool
 	revDeps      *workspace.WorkspaceReverseDeps
-	pending      map[string]*pendingBaseline
+	pending      []pendingBaseline
 }
 
 func (rip *rippleState) stageBaseline(plan *workspace.CheckPlan, okMods map[string]bool, resolved map[string]workspace.ResolvedModuleArtifact) {
 	if plan == nil || plan.Layout == nil || len(okMods) == 0 || len(resolved) == 0 {
 		return
 	}
-	if rip.pending == nil {
-		rip.pending = make(map[string]*pendingBaseline, 1)
-	}
-	key := string(plan.Layout.OverlayRoot)
-	pb := rip.pending[key]
-	if pb == nil {
-		pb = &pendingBaseline{
-			layout:   plan.Layout,
-			mods:     make(map[string]workspace.PlannedModule, len(okMods)),
-			resolved: make(map[string]workspace.ResolvedModuleArtifact, len(resolved)),
-		}
-		rip.pending[key] = pb
-	}
-	pb.layout = plan.Layout
-	for mod, art := range resolved {
-		pb.resolved[mod] = art
-	}
-	for _, lvl := range plan.Levels {
-		for _, pm := range lvl {
-			if okMods[pm.Module] {
-				pb.mods[pm.Module] = pm
-			}
-		}
-	}
+	rip.pending = append(rip.pending, pendingBaseline{
+		plan:     plan,
+		okMods:   okMods,
+		resolved: resolved,
+	})
 }
 
 func (rip *rippleState) commitBaselines() {
 	for _, pb := range rip.pending {
-		if len(pb.mods) == 0 {
-			continue
-		}
-		mods := make([]workspace.PlannedModule, 0, len(pb.mods))
-		okMods := make(map[string]bool, len(pb.mods))
-		for mod, pm := range pb.mods {
-			mods = append(mods, pm)
-			okMods[mod] = true
-		}
-		plan := &workspace.CheckPlan{
-			Layout: pb.layout,
-			Levels: [][]workspace.PlannedModule{mods},
-		}
-		rip.baselines.Update(pb.layout, plan, okMods, pb.resolved)
+		rip.baselines.Update(pb.plan.Layout, pb.plan, pb.okMods, pb.resolved)
 	}
+	rip.pending = nil
 }
 
 func (r *checkRun) execute(ctx context.Context) abstract.CheckResult {
@@ -1630,8 +1599,8 @@ func (m *moduleJob) publishCAS(ctx context.Context, checked checkedModule, stage
 }
 
 // publishStagedCAS moves the staged module into its CAS bundle by rename, or,
-// when the bundle already exists, reuses a valid concurrent winner or merges
-// the staged artifacts into place.
+// when the bundle already exists, reuses a valid concurrent winner or replaces
+// a corrupt or incomplete bundle atomically.
 func (m *moduleJob) publishStagedCAS(
 	ctx context.Context,
 	checked checkedModule,
@@ -1661,8 +1630,7 @@ func (m *moduleJob) publishStagedCAS(
 	if existing, reg, ok := m.matchCAS(ctx, false); ok {
 		return existing, true, reg, false
 	}
-	metaPath := workspace.ModuleMetaPath(m.targetOverlayLib, m.pm.Module)
-	if _, statErr := os.Lstat(metaPath); !errors.Is(statErr, os.ErrNotExist) {
+	if _, live := workspace.MatchCASArtifactWithKey(m.w.cacheDir, m.casKey, *m.pm, m.resolved); live {
 		return stagedArt, false, false, false
 	}
 	trashDir := filepath.Join(m.w.cacheDir, store.ModulesDirName, fmt.Sprintf("tmp.stale.%d.%d", os.Getpid(), runScratchSeq.Add(1)))
