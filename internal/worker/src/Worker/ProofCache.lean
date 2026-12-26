@@ -130,17 +130,36 @@ def collectElabDeps (state : InfoState) : IO ElabDeps := do
     | .ofCompletionInfo (.dot t _) =>
       let types ← ctx.runMetaM t.lctx do
         let type ← Meta.whnfCore (← instantiateMVars (← Meta.inferType t.expr))
-        Meta.forallTelescope type fun _ body => getDotCompletionTypeNames body
+        Meta.forallTelescope type fun xs body => do
+          let mut result := body
+          for x in xs.reverse do
+            if let some value := (← Meta.inferType x).getOptParamDefault? then
+              result := result.replaceFVar x value
+          getDotCompletionTypeNames (← Meta.whnfCore result)
       return d.addFields types t.stx.getId.eraseMacroScopes ctx.openDecls
     | .ofCompletionInfo (.dotId _ id lctx (some expected)) =>
       let types ← ctx.runMetaM lctx (getDotIdCompletionTypeNames expected)
       return d.addFields types id ctx.openDecls
     | _ => return d
 
+def resolveFieldCandidates (env : Environment) (field : Name) : Array Name :=
+  (ResolveName.resolveGlobalName env {} .anonymous [] field).toArray.filterMap fun (n, projs) =>
+    if projs.isEmpty then some n else none
+
+private def nameGroupsToJson (groups : Array (Name × Array Name)) : Json :=
+  Json.arr <| groups.map fun (n, names) =>
+    Json.arr #[nameToJsonLossless n, Json.arr (names.map nameToJsonLossless)]
+
+private def nameGroupsFromJson? (j : Json) : Except String (Array (Name × Array Name)) := do
+  (← j.getArr?).mapM fun item => do
+    let pair ← item.getArr?
+    if pair.size != 2 then throw "bad name group"
+    return (← nameFromJsonLossless? pair[0]!, ← (← pair[1]!.getArr?).mapM nameFromJsonLossless?)
+
 structure ProofCacheRecord where
   addedDecls : Array AddedDeclSig
   depSigs    : Array (Name × String)
-  absentFields : Array Name
+  fieldLookups : Array (Name × Array Name)
   declAxioms : Array (Name × Array Name)
   sorryDecls : Array Name
   diags      : Array CachedTheoremDiag
@@ -153,9 +172,8 @@ private def recordToJson (r : ProofCacheRecord) : Json :=
       ("t", Json.str d.typeHex)
     ]),
     ("deps", Json.arr <| r.depSigs.map fun (n, h) => Json.arr #[nameToJsonLossless n, Json.str h]),
-    ("absent_fields", Json.arr <| r.absentFields.map nameToJsonLossless),
-    ("decl_axioms", Json.arr <| r.declAxioms.map fun (n, axs) =>
-      Json.arr #[nameToJsonLossless n, Json.arr (axs.map nameToJsonLossless)]),
+    ("field_lookups", nameGroupsToJson r.fieldLookups),
+    ("decl_axioms", nameGroupsToJson r.declAxioms),
     ("sorry_decls", Json.arr <| r.sorryDecls.map nameToJsonLossless),
     ("diags", Json.arr <| r.diags.map cachedDiagToJson)
   ]
@@ -173,20 +191,13 @@ private def recordFromJson? (j : Json) : Except String ProofCacheRecord := do
     let pa ← pj.getArr?
     if pa.size != 2 then throw "bad dep pair"
     return (← nameFromJsonLossless? pa[0]!, ← pa[1]!.getStr?)
-  let absentFields ← (← (← j.getObjVal? "absent_fields").getArr?).mapM nameFromJsonLossless?
-  let declAxiomsJson ← (← j.getObjVal? "decl_axioms").getArr?
-  let declAxioms ← declAxiomsJson.mapM fun pj => do
-    let pa ← pj.getArr?
-    if pa.size != 2 then throw "bad decl_axioms pair"
-    let dn ← nameFromJsonLossless? pa[0]!
-    let axsArr ← pa[1]!.getArr?
-    let axs ← axsArr.mapM nameFromJsonLossless?
-    return (dn, axs)
+  let fieldLookups ← nameGroupsFromJson? (← j.getObjVal? "field_lookups")
+  let declAxioms ← nameGroupsFromJson? (← j.getObjVal? "decl_axioms")
   let sorryJson ← (← j.getObjVal? "sorry_decls").getArr?
   let sorryDecls ← sorryJson.mapM nameFromJsonLossless?
   let diagsJson ← (← j.getObjVal? "diags").getArr?
   let diags ← diagsJson.mapM cachedDiagFromJson?
-  return { addedDecls := added, depSigs := deps, absentFields, declAxioms, sorryDecls := sorryDecls, diags := diags }
+  return { addedDecls := added, depSigs := deps, fieldLookups, declAxioms, sorryDecls := sorryDecls, diags := diags }
 
 structure ProofCache where
   fetchFn : Option (String → IO (Option String))

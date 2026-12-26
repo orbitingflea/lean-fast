@@ -506,7 +506,7 @@ func directImportsEqual(a, b []ImportSpec) bool {
 	return true
 }
 
-// ComputeModuleCASKeyForModule computes the `LFMODCAS6` content-addressed storage key for pm.
+// ComputeModuleCASKeyForModule computes the content-addressed storage key for pm.
 func ComputeModuleCASKeyForModule(
 	tcDigest Hash256,
 	pkgName string,
@@ -518,7 +518,7 @@ func ComputeModuleCASKeyForModule(
 	h := fsutil.AcquireFramedSHA256()
 	defer h.Release()
 
-	h.WriteFramedString("LFMODCAS6")
+	h.WriteFramedString("LFMODCAS7")
 	h.WriteFramed(tcDigest[:])
 	h.WriteFramedString(pkgName)
 	h.WriteFramedString(pm.Module)
@@ -605,7 +605,7 @@ func forEachStrongerCASFlag(pm PlannedModule, fn func(PlannedModule) bool) {
 	}
 }
 
-// IsCompatibleStrongerModuleCASKey reports whether casKey matches a strictly stronger LFMODCAS6 key for pm.
+// IsCompatibleStrongerModuleCASKey reports whether casKey matches a strictly stronger key for pm.
 func IsCompatibleStrongerModuleCASKey(
 	tcDigest Hash256,
 	pkgName string,
@@ -627,7 +627,7 @@ func IsCompatibleStrongerModuleCASKey(
 	return matched
 }
 
-// MatchCASArtifact probes `<cacheRoot>/modules` for pm's exact LFMODCAS6 key and compatible stronger keys on a miss.
+// MatchCASArtifact probes `<cacheRoot>/modules` for pm's exact key and compatible stronger keys on a miss.
 func MatchCASArtifact(
 	cacheRoot string,
 	tcDigest Hash256,
@@ -639,7 +639,7 @@ func MatchCASArtifact(
 	return art, ok
 }
 
-// MatchCASArtifactAndKey probes pm's exact LFMODCAS6 key and compatible stronger keys on a miss, returning the matched physical key.
+// MatchCASArtifactAndKey probes pm's exact key and compatible stronger keys on a miss, returning the matched physical key.
 func MatchCASArtifactAndKey(
 	cacheRoot string,
 	tcDigest Hash256,
@@ -654,7 +654,7 @@ func MatchCASArtifactAndKey(
 	return MatchCASArtifactWithExactKey(cacheRoot, tcDigest, pkgName, pm, resolved, exactKey)
 }
 
-// MatchCASArtifactWithExactKey probes exactKey first and compatible stronger LFMODCAS6 keys on a miss, returning the matched physical key.
+// MatchCASArtifactWithExactKey probes exactKey first and compatible stronger keys on a miss, returning the matched physical key.
 func MatchCASArtifactWithExactKey(
 	cacheRoot string,
 	tcDigest Hash256,
@@ -686,7 +686,7 @@ func MatchCASArtifactWithExactKey(
 }
 
 // MatchCASArtifactWithKey probes `<cacheRoot>/modules` using a precomputed
-// `LFMODCAS6` CAS key from ComputeModuleCASKeyForModule.
+// CAS key from ComputeModuleCASKeyForModule.
 func MatchCASArtifactWithKey(
 	cacheRoot string,
 	casKey string,

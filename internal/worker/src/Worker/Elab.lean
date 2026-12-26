@@ -350,7 +350,7 @@ def tryReplayCachedTheorem
     if rec.addedDecls.isEmpty then continue
     if rec.addedDecls.any (fun d => isForeignPrivateDecl mainMod d.name) then continue
     if rec.addedDecls.any (fun d => (envPriv.findAsync? d.name (skipRealize := true)).isSome) then continue
-    if rec.absentFields.any (fun n => (envPriv.findAsync? n (skipRealize := true)).isSome) then continue
+    if rec.fieldLookups.any (fun (n, names) => resolveFieldCandidates envPriv n != names) then continue
     let mut depsMatch := true
     for (depName, expectedHex) in rec.depSigs do
       match ← computeMerkleConstSig envPriv envPub localModIdxs memoRef depName with
@@ -556,11 +556,7 @@ def buildTheoremCacheRecord?
 
   let prePriv := preEnv.setExporting false
   let prePub := preEnv.setExporting true
-  let mut absentFields := #[]
-  for field in deps.fields do
-    for n in #[field, mkPrivateName prePriv field] do
-      if (prePriv.findAsync? n (skipRealize := true)).isNone then
-        absentFields := absentFields.push n
+  let fieldLookups := deps.fields.toArray.map fun n => (n, resolveFieldCandidates prePriv n)
   let sortedUsed := usedAll.qsort Name.lt
   let mut depMap : NameMap String := {}
   let mut prev : Option Name := none
@@ -600,7 +596,7 @@ def buildTheoremCacheRecord?
   return some {
     addedDecls := addedSigs
     depSigs := depArr
-    absentFields
+    fieldLookups
     declAxioms := declAxioms
     sorryDecls := sorryOwners
     diags := cachedDiags

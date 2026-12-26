@@ -109,7 +109,7 @@ func TestMatchCASArtifactStrongerProbingDirections(t *testing.T) {
 	seenKeys := make(map[string]string, len(keys))
 	for label, k := range keys {
 		if prev, dup := seenKeys[k]; dup {
-			t.Fatalf("expected distinct physical LFMODCAS6 keys, %s collided with %s (%s)", label, prev, k)
+			t.Fatalf("expected distinct physical module cache keys, %s collided with %s (%s)", label, prev, k)
 		}
 		seenKeys[k] = label
 	}

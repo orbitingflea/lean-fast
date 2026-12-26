@@ -226,9 +226,11 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 	})
 
 	const plusOne = "def Nat.plusOne (n : Nat) := n + 1\n"
+	const countProof = "theorem useDot (n : Count) : n + 1 > n := by\n  change n.plusOne > n\n  exact Nat.lt_succ_self n\n"
 	const alias = plusOne + "abbrev Count := Nat\n"
 	const opened = alias + "def Foo.other := 5\nopen Foo\n"
-	const optional = alias + "def counter (_x : Nat := 0) : Count := 1\n"
+	const competing = opened + "def Bar.other := 5\nopen Bar\ndef Foo.Count.plusOne (n : Count) := n + 2\n"
+	const optional = alias + "axiom counter (α : Type := Count) : α\n"
 	const hierarchy = "structure Base where\n  x : Nat\nstructure Mid extends Base\nstructure Child extends Mid\n" +
 		"def Base.plusOne (b : Base) := b.x + 1\n"
 	for _, test := range []struct {
@@ -236,12 +238,11 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 	}{
 		{"method_body", plusOne, "def Nat.plusOne (n : Nat) := n + 2\n",
 			"theorem useDot (n : Nat) : n + 1 > n := by\n  change n.plusOne > n\n  exact Nat.lt_succ_self n\n"},
-		{"alias_shadow", alias, alias + "def Count.plusOne (n : Count) := n + 2\n",
-			"theorem useDot (n : Count) : n + 1 > n := by\n  change n.plusOne > n\n  exact Nat.lt_succ_self n\n"},
-		{"open_shadow", opened, opened + "def Foo.Count.plusOne (n : Count) := n + 2\n",
-			"theorem useDot (n : Count) : n + 1 > n := by\n  change n.plusOne > n\n  exact Nat.lt_succ_self n\n"},
+		{"alias_shadow", alias, alias + "def Count.plusOne (n : Count) := n + 2\n", countProof},
+		{"open_shadow", opened, opened + "def Foo.Count.plusOne (n : Count) := n + 2\n", countProof},
+		{"removed_competing_method", competing + "def Bar.Count.plusOne (n : Count) := n + 3\n", competing, countProof},
 		{"optional_arg_shadow", optional, optional + "def Count.plusOne (n : Count) := n + 2\n",
-			"theorem useDot : 2 > 1 := by\n  change counter.plusOne > 1\n  exact Nat.lt_succ_self 1\n"},
+			"theorem useDot : counter + 1 > counter := by\n  change counter.plusOne > counter\n  exact Nat.lt_succ_self counter\n"},
 		{"parent_shadow", hierarchy, hierarchy + "def Mid.plusOne (b : Mid) := b.x + 2\n",
 			"theorem useDot (b : Child) : b.x + 1 > b.x := by\n  change b.plusOne > b.x\n  exact Nat.lt_succ_self b.x\n"},
 		{"expected_type_shadow", alias, alias + "def Count.zero : Count := 2\n",
