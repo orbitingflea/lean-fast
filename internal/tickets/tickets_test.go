@@ -1650,3 +1650,196 @@ func TestGateLockRespectsContextDeadlineAndNeverGrantsExpired(t *testing.T) {
 		t.Fatalf("got lease=%v failure=%+v tickets=%v, want nil/ErrCanceled/empty", l2, f2, listTicketNames(t, dir))
 	}
 }
+
+func TestGateLockBoundedByTryOnceAndMaxQueueWait(t *testing.T) {
+	clearLimitEnv(t)
+	dir := t.TempDir()
+	writeLimits(t, dir, `{"max_total_ram_mib": 1000, "max_concurrent_checks": 2}`)
+	ctx := context.Background()
+
+	sess, _, fs := AcquireSession(ctx, dir, time.Second)
+	if fs != nil {
+		t.Fatalf("AcquireSession: %+v", fs)
+	}
+	defer sess.Release()
+
+	// Lock checkin.lock exclusively to simulate a busy/stalled gate holder.
+	gatePath := filepath.Join(dir, ticketsSubdir, gateFileName)
+	gateFile, err := os.OpenFile(gatePath, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gateFile.Close()
+	if err := syscall.Flock(int(gateFile.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Flock(int(gateFile.Fd()), syscall.LOCK_UN)
+
+	// Try-once calls with context.Background() must fail immediately without blocking.
+	for _, tc := range []struct {
+		name string
+		fn   func() (*Lease, *abstract.Failure)
+	}{
+		{"TryAcquireExclusive", func() (*Lease, *abstract.Failure) { return TryAcquireExclusive(ctx, dir) }},
+		{"TryAcquireCheck", func() (*Lease, *abstract.Failure) { return sess.TryAcquireCheck(ctx, 100) }},
+		{"TryAcquireConcurrencySlot", func() (*Lease, *abstract.Failure) { return sess.TryAcquireConcurrencySlot(ctx) }},
+	} {
+		t0 := time.Now()
+		l, f := tc.fn()
+		elapsed := time.Since(t0)
+		if l != nil {
+			_ = l.Release()
+		}
+		if l != nil || f == nil || f.Kind != abstract.ErrQueueTimedOut || !f.Retryable || elapsed > 100*time.Millisecond {
+			t.Fatalf("%s under locked gate: lease=%v elapsed=%s f=%+v, want immediate retryable ErrQueueTimedOut", tc.name, l, elapsed, f)
+		}
+	}
+
+	// Bounded MaxQueueWait with context.Background() must time out promptly when gate stays locked.
+	for _, tc := range []struct {
+		name string
+		fn   func(time.Duration) (func() error, time.Duration, *abstract.Failure)
+	}{
+		{"AcquireCheck", func(w time.Duration) (func() error, time.Duration, *abstract.Failure) {
+			l, d, f := AcquireCheck(ctx, dir, 100, w)
+			return l.Release, d, f
+		}},
+		{"AcquireExclusive", func(w time.Duration) (func() error, time.Duration, *abstract.Failure) {
+			l, d, f := AcquireExclusive(ctx, dir, w)
+			return l.Release, d, f
+		}},
+		{"AcquireSession", func(w time.Duration) (func() error, time.Duration, *abstract.Failure) {
+			s, d, f := AcquireSession(ctx, dir, w)
+			return s.Release, d, f
+		}},
+		{"Session.AcquireCheck", func(w time.Duration) (func() error, time.Duration, *abstract.Failure) {
+			l, d, f := sess.AcquireCheck(ctx, 100, w)
+			return l.Release, d, f
+		}},
+		{"Session.AcquireConcurrencySlot", func(w time.Duration) (func() error, time.Duration, *abstract.Failure) {
+			l, d, f := sess.AcquireConcurrencySlot(ctx, w)
+			return l.Release, d, f
+		}},
+	} {
+		t0 := time.Now()
+		rel, waited, f := tc.fn(35 * time.Millisecond)
+		elapsed := time.Since(t0)
+		_ = rel()
+		if f == nil || f.Kind != abstract.ErrQueueTimedOut || !f.Retryable || elapsed > 200*time.Millisecond || waited < 20*time.Millisecond {
+			t.Fatalf("%s bounded gate wait: waited=%s elapsed=%s f=%+v, want retryable ErrQueueTimedOut ~35ms", tc.name, waited, elapsed, f)
+		}
+	}
+
+	// Uncontended first probe with tiny MaxQueueWait=1ns still succeeds once gate is unlocked.
+	if err := syscall.Flock(int(gateFile.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	l, w, f := AcquireCheck(ctx, dir, 100, time.Nanosecond)
+	if f != nil || l == nil || w != 0 {
+		if l != nil {
+			_ = l.Release()
+		}
+		t.Fatalf("uncontended 1ns probe: lease=%v waited=%s f=%+v, want immediate grant", l, w, f)
+	}
+	_ = l.Release()
+
+	// Retry under bounded MaxQueueWait: waiter is queued on attempt 0, then gate locks before retry.
+	holder, _, fh := AcquireCheck(ctx, dir, 1000, 0)
+	if fh != nil {
+		t.Fatalf("holder: %+v", fh)
+	}
+	defer holder.Release()
+
+	done := make(chan struct {
+		elapsed time.Duration
+		f       *abstract.Failure
+	}, 1)
+	go func() {
+		t0 := time.Now()
+		l2, _, f2 := AcquireCheck(ctx, dir, 100, 60*time.Millisecond)
+		if l2 != nil {
+			_ = l2.Release()
+		}
+		done <- struct {
+			elapsed time.Duration
+			f       *abstract.Failure
+		}{time.Since(t0), f2}
+	}()
+	waitForPrefix(t, dir, "wait-", 2*time.Second)
+	if err := syscall.Flock(int(gateFile.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	res := <-done
+	_ = syscall.Flock(int(gateFile.Fd()), syscall.LOCK_UN)
+	if res.f == nil || res.f.Kind != abstract.ErrQueueTimedOut || !res.f.Retryable || res.elapsed > 250*time.Millisecond {
+		t.Fatalf("retry under locked gate: elapsed=%s f=%+v, want retryable ErrQueueTimedOut <= 250ms", res.elapsed, res.f)
+	}
+	for _, name := range listTicketNames(t, dir) {
+		if strings.HasPrefix(name, "wait-") {
+			t.Fatalf("leaked waiter ticket after bounded gate timeout: %s", name)
+		}
+	}
+}
+
+func TestLockedCheckTicketRequiresExplicitClaimMiB(t *testing.T) {
+	clearLimitEnv(t)
+	ctx := context.Background()
+
+	// Missing and null claim_mib in locked check tickets must be rejected,
+	// whereas explicit claim_mib: 0 (concurrency slot) must be accepted.
+	for _, tc := range []struct {
+		name    string
+		payload string
+		wantErr bool
+	}{
+		{"missing_claim_mib", `{"kind":"check","pid":1,"started_unix":1}`, true},
+		{"null_claim_mib", `{"kind":"check","claim_mib":null,"pid":1,"started_unix":1}`, true},
+		{"negative_claim_mib", `{"kind":"check","claim_mib":-1,"pid":1,"started_unix":1}`, true},
+		{"explicit_zero_claim_mib", `{"kind":"check","claim_mib":0,"pid":1,"started_unix":1}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeLimits(t, dir, `{"max_total_ram_mib": 1000, "max_concurrent_checks": 2}`)
+			tdir := filepath.Join(dir, ticketsSubdir)
+			if err := os.MkdirAll(tdir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			tp := filepath.Join(tdir, "check-00000000000000000001-0000000001-00000001-cafebabe.lock")
+			f, err := openNoFollow(tp, modeCreateExcl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				_ = os.Remove(tp)
+				_ = f.Close()
+			}()
+			if _, err := flockOp(f, true, false); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.Write([]byte(tc.payload + "\n")); err != nil {
+				t.Fatal(err)
+			}
+
+			snap, iErr := Inspect(dir)
+			l, _, af := AcquireCheck(ctx, dir, 100, time.Second)
+			if l != nil {
+				_ = l.Release()
+			}
+			if tc.wantErr {
+				if iErr == nil {
+					t.Fatalf("Inspect accepted malformed ticket %s: %+v", tc.payload, snap)
+				}
+				if af == nil || af.Kind != abstract.ErrOther {
+					t.Fatalf("AcquireCheck accepted malformed ticket %s: %+v", tc.payload, af)
+				}
+				return
+			}
+			if iErr != nil || snap.ActiveChecks != 1 || snap.ReservedRamMiB != 0 {
+				t.Fatalf("Inspect explicit zero claim = (%+v, %v), want 1 active check / 0 MiB", snap, iErr)
+			}
+			if af != nil || l == nil {
+				t.Fatalf("AcquireCheck alongside explicit zero claim failed: %+v", af)
+			}
+		})
+	}
+}
