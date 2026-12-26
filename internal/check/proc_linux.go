@@ -33,47 +33,97 @@ func killPGID(pgid, pid int) error {
 	return treeErr
 }
 
+type verifiedProc struct {
+	pid int
+	fd  int
+}
+
 func killProcessTree(rootPID int) error {
-	if rootPID <= 0 {
+	selfPID := os.Getpid()
+	if rootPID <= 0 || rootPID == selfPID {
 		return nil
 	}
-	selfPID := os.Getpid()
-	visited := map[int]struct{}{rootPID: {}}
-	queue := []int{rootPID}
-	var order []int
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		if cur > 0 && cur != selfPID {
-			order = append(order, cur)
+	rootFD, err := pidfdOpen(rootPID)
+	if err != nil {
+		if errors.Is(err, syscall.ENOSYS) {
+			return syscall.Kill(rootPID, syscall.SIGKILL)
 		}
-		for _, child := range readProcChildren(cur) {
+		return err
+	}
+	order := []verifiedProc{{pid: rootPID, fd: rootFD}}
+	defer func() {
+		for _, p := range order {
+			_ = syscall.Close(p.fd)
+		}
+	}()
+	visited := map[int]struct{}{rootPID: {}}
+	for head := 0; head < len(order); head++ {
+		cur := order[head]
+		if pidfdSendSignal(cur.fd, 0) != nil {
+			continue
+		}
+		for _, child := range readProcChildren(cur.pid) {
 			if child <= 0 || child == selfPID {
 				continue
 			}
-			if _, seen := visited[child]; !seen {
-				visited[child] = struct{}{}
-				queue = append(queue, child)
+			if _, seen := visited[child]; seen {
+				continue
 			}
+			childFD, cErr := pidfdOpen(child)
+			if cErr != nil {
+				continue
+			}
+			ppid, ok := readProcStatPPID(child)
+			if !ok || ppid != cur.pid || pidfdSendSignal(cur.fd, 0) != nil {
+				_ = syscall.Close(childFD)
+				continue
+			}
+			visited[child] = struct{}{}
+			order = append(order, verifiedProc{pid: child, fd: childFD})
 		}
 	}
-	// Terminate children bottom-up, then rootPID, ignoring races where a
-	// descendant already exited while reporting rootPID's kill error first.
 	var rootErr error
 	for i := len(order) - 1; i >= 0; i-- {
-		p := order[i]
-		if kErr := syscall.Kill(p, syscall.SIGKILL); p == rootPID {
+		if kErr := pidfdSendSignal(order[i].fd, syscall.SIGKILL); i == 0 {
 			rootErr = kErr
 		}
 	}
 	return rootErr
 }
 
+func pidfdOpen(pid int) (int, error) {
+	for {
+		fd, _, errno := syscall.Syscall(linuxSysPidfdOpen, uintptr(pid), 0, 0)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return -1, errno
+		}
+		return int(fd), nil
+	}
+}
+
+func pidfdSendSignal(fd int, sig syscall.Signal) error {
+	for {
+		_, _, errno := syscall.Syscall6(linuxSysPidfdSendSignal, uintptr(fd), uintptr(sig), 0, 0, 0, 0)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return errno
+		}
+		return nil
+	}
+}
+
 const (
-	linuxATFDCWD    = -100
-	direntReclenOff = int(unsafe.Offsetof(syscall.Dirent{}.Reclen))
-	direntTypeOff   = int(unsafe.Offsetof(syscall.Dirent{}.Type))
-	direntNameOff   = int(unsafe.Offsetof(syscall.Dirent{}.Name))
+	linuxATFDCWD            = -100
+	linuxSysPidfdSendSignal = 424
+	linuxSysPidfdOpen       = 434
+	direntReclenOff         = int(unsafe.Offsetof(syscall.Dirent{}.Reclen))
+	direntTypeOff           = int(unsafe.Offsetof(syscall.Dirent{}.Type))
+	direntNameOff           = int(unsafe.Offsetof(syscall.Dirent{}.Name))
 )
 
 var (
@@ -359,6 +409,37 @@ func (sc *procScratch) appendGroupPIDs(dst []int, pgid int) []int {
 		}
 	})
 	return dst
+}
+
+func readProcStatPPID(pid int) (int, bool) {
+	if pid <= 0 {
+		return 0, false
+	}
+	sc := procScratchPool.Get().(*procScratch)
+	defer putProcScratch(sc)
+	fd, err := openProcPID(pid, "/stat", syscall.O_RDONLY)
+	if err != nil {
+		return 0, false
+	}
+	defer syscall.Close(fd)
+	raw, ok := readProcFD(fd, sc.readBuf[:], 0, true)
+	if !ok {
+		return 0, false
+	}
+	return parseProcStatPPID(unsafe.String(unsafe.SliceData(raw), len(raw)))
+}
+
+func parseProcStatPPID(statLine string) (int, bool) {
+	closeParen := strings.LastIndexByte(statLine, ')')
+	if closeParen < 0 || closeParen+2 >= len(statLine) {
+		return 0, false
+	}
+	_, pos := nextASCIIField(statLine, closeParen+1)
+	tok, _ := nextASCIIField(statLine, pos)
+	if ppid, err := strconv.Atoi(tok); err == nil && ppid > 0 {
+		return ppid, true
+	}
+	return 0, false
 }
 
 // parseProcStatPGRP extracts field 5 (pgrp) from Linux /proc/<pid>/stat,

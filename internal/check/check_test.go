@@ -2601,7 +2601,7 @@ func TestDynamicLakefileEvalWatchdogKillsSeparateProcessGroupDescendant(t *testi
 
 	descPIDFile := filepath.Join(root, "desc.pid")
 	t.Cleanup(func() { killPIDFromFileBestEffort(descPIDFile) })
-	script := fmt.Sprintf("#!/bin/sh\nsetsid sh -c 'printf \"%%d\\n\" \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\" && exec sleep 30' _ %s &\nwait\n", shellSingleQuote(descPIDFile))
+	script := fmt.Sprintf("#!/bin/sh\nsetsid sh -c 'printf \"%%d\\n\" \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\" && exec sleep 30' _ %s &\nexec sleep 30\n", shellSingleQuote(descPIDFile))
 	if err := os.WriteFile(filepath.Join(tcRoot, "bin", "lean"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -2669,20 +2669,26 @@ func TestKillPGIDKillsSeparateGroupChildAndReparentedGroupMember(t *testing.T) {
 	}
 	dir := t.TempDir()
 	sepPIDFile := filepath.Join(dir, "sep.pid")
+	sepGrandPIDFile := filepath.Join(dir, "sep-grand.pid")
 	repPIDFile := filepath.Join(dir, "rep.pid")
 	readyFile := filepath.Join(dir, "ready")
 	t.Cleanup(func() {
+		killPIDFromFileBestEffort(sepGrandPIDFile)
 		killPIDFromFileBestEffort(sepPIDFile)
 		killPIDFromFileBestEffort(repPIDFile)
 	})
 
 	cmd := exec.Command("sh", "-c", `
-		setsid sh -c 'printf "%d\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1" && exec sleep 30' _ "$1" &
-		sh -c 'sh -c "printf \"%d\n\" \"\$\$\" > \"\$1.tmp\" && mv \"\$1.tmp\" \"\$1\" && exec sleep 30" _ "$1" &' _ "$2"
-		while [ ! -f "$1" ] || [ ! -f "$2" ]; do sleep 0.01; done
-		: > "$3"
-		wait
-	`, "_", sepPIDFile, repPIDFile, readyFile)
+		setsid sh -c '
+			sh -c "printf \"%d\n\" \"\$\$\" > \"\$1.tmp\" && mv \"\$1.tmp\" \"\$1\" && exec sleep 30" _ "$2" &
+			printf "%d\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"
+			exec sleep 30
+		' _ "$1" "$2" &
+		sh -c 'sh -c "printf \"%d\n\" \"\$\$\" > \"\$1.tmp\" && mv \"\$1.tmp\" \"\$1\" && exec sleep 30" _ "$1" &' _ "$3"
+		while [ ! -f "$1" ] || [ ! -f "$2" ] || [ ! -f "$3" ]; do sleep 0.01; done
+		: > "$4"
+		exec sleep 30
+	`, "_", sepPIDFile, sepGrandPIDFile, repPIDFile, readyFile)
 	procutil.ConfigureChildProc(cmd)
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start leader: %v", err)
@@ -2722,6 +2728,10 @@ func TestKillPGIDKillsSeparateGroupChildAndReparentedGroupMember(t *testing.T) {
 	if !ok {
 		t.Fatalf("missing sep pid file")
 	}
+	sepGrandPID, ok := readPIDFile(sepGrandPIDFile)
+	if !ok {
+		t.Fatalf("missing sep grandchild pid file")
+	}
 	repPID, ok := readPIDFile(repPIDFile)
 	if !ok {
 		t.Fatalf("missing rep pid file")
@@ -2729,6 +2739,10 @@ func TestKillPGIDKillsSeparateGroupChildAndReparentedGroupMember(t *testing.T) {
 	sepPPID, sepPGID, ok := readProcStatPPIDAndPGRP(sepPID)
 	if !ok || sepPPID != pid || sepPGID == pgid {
 		t.Fatalf("sep child %d state unexpected: ppid=%d pgrp=%d (leader pid=%d pgid=%d ok=%v)", sepPID, sepPPID, sepPGID, pid, pgid, ok)
+	}
+	sepGrandPPID, sepGrandPGID, ok := readProcStatPPIDAndPGRP(sepGrandPID)
+	if !ok || sepGrandPPID != sepPID || sepGrandPGID != sepPGID {
+		t.Fatalf("sep grandchild %d state unexpected: ppid=%d pgrp=%d (sep pid=%d pgid=%d ok=%v)", sepGrandPID, sepGrandPPID, sepGrandPGID, sepPID, sepPGID, ok)
 	}
 	repPPID, repPGID, ok := readProcStatPPIDAndPGRP(repPID)
 	if !ok || repPPID == pid || repPGID != pgid {
@@ -2746,6 +2760,7 @@ func TestKillPGIDKillsSeparateGroupChildAndReparentedGroupMember(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatalf("leader %d did not exit after killPGID", pid)
 	}
+	assertProcessDeadFromFile(t, sepGrandPIDFile)
 	assertProcessDeadFromFile(t, sepPIDFile)
 	assertProcessDeadFromFile(t, repPIDFile)
 }
