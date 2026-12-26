@@ -3,8 +3,10 @@ package toolchain
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -12,10 +14,19 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/orbitingflea/lean-fast/internal/fsutil"
 	"github.com/orbitingflea/lean-fast/internal/toml"
 )
+
+// ToolchainDigestSummaryCache is an optional extension to fsutil.FileDigestCache
+// that caches a toolchain's final digest under one row per sysroot keyed by a
+// SHA-256 fingerprint of all stat-verified toolchain files.
+type ToolchainDigestSummaryCache interface {
+	LookupToolchainSummary(realSys string, stampHash fsutil.Hash256) (fsutil.Hash256, bool)
+	StoreToolchainSummary(realSys string, stampHash, digest fsutil.Hash256)
+}
 
 // Toolchain describes a verified Lean toolchain sysroot and content/stat digest.
 type Toolchain struct {
@@ -139,9 +150,13 @@ func computeToolchainDigest(rawID, realSys string, sys SysrootDir, hashOpts fsut
 		return fsutil.Hash256{}, fmt.Errorf("toolchain %q missing %s", rawID, initOlean)
 	}
 
-	// Overlap the single read-only SQLite range scan with walking/statting lib/lean.
-	var prefetchWG sync.WaitGroup
+	var summaryCache ToolchainDigestSummaryCache
 	if !hashOpts.NoCache && hashOpts.Cache != nil {
+		summaryCache, _ = hashOpts.Cache.(ToolchainDigestSummaryCache)
+	}
+
+	var prefetchWG sync.WaitGroup
+	if !hashOpts.NoCache && hashOpts.Cache != nil && summaryCache == nil {
 		prefetchWG.Add(1)
 		go func() {
 			defer prefetchWG.Done()
@@ -156,13 +171,7 @@ func computeToolchainDigest(rawID, realSys string, sys SysrootDir, hashOpts fsut
 		return fsutil.Hash256{}, fmt.Errorf("walk toolchain lib dir %s: %w", libLeanDir, err)
 	}
 
-	h := sha256.New()
-	fsutil.WriteFramed(h, []byte("LFTC3_STRICT"))
-	fsutil.WriteFramed(h, []byte(rawID))
-	fsutil.WriteFramed(h, []byte(realSys))
-	if err := fsutil.WriteStatStampOrContentWithOptions(h, leanBin, leanInfo, true, hashOpts); err != nil {
-		return fsutil.Hash256{}, fmt.Errorf("hash lean binary: %w", err)
-	}
+	var extraBins []namedToolchainFile
 	for _, binPath := range []string{sys.BinLeanc(), sys.binLake()} {
 		st, sErr := os.Stat(binPath)
 		if sErr != nil {
@@ -174,16 +183,16 @@ func computeToolchainDigest(rawID, realSys string, sys SysrootDir, hashOpts fsut
 		if st.IsDir() {
 			continue
 		}
-		fsutil.WriteFramed(h, []byte(filepath.Base(binPath)))
-		if err := fsutil.WriteStatStampOrContentWithOptions(h, binPath, st, true, hashOpts); err != nil {
-			return fsutil.Hash256{}, fmt.Errorf("hash toolchain binary %s: %w", binPath, err)
-		}
+		extraBins = append(extraBins, namedToolchainFile{
+			name: filepath.Base(binPath),
+			path: binPath,
+			info: st,
+		})
 	}
-	if err := fsutil.WriteStatStampOrContentWithOptions(h, initOlean, initInfo, true, hashOpts); err != nil {
-		return fsutil.Hash256{}, fmt.Errorf("hash Init.olean: %w", err)
-	}
-	for _, shlib := range []string{"libleanshared.so", "libleanshared.dylib", "libleanshared.dll"} {
-		shlibPath := filepath.Join(libLeanDir, shlib)
+
+	var shlib *namedToolchainFile
+	for _, name := range []string{"libleanshared.so", "libleanshared.dylib", "libleanshared.dll"} {
+		shlibPath := filepath.Join(libLeanDir, name)
 		st, sErr := os.Stat(shlibPath)
 		if sErr != nil {
 			if os.IsNotExist(sErr) {
@@ -194,11 +203,52 @@ func computeToolchainDigest(rawID, realSys string, sys SysrootDir, hashOpts fsut
 		if st.IsDir() {
 			continue
 		}
-		fsutil.WriteFramed(h, []byte(shlib))
-		if err := fsutil.WriteStatStampOrContentWithOptions(h, shlibPath, st, true, hashOpts); err != nil {
-			return fsutil.Hash256{}, fmt.Errorf("hash shared library %s: %w", shlibPath, err)
+		shlib = &namedToolchainFile{
+			name: name,
+			path: shlibPath,
+			info: st,
 		}
 		break
+	}
+
+	leanFile := namedToolchainFile{name: filepath.Base(leanBin), path: leanBin, info: leanInfo}
+	initFile := namedToolchainFile{name: "Init.olean", path: initOlean, info: initInfo}
+
+	var (
+		stampHash     fsutil.Hash256
+		summaryUsable bool
+	)
+	if summaryCache != nil {
+		stampHash, summaryUsable = computeToolchainStampHash(rawID, realSys, leanFile, extraBins, initFile, shlib, sysEntries)
+		if summaryUsable {
+			if digest, hit := summaryCache.LookupToolchainSummary(realSys, stampHash); hit {
+				return digest, nil
+			}
+		}
+		hashOpts.Cache.PrefetchDir(realSys)
+	}
+
+	h := sha256.New()
+	fsutil.WriteFramed(h, []byte("LFTC3_STRICT"))
+	fsutil.WriteFramed(h, []byte(rawID))
+	fsutil.WriteFramed(h, []byte(realSys))
+	if err := fsutil.WriteStatStampOrContentWithOptions(h, leanFile.path, leanFile.info, true, hashOpts); err != nil {
+		return fsutil.Hash256{}, fmt.Errorf("hash lean binary: %w", err)
+	}
+	for _, b := range extraBins {
+		fsutil.WriteFramed(h, []byte(b.name))
+		if err := fsutil.WriteStatStampOrContentWithOptions(h, b.path, b.info, true, hashOpts); err != nil {
+			return fsutil.Hash256{}, fmt.Errorf("hash toolchain binary %s: %w", b.path, err)
+		}
+	}
+	if err := fsutil.WriteStatStampOrContentWithOptions(h, initFile.path, initFile.info, true, hashOpts); err != nil {
+		return fsutil.Hash256{}, fmt.Errorf("hash Init.olean: %w", err)
+	}
+	if shlib != nil {
+		fsutil.WriteFramed(h, []byte(shlib.name))
+		if err := fsutil.WriteStatStampOrContentWithOptions(h, shlib.path, shlib.info, true, hashOpts); err != nil {
+			return fsutil.Hash256{}, fmt.Errorf("hash shared library %s: %w", shlib.path, err)
+		}
 	}
 
 	if err := fsutil.WriteTreeFileHashesWithOptions(h, sysEntries, true, hashOpts); err != nil {
@@ -207,7 +257,209 @@ func computeToolchainDigest(rawID, realSys string, sys SysrootDir, hashOpts fsut
 
 	var digest fsutil.Hash256
 	copy(digest[:], h.Sum(nil))
+	if summaryCache != nil && summaryUsable && toolchainFilesUnchanged(leanFile, extraBins, initFile, shlib, sysEntries) {
+		summaryCache.StoreToolchainSummary(realSys, stampHash, digest)
+	}
 	return digest, nil
+}
+
+type namedToolchainFile struct {
+	name string
+	path string
+	info fs.FileInfo
+}
+
+type stampHashWriter struct {
+	h   hash.Hash
+	buf [4096]byte
+	n   int
+}
+
+func (w *stampHashWriter) flush() {
+	if w.n > 0 {
+		_, _ = w.h.Write(w.buf[:w.n])
+		w.n = 0
+	}
+}
+
+func (w *stampHashWriter) ensure(need int) {
+	if len(w.buf)-w.n < need {
+		w.flush()
+	}
+}
+
+func (w *stampHashWriter) writeByte(b byte) {
+	w.ensure(1)
+	w.buf[w.n] = b
+	w.n++
+}
+
+func (w *stampHashWriter) writeUint64(v uint64) {
+	w.ensure(8)
+	binary.BigEndian.PutUint64(w.buf[w.n:], v)
+	w.n += 8
+}
+
+func (w *stampHashWriter) writeFramedString(s string) {
+	w.writeUint64(uint64(len(s)))
+	for len(s) > 0 {
+		w.ensure(1)
+		n := copy(w.buf[w.n:], s)
+		w.n += n
+		s = s[n:]
+	}
+}
+
+func (w *stampHashWriter) writeStrictStamp(st fsutil.StrictFileStamp) {
+	w.ensure(56)
+	binary.BigEndian.PutUint64(w.buf[w.n:], st.Dev())
+	binary.BigEndian.PutUint64(w.buf[w.n+8:], st.Ino())
+	binary.BigEndian.PutUint64(w.buf[w.n+16:], uint64(st.Size()))
+	binary.BigEndian.PutUint64(w.buf[w.n+24:], uint64(st.MtimeSec()))
+	binary.BigEndian.PutUint64(w.buf[w.n+32:], uint64(st.MtimeNsec()))
+	binary.BigEndian.PutUint64(w.buf[w.n+40:], uint64(st.CtimeSec()))
+	binary.BigEndian.PutUint64(w.buf[w.n+48:], uint64(st.CtimeNsec()))
+	w.n += 56
+}
+
+func computeToolchainStampHash(
+	rawID, realSys string,
+	leanFile namedToolchainFile,
+	extraBins []namedToolchainFile,
+	initFile namedToolchainFile,
+	shlib *namedToolchainFile,
+	sysEntries []fsutil.TreeFileEntry,
+) (fsutil.Hash256, bool) {
+	w := stampHashWriter{h: sha256.New()}
+	w.writeFramedString("LFTC3_STAMP_SUMMARY_V1")
+	w.writeFramedString(rawID)
+	w.writeFramedString(realSys)
+
+	leanStamp, ok := fsutil.StrictStampFromStat(leanFile.info)
+	if !ok {
+		return fsutil.Hash256{}, false
+	}
+	w.writeFramedString(leanFile.name)
+	w.writeStrictStamp(leanStamp)
+
+	w.writeUint64(uint64(len(extraBins)))
+	for _, b := range extraBins {
+		st, ok := fsutil.StrictStampFromStat(b.info)
+		if !ok {
+			return fsutil.Hash256{}, false
+		}
+		w.writeFramedString(b.name)
+		w.writeStrictStamp(st)
+	}
+
+	initStamp, ok := fsutil.StrictStampFromStat(initFile.info)
+	if !ok {
+		return fsutil.Hash256{}, false
+	}
+	w.writeFramedString(initFile.name)
+	w.writeStrictStamp(initStamp)
+
+	if shlib != nil {
+		st, ok := fsutil.StrictStampFromStat(shlib.info)
+		if !ok {
+			return fsutil.Hash256{}, false
+		}
+		w.writeByte(1)
+		w.writeFramedString(shlib.name)
+		w.writeStrictStamp(st)
+	} else {
+		w.writeByte(0)
+	}
+
+	w.writeUint64(uint64(len(sysEntries)))
+	for _, e := range sysEntries {
+		st, ok := fsutil.StrictStampFromStat(e.Info)
+		if !ok {
+			return fsutil.Hash256{}, false
+		}
+		w.writeFramedString(e.Rel)
+		w.writeStrictStamp(st)
+	}
+
+	w.flush()
+	var sum fsutil.Hash256
+	copy(sum[:], w.h.Sum(nil))
+	return sum, true
+}
+
+func fileStampMatchesDisk(path string, preInfo fs.FileInfo) bool {
+	preStamp, ok := fsutil.StrictStampFromStat(preInfo)
+	if !ok {
+		return false
+	}
+	postInfo, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	postStamp, ok := fsutil.StrictStampFromStat(postInfo)
+	return ok && postStamp == preStamp
+}
+
+func toolchainFilesUnchanged(
+	leanFile namedToolchainFile,
+	extraBins []namedToolchainFile,
+	initFile namedToolchainFile,
+	shlib *namedToolchainFile,
+	sysEntries []fsutil.TreeFileEntry,
+) bool {
+	if !fileStampMatchesDisk(leanFile.path, leanFile.info) {
+		return false
+	}
+	for _, b := range extraBins {
+		if !fileStampMatchesDisk(b.path, b.info) {
+			return false
+		}
+	}
+	if !fileStampMatchesDisk(initFile.path, initFile.info) {
+		return false
+	}
+	if shlib != nil && !fileStampMatchesDisk(shlib.path, shlib.info) {
+		return false
+	}
+	if len(sysEntries) == 0 {
+		return true
+	}
+	workers := min(runtime.NumCPU(), 8, (len(sysEntries)+63)/64)
+	if workers <= 1 {
+		for _, e := range sysEntries {
+			if !fileStampMatchesDisk(e.Path, e.Info) {
+				return false
+			}
+		}
+		return true
+	}
+	var changed atomic.Bool
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				if changed.Load() {
+					return
+				}
+				start := int(next.Add(64) - 64)
+				if start >= len(sysEntries) {
+					return
+				}
+				end := min(start+64, len(sysEntries))
+				for i := start; i < end; i++ {
+					if !fileStampMatchesDisk(sysEntries[i].Path, sysEntries[i].Info) {
+						changed.Store(true)
+						return
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return !changed.Load()
 }
 
 func verifyExecutable(p string) error {
