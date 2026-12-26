@@ -605,13 +605,41 @@ type externalPartHash struct {
 	sum    Hash256
 }
 
-type externalModuleRecord struct {
+type externalModuleNode struct {
+	id           int
+	name         string
 	status       uint8 // 0=missing, 1=sysroot, 2=external pkg
-	searchDir    string
-	parts        []externalPartHash
+	searchDirIdx int   // index into c.pkgDirs, or -1 if status != 2
 	imports      []string
+	deps         []*externalModuleNode
+	depsResolved bool
+	frame        []byte
 	maxMTime     time.Time
 	fallbackFull bool
+}
+
+func encodeExternalModuleFrame(mod string, status uint8, parts []locatedExternalPart, sums []Hash256) []byte {
+	size := 8 + len(mod) + 1
+	if status == 2 {
+		size += 8
+		for _, lp := range parts {
+			size += 8 + len(lp.suffix) + 8 + len(Hash256{})
+		}
+	}
+	buf := make([]byte, 0, size)
+	buf = binary.BigEndian.AppendUint64(buf, uint64(len(mod)))
+	buf = append(buf, mod...)
+	buf = append(buf, status)
+	if status == 2 {
+		buf = binary.BigEndian.AppendUint64(buf, uint64(len(parts)))
+		for i, lp := range parts {
+			buf = binary.BigEndian.AppendUint64(buf, uint64(len(lp.suffix)))
+			buf = append(buf, lp.suffix...)
+			buf = binary.BigEndian.AppendUint64(buf, uint64(len(sums[i])))
+			buf = append(buf, sums[i][:]...)
+		}
+	}
+	return buf
 }
 
 type externalNatLibsRecord struct {
@@ -635,7 +663,10 @@ type externalImportCache struct {
 	digestCache   fsutil.FileDigestCache
 	oleanCache    OleanImportsCache
 	noCache       bool
-	mods          map[string]externalModuleRecord
+	mods          map[string]*externalModuleNode
+	ordered       []*externalModuleNode
+	visitBits     []uint64
+	dfsStack      []*externalModuleNode
 	natLibs       map[string]externalNatLibsRecord
 	fullTree      map[string]externalFullTreeRecord
 	digestBySeeds map[Hash256]externalDigestResult
@@ -668,7 +699,7 @@ func newExternalImportCache(
 		digestCache:   digestCache,
 		oleanCache:    oleanCache,
 		noCache:       noCache,
-		mods:          make(map[string]externalModuleRecord),
+		mods:          make(map[string]*externalModuleNode),
 		natLibs:       make(map[string]externalNatLibsRecord),
 		fullTree:      make(map[string]externalFullTreeRecord),
 		digestBySeeds: make(map[Hash256]externalDigestResult),
@@ -749,21 +780,22 @@ type locatedExternalPart struct {
 }
 
 type locatedExternalModule struct {
-	status    uint8 // 0=missing, 1=sysroot, 2=external pkg
-	searchDir string
-	baseOlean string
-	baseInfo  os.FileInfo
-	parts     []locatedExternalPart
+	status       uint8 // 0=missing, 1=sysroot, 2=external pkg
+	searchDir    string
+	searchDirIdx int // index into c.pkgDirs, or -1 if status != 2
+	baseOlean    string
+	baseInfo     os.FileInfo
+	parts        []locatedExternalPart
 }
 
 func (c *externalImportCache) locateModule(mod string) (locatedExternalModule, error) {
 	segs := leanlex.SplitModuleSegments(mod)
 	if !hasSafeModuleSegments(segs) {
-		return locatedExternalModule{status: 0}, nil
+		return locatedExternalModule{status: 0, searchDirIdx: -1}, nil
 	}
 
 	// First match in package search path order wins (matching Lean LEAN_PATH semantics).
-	for _, sd := range c.pkgDirs {
+	for idx, sd := range c.pkgDirs {
 		stem := filepath.Join(append([]string{sd}, segs...)...)
 		baseOlean := stem + ".olean"
 		st, err := os.Stat(baseOlean)
@@ -799,22 +831,23 @@ func (c *externalImportCache) locateModule(mod string) (locatedExternalModule, e
 			parts = append(parts, locatedExternalPart{suffix: sfx, path: p, info: fi})
 		}
 		return locatedExternalModule{
-			status:    2,
-			searchDir: sd,
-			baseOlean: baseOlean,
-			baseInfo:  st,
-			parts:     parts,
+			status:       2,
+			searchDir:    sd,
+			searchDirIdx: idx,
+			baseOlean:    baseOlean,
+			baseInfo:     st,
+			parts:        parts,
 		}, nil
 	}
 
 	if c.sysLibDir != "" {
 		sysOlean := filepath.Join(append([]string{c.sysLibDir}, segs...)...) + ".olean"
 		if st, err := os.Stat(sysOlean); err == nil && !st.IsDir() {
-			return locatedExternalModule{status: 1}, nil
+			return locatedExternalModule{status: 1, searchDirIdx: -1}, nil
 		}
 	}
 
-	return locatedExternalModule{status: 0}, nil
+	return locatedExternalModule{status: 0, searchDirIdx: -1}, nil
 }
 
 func (c *externalImportCache) decodeLocatedModuleImports(mod string, loc locatedExternalModule) ([]string, bool) {
@@ -974,15 +1007,50 @@ func (c *externalImportCache) computeDigest(tc Toolchain, seedModules []string, 
 	return sum, err
 }
 
+func (c *externalImportCache) insertOrderedNodes(newNodes []*externalModuleNode) {
+	if len(newNodes) == 0 {
+		return
+	}
+	slices.SortFunc(newNodes, func(a, b *externalModuleNode) int {
+		return strings.Compare(a.name, b.name)
+	})
+	if len(c.ordered) == 0 {
+		c.ordered = newNodes
+		return
+	}
+	oldLen := len(c.ordered)
+	c.ordered = slices.Grow(c.ordered, len(newNodes))[:oldLen+len(newNodes)]
+	i, j, k := oldLen-1, len(newNodes)-1, len(c.ordered)-1
+	for j >= 0 {
+		if i >= 0 && c.ordered[i].name > newNodes[j].name {
+			c.ordered[k] = c.ordered[i]
+			i--
+		} else {
+			c.ordered[k] = newNodes[j]
+			j--
+		}
+		k--
+	}
+}
+
 func (c *externalImportCache) computeDigestWithMTime(tc Toolchain, seedModules []string, localMods map[string]bool) (Hash256, time.Time, error) {
 	cacheKey, cacheable := c.seedCacheKey(tc, seedModules, localMods)
+	localCollisionChecked := false
+	localCollision := false
 	if cacheable {
-		if res, hit := c.digestBySeeds[cacheKey]; hit && !c.hasLocalCollision(localMods) {
-			return res.sum, res.maxMTime, nil
+		if res, hit := c.digestBySeeds[cacheKey]; hit {
+			localCollision = c.hasLocalCollision(localMods)
+			localCollisionChecked = true
+			if !localCollision {
+				return res.sum, res.maxMTime, nil
+			}
 		}
 	}
+	if !localCollisionChecked {
+		localCollision = c.hasLocalCollision(localMods)
+	}
 	extDigestComputeCounter.Add(1)
-	out, maxMTime, stoppedByLocal, err := c.computeDigestUncached(tc, seedModules, localMods)
+	out, maxMTime, stoppedByLocal, err := c.computeDigestUncached(tc, seedModules, localMods, localCollision)
 	if err != nil {
 		return Hash256{}, time.Time{}, err
 	}
@@ -996,11 +1064,125 @@ func (c *externalImportCache) computeDigestUncached(
 	tc Toolchain,
 	seedModules []string,
 	localMods map[string]bool,
+	localCollision bool,
 ) (Hash256, time.Time, bool, error) {
-	visited := make(map[string]externalModuleRecord)
-	queue := make([]string, 0, len(seedModules))
-	queued := make(map[string]bool, len(seedModules))
+	needWords := (len(c.mods) + 63) / 64
+	if cap(c.visitBits) < needWords {
+		c.visitBits = make([]uint64, needWords)
+	} else {
+		c.visitBits = c.visitBits[:needWords]
+		clear(c.visitBits)
+	}
+	visited := c.visitBits
+	visitedCount := 0
+
+	var usedDirsBuf [16]bool
+	var usedDirs []bool
+	if len(c.pkgDirs) <= len(usedDirsBuf) {
+		usedDirs = usedDirsBuf[:len(c.pkgDirs)]
+	} else {
+		usedDirs = make([]bool, len(c.pkgDirs))
+	}
+	hasFallback := false
+
+	var queue []string
+	var queued map[string]bool
 	stoppedByLocal := false
+
+	markVisited := func(id int) bool {
+		word := id >> 6
+		mask := uint64(1) << (uint(id) & 63)
+		if visited[word]&mask != 0 {
+			return false
+		}
+		visited[word] |= mask
+		visitedCount++
+		return true
+	}
+
+	visitCached := func(start *externalModuleNode) {
+		if !markVisited(start.id) {
+			return
+		}
+		stack := append(c.dfsStack[:0], start)
+		for len(stack) > 0 {
+			n := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if n.status != 2 {
+				continue
+			}
+			usedDirs[n.searchDirIdx] = true
+			if n.fallbackFull {
+				hasFallback = true
+			}
+			if !n.depsResolved {
+				allResolved := true
+				var deps []*externalModuleNode
+				if len(n.imports) > 0 {
+					deps = make([]*externalModuleNode, 0, len(n.imports))
+				}
+				for _, imp := range n.imports {
+					if imp == "" {
+						continue
+					}
+					if localMods[imp] {
+						stoppedByLocal = true
+						if allResolved {
+							if dep := c.mods[imp]; dep != nil {
+								deps = append(deps, dep)
+							} else {
+								allResolved = false
+								deps = nil
+							}
+						}
+						continue
+					}
+					if dep := c.mods[imp]; dep != nil {
+						if allResolved {
+							deps = append(deps, dep)
+						}
+						if markVisited(dep.id) {
+							stack = append(stack, dep)
+						}
+						continue
+					}
+					allResolved = false
+					deps = nil
+					if !queued[imp] {
+						if queued == nil {
+							queued = make(map[string]bool)
+						}
+						queued[imp] = true
+						queue = append(queue, imp)
+					}
+				}
+				if allResolved {
+					n.deps = deps
+					n.depsResolved = true
+				}
+				continue
+			}
+			if localCollision {
+				for _, dep := range n.deps {
+					if localMods[dep.name] {
+						stoppedByLocal = true
+						continue
+					}
+					if markVisited(dep.id) {
+						stack = append(stack, dep)
+					}
+				}
+			} else {
+				for _, dep := range n.deps {
+					if markVisited(dep.id) {
+						stack = append(stack, dep)
+					}
+				}
+			}
+		}
+		c.dfsStack = stack[:0]
+	}
+
 	enqueue := func(m string) {
 		if m == "" {
 			return
@@ -1009,8 +1191,15 @@ func (c *externalImportCache) computeDigestUncached(
 			stoppedByLocal = true
 			return
 		}
+		if n := c.mods[m]; n != nil {
+			visitCached(n)
+			return
+		}
 		if queued[m] {
 			return
+		}
+		if queued == nil {
+			queued = make(map[string]bool)
 		}
 		queued[m] = true
 		queue = append(queue, m)
@@ -1019,17 +1208,13 @@ func (c *externalImportCache) computeDigestUncached(
 		enqueue(s)
 	}
 
-	usedDirs := make(map[string]bool)
-	fallbackDirs := make(map[string]bool)
-	recordEdges := func(status uint8, searchDir string, imports []string, fallbackFull bool) {
+	recordEdges := func(status uint8, searchDirIdx int, imports []string, fallbackFull bool) {
 		if status != 2 {
 			return
 		}
-		usedDirs[searchDir] = true
+		usedDirs[searchDirIdx] = true
 		if fallbackFull {
-			for _, pd := range c.pkgDirs {
-				fallbackDirs[pd] = true
-			}
+			hasFallback = true
 		}
 		for _, imp := range imports {
 			enqueue(imp)
@@ -1051,11 +1236,6 @@ func (c *externalImportCache) computeDigestUncached(
 		var waveLocs []pendingModule
 		var prefetchPaths []string
 		for _, mod := range wave {
-			if rec, cached := c.mods[mod]; cached {
-				visited[mod] = rec
-				recordEdges(rec.status, rec.searchDir, rec.imports, rec.fallbackFull)
-				continue
-			}
 			loc, err := c.locateModule(mod)
 			if err != nil {
 				return Hash256{}, time.Time{}, false, err
@@ -1079,7 +1259,7 @@ func (c *externalImportCache) computeDigestUncached(
 				}
 			}
 			pending = append(pending, pm)
-			recordEdges(pm.loc.status, pm.loc.searchDir, pm.imports, pm.fallbackFull)
+			recordEdges(pm.loc.status, pm.loc.searchDirIdx, pm.imports, pm.fallbackFull)
 		}
 	}
 
@@ -1088,64 +1268,79 @@ func (c *externalImportCache) computeDigestUncached(
 		if err != nil {
 			return Hash256{}, time.Time{}, false, err
 		}
-		for _, pm := range pending {
-			rec := externalModuleRecord{
-				status:       pm.loc.status,
-				searchDir:    pm.loc.searchDir,
-				imports:      pm.imports,
-				fallbackFull: pm.fallbackFull,
-			}
+		totalWords := (len(c.mods) + len(pending) + 63) / 64
+		if cap(visited) < totalWords {
+			grown := make([]uint64, totalWords)
+			copy(grown, visited)
+			visited = grown
+		} else {
+			oldLen := len(visited)
+			visited = visited[:totalWords]
+			clear(visited[oldLen:])
+		}
+		c.visitBits = visited
+
+		nodeSlab := make([]externalModuleNode, len(pending))
+		newNodes := make([]*externalModuleNode, len(pending))
+		for i, pm := range pending {
+			var partSums []Hash256
+			var recMaxMTime time.Time
 			if pm.loc.status == 2 {
-				parts := make([]externalPartHash, len(pm.loc.parts))
-				var recMaxMTime time.Time
-				for i, lp := range pm.loc.parts {
-					parts[i] = externalPartHash{suffix: lp.suffix, sum: sums[pm.partStart+i]}
+				partSums = sums[pm.partStart : pm.partStart+len(pm.loc.parts)]
+				for _, lp := range pm.loc.parts {
 					if lp.info != nil {
 						if mt := donorPartFreshMTime(lp.path, lp.info); mt.After(recMaxMTime) {
 							recMaxMTime = mt
 						}
 					}
 				}
-				rec.parts = parts
-				rec.maxMTime = recMaxMTime
 			}
-			c.mods[pm.mod] = rec
-			visited[pm.mod] = rec
+			id := len(c.mods)
+			n := &nodeSlab[i]
+			*n = externalModuleNode{
+				id:           id,
+				name:         pm.mod,
+				status:       pm.loc.status,
+				searchDirIdx: pm.loc.searchDirIdx,
+				imports:      pm.imports,
+				depsResolved: pm.loc.status != 2 || len(pm.imports) == 0,
+				frame:        encodeExternalModuleFrame(pm.mod, pm.loc.status, pm.loc.parts, partSums),
+				maxMTime:     recMaxMTime,
+				fallbackFull: pm.fallbackFull,
+			}
+			c.mods[pm.mod] = n
+			newNodes[i] = n
+			visited[id>>6] |= uint64(1) << (uint(id) & 63)
+			visitedCount++
 		}
+		c.insertOrderedNodes(newNodes)
 	}
-
-	names := make([]string, 0, len(visited))
-	for m := range visited {
-		names = append(names, m)
-	}
-	sort.Strings(names)
 
 	var maxMTime time.Time
 	h := sha256.New()
 	fsutil.WriteFramed(h, []byte("LFEXTMOD1"))
 	fsutil.WriteFramed(h, tc.Digest[:])
-	fsutil.WriteUint64(h, uint64(len(names)))
-	for _, m := range names {
-		rec := visited[m]
-		fsutil.WriteFramed(h, []byte(m))
-		_, _ = h.Write([]byte{rec.status})
-		if rec.status == 2 {
-			if rec.maxMTime.After(maxMTime) {
-				maxMTime = rec.maxMTime
+	fsutil.WriteUint64(h, uint64(visitedCount))
+	if visitedCount > 0 {
+		for _, n := range c.ordered {
+			if visited[n.id>>6]&(uint64(1)<<(uint(n.id)&63)) == 0 {
+				continue
 			}
-			fsutil.WriteUint64(h, uint64(len(rec.parts)))
-			for _, p := range rec.parts {
-				fsutil.WriteFramed(h, []byte(p.suffix))
-				fsutil.WriteFramed(h, p.sum[:])
+			if n.status == 2 && n.maxMTime.After(maxMTime) {
+				maxMTime = n.maxMTime
 			}
+			_, _ = h.Write(n.frame)
 		}
 	}
 
 	// Include adjacent native shared libraries for every package search dir actually touched
 	// (sorted by content/filename independent of absolute checkout path for cross-worktree sharing).
 	var natEntries []externalPartHash
-	for sd := range usedDirs {
-		libs, natMTime, err := c.nativeLibHashes(sd)
+	for idx, used := range usedDirs {
+		if !used {
+			continue
+		}
+		libs, natMTime, err := c.nativeLibHashes(c.pkgDirs[idx])
 		if err != nil {
 			return Hash256{}, time.Time{}, false, err
 		}
@@ -1168,26 +1363,29 @@ func (c *externalImportCache) computeDigestUncached(
 
 	// Fail closed for any touched package whose `.olean` header could not be decoded.
 	var fbSums []Hash256
-	for sd := range fallbackDirs {
-		sum, fbMTime, err := c.fallbackDirTreeHash(sd)
-		if err != nil {
-			return Hash256{}, time.Time{}, false, err
+	if hasFallback {
+		fbSums = make([]Hash256, 0, len(c.pkgDirs))
+		for _, sd := range c.pkgDirs {
+			sum, fbMTime, err := c.fallbackDirTreeHash(sd)
+			if err != nil {
+				return Hash256{}, time.Time{}, false, err
+			}
+			if fbMTime.After(maxMTime) {
+				maxMTime = fbMTime
+			}
+			fbSums = append(fbSums, sum)
 		}
-		if fbMTime.After(maxMTime) {
-			maxMTime = fbMTime
-		}
-		fbSums = append(fbSums, sum)
+		sort.Slice(fbSums, func(i, j int) bool {
+			return bytes.Compare(fbSums[i][:], fbSums[j][:]) < 0
+		})
 	}
-	sort.Slice(fbSums, func(i, j int) bool {
-		return bytes.Compare(fbSums[i][:], fbSums[j][:]) < 0
-	})
 	fsutil.WriteUint64(h, uint64(len(fbSums)))
 	for _, s := range fbSums {
 		fsutil.WriteFramed(h, s[:])
 	}
 
 	var out Hash256
-	copy(out[:], h.Sum(nil))
+	h.Sum(out[:0])
 	return out, maxMTime, stoppedByLocal, nil
 }
 
