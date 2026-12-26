@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -92,6 +93,21 @@ func TestDefaultDepCacheDirPrecedence(t *testing.T) {
 	}
 }
 
+func BenchmarkDepCacheDiskMiB(b *testing.B) {
+	dir := b.TempDir()
+	for i := range 1024 {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%016x.ltar", i)), []byte("x"), 0o600); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := DepCacheDiskMiB(abstract.DirPath(dir)); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestDepCacheDiskMiBReadOnlyAndHardlinks(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "does-not-exist")
 	got, err := DepCacheDiskMiB(abstract.DirPath(missing))
@@ -117,10 +133,13 @@ func TestDepCacheDiskMiBReadOnlyAndHardlinks(t *testing.T) {
 	cacheDir := t.TempDir()
 	// Exact 1 MiB archive, hardlinked once, should count as 1 MiB (not 2 MiB).
 	fA := filepath.Join(cacheDir, "aaaa.ltar")
-	allocA := writeFilledFile(t, fA, int(bytesPerMiB), time.Time{})
+	wantBytes := writeFilledFile(t, fA, int(bytesPerMiB), time.Time{})
 	fB := filepath.Join(cacheDir, "bbbb.ltar")
 	if err := os.Link(fA, fB); err != nil {
 		t.Skipf("hardlinks unsupported: %v", err)
+	}
+	for _, name := range []string{"cccc.ltar.hash", "dddd.ltar.1.part"} {
+		wantBytes += writeFilledFile(t, filepath.Join(cacheDir, "nested", name), int(bytesPerMiB), time.Time{})
 	}
 	// Helper tools, dot-files, locks, and non-archive files are skipped.
 	writeFilledFile(t, filepath.Join(cacheDir, "leantar-v0.1.0"), int(2*bytesPerMiB), time.Time{})
@@ -140,18 +159,18 @@ func TestDepCacheDiskMiBReadOnlyAndHardlinks(t *testing.T) {
 	writeFilledFile(t, filepath.Join(outSub, "inside.ltar"), int(2*bytesPerMiB), time.Time{})
 	_ = os.Symlink(outSub, filepath.Join(cacheDir, "symdir"))
 
-	_, totalBytes, err := scanDepCache(context.Background(), cacheDir)
+	entries, totalBytes, err := scanDepCache(context.Background(), cacheDir)
 	if err != nil {
 		t.Fatalf("scanDepCache: %v", err)
 	}
-	if totalBytes != allocA {
-		t.Fatalf("scanDepCache bytes = %d, want %d (single hardlink inode)", totalBytes, allocA)
+	if len(entries) != 4 || totalBytes != wantBytes {
+		t.Fatalf("scanDepCache = %d paths, %d bytes, want 4 paths, %d bytes", len(entries), totalBytes, wantBytes)
 	}
 	mib, err := DepCacheDiskMiB(abstract.DirPath(cacheDir))
 	if err != nil {
 		t.Fatalf("DepCacheDiskMiB: %v", err)
 	}
-	if want := bytesToMiB(allocA); mib != want {
+	if want := bytesToMiB(totalBytes); mib != want {
 		t.Fatalf("DepCacheDiskMiB = %d, want %d", mib, want)
 	}
 

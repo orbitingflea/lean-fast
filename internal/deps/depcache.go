@@ -85,7 +85,7 @@ func resolveDepCacheDir(cfg abstract.DirPath, lookup func(string) (string, bool)
 // (0, nil) rather than consulting DefaultDepCacheDir, and an absent directory
 // also returns (0, nil).
 func DepCacheDiskMiB(depCacheDir abstract.DirPath) (abstract.MiB, error) {
-	_, total, err := scanDepCache(context.Background(), string(depCacheDir))
+	total, err := depCacheBytes(context.Background(), string(depCacheDir), nil)
 	return bytesToMiB(total), err
 }
 
@@ -186,27 +186,35 @@ func trimDepCacheBytes(ctx context.Context, rawDir string, maxBytes int64, dryRu
 }
 
 func scanDepCache(ctx context.Context, rawDir string) ([]cacheEntry, int64, error) {
+	var entries []cacheEntry
+	total, err := depCacheBytes(ctx, rawDir, &entries)
+	return entries, total, err
+}
+
+// depCacheBytes counts each inode once. Trimming also needs every archive path, including hardlinks.
+func depCacheBytes(ctx context.Context, rawDir string, entries *[]cacheEntry) (int64, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, 0, err
+		return 0, err
 	}
 	canon, ok, err := checkDir(rawDir, "dep cache", dirAllowMissing)
 	if err != nil || !ok {
-		return nil, 0, err
+		return 0, err
 	}
-	var entries []cacheEntry
 	var total int64
 	seen := map[inodeKey]struct{}{}
 	err = walkRealDirs(ctx, canon, func(d string) bool { return filepath.Base(d)[0] != '.' }, func(p string, info fs.FileInfo) error {
 		if !isDepCacheArchive(filepath.Base(p)) {
 			return nil
 		}
-		rel, rErr := filepath.Rel(canon, p)
-		if rErr != nil {
-			return rErr
-		}
 		m := fsutil.StatInode(info)
 		k := inodeKey{m.Dev, m.Ino}
-		entries = append(entries, cacheEntry{p, filepath.ToSlash(rel), info.ModTime(), k, m.Nlink, m.Valid, m.AllocBytes})
+		if entries != nil {
+			rel, rErr := filepath.Rel(canon, p)
+			if rErr != nil {
+				return rErr
+			}
+			*entries = append(*entries, cacheEntry{p, filepath.ToSlash(rel), info.ModTime(), k, m.Nlink, m.Valid, m.AllocBytes})
+		}
 		if m.Valid {
 			if _, dup := seen[k]; dup {
 				return nil
@@ -216,7 +224,7 @@ func scanDepCache(ctx context.Context, rawDir string) ([]cacheEntry, int64, erro
 		total = satAdd(total, m.AllocBytes)
 		return nil
 	})
-	return entries, total, err
+	return total, err
 }
 
 func satAdd(a, b int64) int64 {
