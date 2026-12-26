@@ -14,24 +14,23 @@ import (
 	"unsafe"
 )
 
-// killPGID terminates a child process group when pgid > 0 (falling back to pid
-// if the group does not exist, e.g. for a non-group-leader subprocess). When
-// pgid <= 0, it kills only root pid and its Linux /proc descendants directly
-// without touching the caller's process group.
+// killPGID terminates root pid's Linux /proc descendant tree and, when pgid > 0
+// differs from the caller's process group, sweeps process group -pgid.
 func killPGID(pgid, pid int) error {
-	if pgid > 0 && pgid != syscall.Getpgrp() {
-		err := syscall.Kill(-pgid, syscall.SIGKILL)
-		if pid > 0 && (pid != pgid || errors.Is(err, syscall.ESRCH)) {
-			if kErr := killProcessTree(pid); err == nil || errors.Is(err, syscall.ESRCH) {
-				err = kErr
-			}
-		}
-		return err
-	}
+	var treeErr error
 	if pid > 0 {
-		return killProcessTree(pid)
+		treeErr = killProcessTree(pid)
 	}
-	return nil
+	if pgid > 0 && pgid != syscall.Getpgrp() {
+		pgErr := syscall.Kill(-pgid, syscall.SIGKILL)
+		if pid <= 0 || errors.Is(treeErr, syscall.ESRCH) {
+			return pgErr
+		}
+		if treeErr == nil && pgErr != nil && !errors.Is(pgErr, syscall.ESRCH) {
+			return pgErr
+		}
+	}
+	return treeErr
 }
 
 func killProcessTree(rootPID int) error {
