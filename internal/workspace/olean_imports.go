@@ -1029,8 +1029,10 @@ func (c *externalImportCache) computeDigestUncached(
 				var recMaxMTime time.Time
 				for i, lp := range pm.loc.parts {
 					parts[i] = externalPartHash{suffix: lp.suffix, sum: sums[pm.partStart+i]}
-					if lp.info != nil && lp.info.ModTime().After(recMaxMTime) {
-						recMaxMTime = lp.info.ModTime()
+					if lp.info != nil {
+						if mt := donorPartFreshMTime(lp.path, lp.info); mt.After(recMaxMTime) {
+							recMaxMTime = mt
+						}
 					}
 				}
 				rec.parts = parts

@@ -853,17 +853,32 @@ func TestBaselineStoreCacheNoopAndInvalidation(t *testing.T) {
 		t.Fatalf("expected Update to recreate deleted last_hashes.json: %v", err)
 	}
 
-	// Donor merge: donor entries appear unless overridden by worktree.
+	// Donor merge: donor entries with matching CleanGitHead appear unless overridden by worktree.
+	repoDir := t.TempDir()
+	mustWriteFile(t, filepath.Join(repoDir, "Demo.lean"), "def a : Nat := 1\n")
+	runGit(t, repoDir, "init")
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "init")
+	head := gitHeadCommit(repoDir)
+	layout.ProjectRoot = repoDir
 	donorHashesPath := filepath.Join(donorDir, "last_hashes.json")
 	if err := fsutil.WriteJSONAtomic(donorHashesPath, map[string]ModuleBaseline{
-		"Demo.A":     {OleanExportHash: "donor-a"},
-		"Demo.Donor": {OleanExportHash: "donor-only"},
+		"Demo.A":         {OleanExportHash: "donor-a", CleanGitHead: head},
+		"Demo.Donor":     {OleanExportHash: "donor-only", CleanGitHead: head},
+		"Demo.StaleHead": {OleanExportHash: "donor-stale", CleanGitHead: "0000000000000000000000000000000000000000"},
+		"Demo.Dirty":     {OleanExportHash: "donor-dirty"},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	merged := store.Load(layout)
 	if merged["Demo.A"].OleanExportHash != "pub-a1" || merged["Demo.Donor"].OleanExportHash != "donor-only" {
 		t.Fatalf("unexpected donor+worktree merge: %+v", merged)
+	}
+	if _, ok := merged["Demo.StaleHead"]; ok {
+		t.Fatalf("unexpectedly inherited donor entry from different git head: %+v", merged)
+	}
+	if _, ok := merged["Demo.Dirty"]; ok {
+		t.Fatalf("unexpectedly inherited donor entry without CleanGitHead: %+v", merged)
 	}
 }
 

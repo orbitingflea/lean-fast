@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1121,14 +1122,40 @@ func TestDonorTransitiveFreshness(t *testing.T) {
 		if pmBase.PreResolved.DonorTraceLoaded || pmBase.PreResolved.DonorRemoteCacheLoaded {
 			t.Fatalf("expected stale Demo.Base .trace older than ExtA.olean to be rejected, got %+v", pmBase.PreResolved)
 		}
+
+		extHash := extA + ".hash"
+		mustWriteFile(t, extHash, "0123456789abcdef\n")
+		defer func() { _ = os.Remove(extHash) }()
+		_ = os.Chtimes(extA, tExt, tExt)
+		_ = os.Chtimes(extHash, newerExt, newerExt)
+		setTimes(baseParts, tBase)
+
+		planHardlink, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{WorktreeDir: wt, Targets: []string{clientPath}})
+		if err != nil {
+			t.Fatalf("PlanCheck hardlinked external .hash: %v", err)
+		}
+		if pm := planModuleByName(t, planHardlink, "Demo.Base"); pm.InitialPlan != PlanElaborate {
+			t.Fatalf("expected Demo.Base PlanElaborate when ExtA.olean.hash is newer, got %v", pm.InitialPlan)
+		}
 	})
 }
 
 func TestDonorBaselineInheritedWithoutLibLean(t *testing.T) {
 	cacheDir := t.TempDir()
-	wt := t.TempDir()
 	donor := t.TempDir()
 	mustWriteFile(t, filepath.Join(donor, "lean-toolchain"), "tc\n")
+	mustWriteFile(t, filepath.Join(donor, "Base.lean"), "module\npublic def baseVal : Nat := 1\n")
+	mustWriteFile(t, filepath.Join(donor, "User.lean"), "module\npublic import Base\npublic def userVal : Nat := baseVal\n")
+	runGit(t, donor, "init")
+	runGit(t, donor, "add", ".")
+	runGit(t, donor, "commit", "-m", "c1")
+
+	wtParent := t.TempDir()
+	wt := filepath.Join(wtParent, "wt")
+	runGit(t, donor, "worktree", "add", "-b", "feat/child", wt)
+	defer func() {
+		_ = exec.Command("git", "-C", donor, "worktree", "remove", "--force", wt).Run()
+	}()
 
 	donorOv, donorOvLib, _, err := overlayPaths(cacheDir, donor)
 	if err != nil {
@@ -1139,13 +1166,14 @@ func TestDonorBaselineInheritedWithoutLibLean(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	donorLayout := &ProjectLayout{ProjectRoot: donor, OverlayRoot: donorOv}
 	plan := &CheckPlan{
 		Levels: [][]PlannedModule{{{Module: "Base", IsTarget: true, HasAnalysis: true}}},
-		Layout: &ProjectLayout{OverlayRoot: donorOv},
+		Layout: donorLayout,
 	}
-	wave := map[string]ResolvedModuleArtifact{"Base": {OleanExportHash: "1"}}
+	waveV1 := map[string]ResolvedModuleArtifact{"Base": {OleanExportHash: "v1"}}
 	store := NewBaselineStore()
-	store.Update(plan.Layout, plan, map[string]bool{"Base": true}, wave)
+	store.Update(donorLayout, plan, map[string]bool{"Base": true}, waveV1)
 
 	if isDir(string(donorOvLib)) {
 		t.Fatalf("unexpected lib/lean directory at %s", donorOvLib)
@@ -1162,20 +1190,59 @@ func TestDonorBaselineInheritedWithoutLibLean(t *testing.T) {
 		t.Fatal("expected non-empty DonorOverlayLib when donor last_hashes.json exists without lib/lean")
 	}
 
-	inherited := store.Load(&ProjectLayout{OverlayRoot: childOv, DonorOverlayLib: ol})
-	if inherited["Base"].OleanExportHash != "1" {
-		t.Fatalf("expected inherited Base baseline hash 1, got %+v", inherited)
+	childLayout := &ProjectLayout{ProjectRoot: wt, OverlayRoot: childOv, DonorOverlayLib: ol}
+	inherited := store.Load(childLayout)
+	if inherited["Base"].OleanExportHash != "v1" {
+		t.Fatalf("expected inherited Base baseline hash v1, got %+v", inherited)
 	}
 
 	rev := buildTestRevDepsFromHeaders(map[string]ParsedHeader{
 		"Base": {IsModule: true},
 		"User": {IsModule: true, Imports: []leanlex.ImportSpec{{Module: "Base", IsExported: true}}},
 	}, nil)
-	_, promoted, err := NextRippleTargets(plan, inherited, wave, &rev, nil, nil)
+	_, promoted, err := NextRippleTargets(plan, inherited, waveV1, &rev, nil, nil)
 	if err != nil {
-		t.Fatalf("NextRippleTargets: %v", err)
+		t.Fatalf("NextRippleTargets same head: %v", err)
 	}
 	if len(promoted) != 0 {
-		t.Fatalf("expected no ripple with inherited donor baseline, got %v", promoted)
+		t.Fatalf("expected no ripple with matching clean donor baseline, got %v", promoted)
+	}
+
+	mustWriteFile(t, filepath.Join(donor, "Base.lean"), "module\npublic def baseVal : String := \"v2\"\n")
+	waveV2 := map[string]ResolvedModuleArtifact{"Base": {OleanExportHash: "v2"}}
+	store.Update(donorLayout, plan, map[string]bool{"Base": true}, waveV2)
+	if got := store.Load(childLayout); len(got) != 0 {
+		t.Fatalf("expected dirty donor baseline not to be inherited, got %+v", got)
+	}
+
+	runGit(t, donor, "add", ".")
+	runGit(t, donor, "commit", "-m", "c2")
+	store.Update(donorLayout, plan, map[string]bool{"Base": true}, waveV2)
+	diverged := store.Load(childLayout)
+	if len(diverged) != 0 {
+		t.Fatalf("expected diverged donor commit baseline not to be inherited, got %+v", diverged)
+	}
+	_, promotedDiverged, err := NextRippleTargets(plan, diverged, waveV2, &rev, nil, nil)
+	if err != nil {
+		t.Fatalf("NextRippleTargets diverged head: %v", err)
+	}
+	if !slices.Equal(promotedDiverged, []string{"User"}) {
+		t.Fatalf("expected User rippled when donor commit diverged, got %v", promotedDiverged)
+	}
+
+	recorded := t.TempDir()
+	mustWriteFile(t, filepath.Join(recorded, "lean-toolchain"), "tc\n")
+	recOv, _, _, err := overlayPaths(cacheDir, recorded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Update(&ProjectLayout{OverlayRoot: recOv}, plan, map[string]bool{"Base": true}, waveV1)
+	mustWriteFile(t, filepath.Join(donor, ".lake", "packages", "ext", ".lake", "build", "lib", "lean", "Ext.olean"), "ext")
+	chosenWithPkgs, _, _, _, _, err := resolveDonorAndPackages(cacheDir, wt, wt, Toolchain{RawID: "tc"}, nil, "", "", recorded, donor)
+	if err != nil {
+		t.Fatalf("resolveDonorAndPackages recorded baseline vs primary packages: %v", err)
+	}
+	if chosenWithPkgs != mustEvalSymlinks(t, donor) {
+		t.Fatalf("expected primary checkout with packages %q over baseline-only recorded donor, got %q", donor, chosenWithPkgs)
 	}
 }

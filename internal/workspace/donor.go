@@ -186,6 +186,8 @@ func chooseDonor(
 	tc Toolchain,
 	cands []donorCandidate,
 ) (string, *manifestInfo, error) {
+	var baselineFallback string
+	var baselineFallbackManifest *manifestInfo
 	seenCand := make(map[string]bool)
 	for _, c := range cands {
 		realD, err := toolchain.CanonicalPathAllowMissingTail(c.path)
@@ -222,12 +224,17 @@ func chooseDonor(
 		dm, _ := lakefile.ReadManifest(realD)
 		pkgsDir := resolvePackagesDirPath(realD, dm)
 		localBuild := filepath.Join(realD, ".lake", "build", "lib", "lean")
-		candOvDir, _, _, ovErr := overlayPaths(cacheRoot, realD)
-		hasDonorOv := ovErr == nil && realD != canonicalWT && hasDonorBaseline(candOvDir)
-		if !isDir(pkgsDir) && !isDir(localBuild) && !hasDonorOv && !c.strict {
-			continue
+		if isDir(pkgsDir) || isDir(localBuild) || c.strict {
+			return realD, dm, nil
 		}
-		return realD, dm, nil
+		candOvDir, _, _, ovErr := overlayPaths(cacheRoot, realD)
+		if baselineFallback == "" && ovErr == nil && realD != canonicalWT && hasDonorBaseline(candOvDir) {
+			baselineFallback = realD
+			baselineFallbackManifest = dm
+		}
+	}
+	if baselineFallback != "" {
+		return baselineFallback, baselineFallbackManifest, nil
 	}
 	return "", nil, nil
 }
