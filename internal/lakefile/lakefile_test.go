@@ -281,19 +281,28 @@ def dynMem : Array String := #["-M", "2048", "--threads", "4", "--timeout", "100
 def dynBT : BuildType := if 2 + 2 == 4 then .debug else .release
 
 package memlive where
+  srcDir := "pkgsrc"
   buildType := dynBT
+  weakLeanArgs := #["-Dweak.linter.unusedVariables=false", "-Dpp.all=false"]
   moreLeanArgs := dynMem
   leanOptions := #[⟨` + "`autoImplicit" + `, false⟩, ⟨` + "`maxHeartbeats" + `, 400000⟩, ⟨` + "`pp.tag" + `, "ok"⟩]
 
+@[default_target]
 lean_lib LibInherit where
-  roots := #[]
+  weakLeanArgs := #["-Dweak.linter.foo=true"]
   globs := #[.submodules ` + "`SubOnly" + `, Glob.submodules ` + "`SubOnlyAlt" + `, ` + "`SubMacro.+" + `]
 
 lean_lib LibOverride where
-  moreLeanArgs := #["--memory=3072"]
-  leanOptions := #[⟨` + "`autoImplicit" + `, true⟩]
-  roots := #[]
+  srcDir := "sub"
+  moreLeanArgs := #["--memory=3072", "-Dpp.explicit=true"]
+  leanOptions := #[⟨` + "`autoImplicit" + `, true⟩, ⟨` + "`weak.linter.bar" + `, false⟩]
+  roots := #[` + "`CustomRoot" + `, ` + "`OtherRoot" + `]
   globs := #[.andSubmodules ` + "`AndSub" + `, Glob.andSubmodules ` + "`AndSubAlt" + `, ` + "`AndMacro.*" + `, .one ` + "`Single" + `]
+
+lean_exe DemoExe where
+  srcDir := "exe"
+  root := ` + "`ExeMain" + `
+  weakLeanArgs := #["-Dweak.linter.exe=true"]
 `
 		if err := os.WriteFile(liveLake, []byte(liveCfg), 0o644); err != nil {
 			t.Fatal(err)
@@ -328,11 +337,28 @@ lean_lib LibOverride where
 			t.Fatalf("unexpected EvalHooks telemetry: acquired=%d released=%d pid=%d file=%q finished=%v",
 				acquired, released, trackedPID, trackedFile, finished)
 		}
-		if len(cfg.Libs) != 2 {
-			t.Fatalf("live eval len(Libs) = %d, want 2", len(cfg.Libs))
+		if cfg.PkgName != "memlive" {
+			t.Fatalf("live eval PkgName = %q, want memlive", cfg.PkgName)
+		}
+		if cfg.PkgSrcDir != "pkgsrc" {
+			t.Fatalf("live eval PkgSrcDir = %q, want pkgsrc", cfg.PkgSrcDir)
 		}
 		if cfg.PkgBuildType != "debug" {
 			t.Fatalf("live eval PkgBuildType = %q, want debug", cfg.PkgBuildType)
+		}
+		if !reflect.DeepEqual(cfg.DefaultTargets, []string{"LibInherit"}) {
+			t.Fatalf("live eval DefaultTargets = %#v, want [LibInherit]", cfg.DefaultTargets)
+		}
+		wantPkgWeakOpts := []LeanOption{
+			{Name: "weak.linter.unusedVariables", Value: false},
+			{Name: "pp.all", Value: false},
+		}
+		if !reflect.DeepEqual(cfg.PkgWeakArgOpts, wantPkgWeakOpts) {
+			t.Fatalf("PkgWeakArgOpts = %#v, want %#v", cfg.PkgWeakArgOpts, wantPkgWeakOpts)
+		}
+		wantMoreOpts := []LeanOption{{Name: "pp.all", Value: true}}
+		if !reflect.DeepEqual(cfg.PkgMoreArgOpts, wantMoreOpts) {
+			t.Fatalf("PkgMoreArgOpts = %#v, want %#v", cfg.PkgMoreArgOpts, wantMoreOpts)
 		}
 		wantPkgOpts := []LeanOption{
 			{Name: "autoImplicit", Value: false},
@@ -342,18 +368,76 @@ lean_lib LibOverride where
 		if !reflect.DeepEqual(cfg.PkgLeanOpts, wantPkgOpts) {
 			t.Fatalf("PkgLeanOpts = %#v, want %#v", cfg.PkgLeanOpts, wantPkgOpts)
 		}
-		wantMoreOpts := []LeanOption{{Name: "pp.all", Value: true}}
-		if !reflect.DeepEqual(cfg.PkgMoreArgOpts, wantMoreOpts) {
-			t.Fatalf("PkgMoreArgOpts = %#v, want %#v", cfg.PkgMoreArgOpts, wantMoreOpts)
+		wantSemanticOpts := []LeanOption{
+			{Name: "weak.linter.unusedVariables", Value: false},
+			{Name: "autoImplicit", Value: false},
+			{Name: "debugAssertions", Value: true},
+			{Name: "maxHeartbeats", Value: int64(400000)},
+			{Name: "pp.all", Value: true},
+			{Name: "pp.tag", Value: "ok"},
 		}
-		wantOverrideOpts := []LeanOption{{Name: "autoImplicit", Value: true}}
-		if !reflect.DeepEqual(cfg.Libs[1].LeanOpts, wantOverrideOpts) {
-			t.Fatalf("LibOverride LeanOpts = %#v, want %#v", cfg.Libs[1].LeanOpts, wantOverrideOpts)
+		if !reflect.DeepEqual(cfg.SemanticOpts, wantSemanticOpts) {
+			t.Fatalf("SemanticOpts = %#v, want %#v", cfg.SemanticOpts, wantSemanticOpts)
+		}
+		if len(cfg.Libs) != 3 {
+			t.Fatalf("live eval len(Libs) = %d, want 3", len(cfg.Libs))
+		}
+		libInherit := cfg.Libs[0]
+		if libInherit.Name != "LibInherit" || libInherit.IsExe {
+			t.Fatalf("Libs[0] identity = (%q, isExe=%v), want (LibInherit, false)", libInherit.Name, libInherit.IsExe)
+		}
+		if wantDir := filepath.Join(liveProj, "pkgsrc"); libInherit.SrcDir != wantDir || libInherit.RelSrcDir != "pkgsrc" {
+			t.Fatalf("LibInherit srcDir = (%q, %q), want (%q, pkgsrc)", libInherit.SrcDir, libInherit.RelSrcDir, wantDir)
+		}
+		if !reflect.DeepEqual(libInherit.Roots, []string{"LibInherit"}) {
+			t.Fatalf("LibInherit Roots = %#v, want [LibInherit]", libInherit.Roots)
 		}
 		wantInheritGlobs := []string{"SubOnly.+", "SubOnlyAlt.+", "SubMacro.+"}
+		if !reflect.DeepEqual(libInherit.Globs, wantInheritGlobs) {
+			t.Fatalf("LibInherit Globs = %#v, want %#v", libInherit.Globs, wantInheritGlobs)
+		}
+		wantInheritWeakOpts := []LeanOption{{Name: "weak.linter.foo", Value: true}}
+		if !reflect.DeepEqual(libInherit.WeakArgOpts, wantInheritWeakOpts) {
+			t.Fatalf("LibInherit WeakArgOpts = %#v, want %#v", libInherit.WeakArgOpts, wantInheritWeakOpts)
+		}
+		libOverride := cfg.Libs[1]
+		if libOverride.Name != "LibOverride" || libOverride.IsExe {
+			t.Fatalf("Libs[1] identity = (%q, isExe=%v), want (LibOverride, false)", libOverride.Name, libOverride.IsExe)
+		}
+		if wantDir := filepath.Join(liveProj, "pkgsrc", "sub"); libOverride.SrcDir != wantDir || libOverride.RelSrcDir != "pkgsrc/sub" {
+			t.Fatalf("LibOverride srcDir = (%q, %q), want (%q, pkgsrc/sub)", libOverride.SrcDir, libOverride.RelSrcDir, wantDir)
+		}
+		if !reflect.DeepEqual(libOverride.Roots, []string{"CustomRoot", "OtherRoot"}) {
+			t.Fatalf("LibOverride Roots = %#v, want [CustomRoot OtherRoot]", libOverride.Roots)
+		}
 		wantOverrideGlobs := []string{"AndSub.*", "AndSubAlt.*", "AndMacro.*", "Single"}
-		if !reflect.DeepEqual(cfg.Libs[0].Globs, wantInheritGlobs) || !reflect.DeepEqual(cfg.Libs[1].Globs, wantOverrideGlobs) {
-			t.Fatalf("live eval globs mismatch: got (%#v, %#v)", cfg.Libs[0].Globs, cfg.Libs[1].Globs)
+		if !reflect.DeepEqual(libOverride.Globs, wantOverrideGlobs) {
+			t.Fatalf("LibOverride Globs = %#v, want %#v", libOverride.Globs, wantOverrideGlobs)
+		}
+		wantOverrideMoreOpts := []LeanOption{{Name: "pp.explicit", Value: true}}
+		if !reflect.DeepEqual(libOverride.MoreArgOpts, wantOverrideMoreOpts) {
+			t.Fatalf("LibOverride MoreArgOpts = %#v, want %#v", libOverride.MoreArgOpts, wantOverrideMoreOpts)
+		}
+		wantOverrideOpts := []LeanOption{
+			{Name: "weak.linter.bar", Value: false},
+			{Name: "autoImplicit", Value: true},
+		}
+		if !reflect.DeepEqual(libOverride.LeanOpts, wantOverrideOpts) {
+			t.Fatalf("LibOverride LeanOpts = %#v, want %#v", libOverride.LeanOpts, wantOverrideOpts)
+		}
+		demoExe := cfg.Libs[2]
+		if demoExe.Name != "DemoExe" || !demoExe.IsExe {
+			t.Fatalf("Libs[2] identity = (%q, isExe=%v), want (DemoExe, true)", demoExe.Name, demoExe.IsExe)
+		}
+		if wantDir := filepath.Join(liveProj, "pkgsrc", "exe"); demoExe.SrcDir != wantDir || demoExe.RelSrcDir != "pkgsrc/exe" {
+			t.Fatalf("DemoExe srcDir = (%q, %q), want (%q, pkgsrc/exe)", demoExe.SrcDir, demoExe.RelSrcDir, wantDir)
+		}
+		if !reflect.DeepEqual(demoExe.Roots, []string{"ExeMain"}) {
+			t.Fatalf("DemoExe Roots = %#v, want [ExeMain]", demoExe.Roots)
+		}
+		wantExeWeakOpts := []LeanOption{{Name: "weak.linter.exe", Value: true}}
+		if !reflect.DeepEqual(demoExe.WeakArgOpts, wantExeWeakOpts) {
+			t.Fatalf("DemoExe WeakArgOpts = %#v, want %#v", demoExe.WeakArgOpts, wantExeWeakOpts)
 		}
 		if _, statErr := os.Stat(filepath.Join(liveProj, ".lake")); !os.IsNotExist(statErr) {
 			t.Fatalf("lakefile eval must not create .lake in project root, statErr=%v", statErr)
@@ -364,8 +448,8 @@ lean_lib LibOverride where
 		if err != nil {
 			t.Fatalf("cached live eval Load failed: %v", err)
 		}
-		if acquired != 1 || len(cfgCached.Libs) != 2 || cfgCached.PkgBuildType != "debug" {
-			t.Fatalf("unexpected cached eval result: acquired=%d cfg=%+v", acquired, cfgCached)
+		if acquired != 1 || !reflect.DeepEqual(cfgCached, cfg) {
+			t.Fatalf("unexpected cached eval result: acquired=%d got=%+v want=%+v", acquired, cfgCached, cfg)
 		}
 	})
 }
