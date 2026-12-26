@@ -22,8 +22,14 @@ import (
 
 const (
 	oleanMagicPrefix            = "olean"
-	oleanV2HeaderSize           = 96 // 5 magic + 1 ver + 1 flags + 33 lean ver + 40 git hash + 8 baseAddr + 8 rootPtr
+	oleanFixedHeaderSize        = 88                                             // 5 magic + 1 ver + 1 flags + 33 lean ver + 40 git hash + 8 baseAddr
+	oleanV2HeaderSize           = oleanFixedHeaderSize + 8                       // 96: fixed header + rootPtr
+	oleanV4DataOffset           = oleanFixedHeaderSize + 8                       // 96: fixed header + data_size
+	oleanV4ObjectsOffset        = oleanV4DataOffset + 8                          // 104: data offset + rootPtr
+	oleanV4EmptyTrailerSize     = 8                                              // 4 num_closure_offsets + 4 num_libs (both 0)
+	oleanV4MinFileSize          = oleanV4ObjectsOffset + oleanV4EmptyTrailerSize // 112
 	oleanVersion2               = 2
+	oleanVersion4               = 4
 	oleanTagArray               = 246
 	oleanTagString              = 249
 	oleanMaxImports             = 65536
@@ -67,7 +73,9 @@ func putOleanImportsCache(stamp fsutil.StrictFileStamp, entry oleanImportsCacheE
 }
 
 // OleanImportsCache provides optional persistent memoization for decoded
-// Lean 4 `.olean` v2 import headers keyed by (clean path, StrictFileStamp).
+// Lean 4 `.olean` (v2/v4) import headers keyed by (clean path, StrictFileStamp).
+// The boolean field/parameter reports whether binary `.olean` imports were
+// decoded (true) versus a non-`.olean` file such as a synthetic stub (false).
 type OleanImportsCache interface {
 	LookupOleanImports(path string, stamp fsutil.StrictFileStamp) (imports []string, isV2 bool, hit bool)
 	StoreOleanImports(path string, stamp fsutil.StrictFileStamp, imports []string, isV2 bool)
@@ -119,16 +127,17 @@ var (
 	errUnsupportedOlean = errors.New("unsupported or corrupt olean header")
 )
 
-// readOleanImports reads direct module imports from a Lean 4 `.olean` (v2) file
-// using bounded random-access reads (without loading the full file into memory).
+// readOleanImports reads direct module imports from a Lean 4 `.olean` (v2 or
+// empty-trailer v4) file using bounded random-access reads (without loading the
+// full file into memory).
 //
 // Return values:
-//   - (imports, true, nil): file is a valid Lean 4 `.olean` v2 and imports were decoded.
+//   - (imports, true, nil): file is a valid supported Lean 4 `.olean` and imports were decoded.
 //   - (nil, false, nil): file does not carry the `olean` magic header (e.g. a synthetic stub).
 //   - (nil, false, err): file starts with `olean` magic but cannot be decoded safely, or I/O failed.
 func readOleanImports(path string) ([]string, bool, error) {
-	imps, isV2, _, err := readOleanImportsWithStat(path)
-	return imps, isV2, err
+	imps, isOlean, _, err := readOleanImportsWithStat(path)
+	return imps, isOlean, err
 }
 
 func readOleanImportsWithStat(path string) ([]string, bool, os.FileInfo, error) {
@@ -154,7 +163,7 @@ func readOleanImportsWithStat(path string) ([]string, bool, os.FileInfo, error) 
 		return nil, false, nil, readErr
 	}
 	if n < len(oleanMagicPrefix) {
-		if readErr == nil {
+		if readErr == nil || errors.Is(readErr, io.EOF) {
 			readErr = io.ErrUnexpectedEOF
 		}
 		return nil, false, nil, readErr
@@ -163,28 +172,84 @@ func readOleanImportsWithStat(path string) ([]string, bool, os.FileInfo, error) 
 		postSt, _ := f.Stat()
 		return nil, false, postSt, nil
 	}
-	if fileSize < oleanV2HeaderSize {
+	if fileSize < int64(len(oleanMagicPrefix)+1) {
 		return nil, false, nil, fmt.Errorf("%w: %s too short (%d bytes)", errUnsupportedOlean, path, fileSize)
 	}
-	if n < oleanV2HeaderSize {
-		if readErr == nil {
+	if n < len(oleanMagicPrefix)+1 {
+		if readErr == nil || errors.Is(readErr, io.EOF) {
 			readErr = io.ErrUnexpectedEOF
 		}
 		return nil, false, nil, readErr
 	}
-	if page0[5] != oleanVersion2 {
-		return nil, false, nil, fmt.Errorf("%w: %s has version %d (expected %d)", errUnsupportedOlean, path, page0[5], oleanVersion2)
+
+	var (
+		baseAddr     uint64
+		rootPtr      uint64
+		dataStart    uint64
+		dataEnd      uint64
+		hasV4Trailer bool
+	)
+	switch page0[5] {
+	case oleanVersion2:
+		if fileSize < oleanV2HeaderSize {
+			return nil, false, nil, fmt.Errorf("%w: %s too short (%d bytes)", errUnsupportedOlean, path, fileSize)
+		}
+		if n < oleanV2HeaderSize {
+			if readErr == nil || errors.Is(readErr, io.EOF) {
+				readErr = io.ErrUnexpectedEOF
+			}
+			return nil, false, nil, readErr
+		}
+		baseAddr = binary.LittleEndian.Uint64(page0[80:88])
+		rootPtr = binary.LittleEndian.Uint64(page0[88:96])
+		dataStart = oleanV2HeaderSize
+		dataEnd = uint64(fileSize)
+
+	case oleanVersion4:
+		if fileSize < oleanV4MinFileSize {
+			return nil, false, nil, fmt.Errorf("%w: %s too short for v4 (%d bytes)", errUnsupportedOlean, path, fileSize)
+		}
+		if n < oleanV4MinFileSize {
+			if readErr == nil || errors.Is(readErr, io.EOF) {
+				readErr = io.ErrUnexpectedEOF
+			}
+			return nil, false, nil, readErr
+		}
+		baseAddr = binary.LittleEndian.Uint64(page0[80:88])
+		dataSize := binary.LittleEndian.Uint64(page0[88:96])
+		expectedDataSize := uint64(fileSize) - oleanV4DataOffset - oleanV4EmptyTrailerSize
+		if dataSize != expectedDataSize {
+			return nil, false, nil, fmt.Errorf("%w: %s v4 data_size %d does not match empty-trailer layout (expected %d)", errUnsupportedOlean, path, dataSize, expectedDataSize)
+		}
+		rootPtr = binary.LittleEndian.Uint64(page0[96:104])
+		dataStart = oleanV4ObjectsOffset
+		dataEnd = oleanV4DataOffset + dataSize
+		hasV4Trailer = true
+
+	default:
+		return nil, false, nil, fmt.Errorf("%w: %s has version %d (expected %d or %d)", errUnsupportedOlean, path, page0[5], oleanVersion2, oleanVersion4)
 	}
-	baseAddr := binary.LittleEndian.Uint64(page0[80:88])
-	rootPtr := binary.LittleEndian.Uint64(page0[88:96])
 
 	r := oleanRegionReader{
-		ra:       f,
-		baseAddr: baseAddr,
-		fileSize: uint64(fileSize),
-		clock:    1,
+		ra:        f,
+		baseAddr:  baseAddr,
+		fileSize:  uint64(fileSize),
+		dataStart: dataStart,
+		dataEnd:   dataEnd,
+		clock:     1,
 	}
 	r.pages[0] = oleanPage{off: 0, data: page0[:n], used: 1}
+	if hasV4Trailer {
+		var trailer [oleanV4EmptyTrailerSize]byte
+		if err := r.readAtOffset(int64(dataEnd), trailer[:]); err != nil {
+			return nil, false, nil, err
+		}
+		numClosures := binary.LittleEndian.Uint32(trailer[0:4])
+		numLibs := binary.LittleEndian.Uint32(trailer[4:8])
+		if numClosures != 0 || numLibs != 0 {
+			return nil, false, nil, fmt.Errorf("%w: %s has unsupported v4 trailer (closures=%d libs=%d)", errUnsupportedOlean, path, numClosures, numLibs)
+		}
+	}
 	imports, err := r.decodeModuleImports(rootPtr)
 	if err != nil {
 		return nil, false, nil, fmt.Errorf("%w: %s: %v", errUnsupportedOlean, path, err)
@@ -205,12 +270,14 @@ type oleanNameEntry struct {
 }
 
 type oleanRegionReader struct {
-	ra       io.ReaderAt
-	baseAddr uint64
-	fileSize uint64
-	pages    [oleanMaxPages]oleanPage
-	clock    uint64
-	nameMemo map[uint64]oleanNameEntry
+	ra        io.ReaderAt
+	baseAddr  uint64
+	fileSize  uint64
+	dataStart uint64
+	dataEnd   uint64
+	pages     [oleanMaxPages]oleanPage
+	clock     uint64
+	nameMemo  map[uint64]oleanNameEntry
 }
 
 func (r *oleanRegionReader) ptrOffset(ptr uint64, need uint64) (int64, error) {
@@ -221,8 +288,12 @@ func (r *oleanRegionReader) ptrOffset(ptr uint64, need uint64) (int64, error) {
 		return 0, fmt.Errorf("pointer 0x%x below base 0x%x", ptr, r.baseAddr)
 	}
 	off := ptr - r.baseAddr
-	if off > r.fileSize || need > r.fileSize-off {
-		return 0, fmt.Errorf("pointer offset %d (+%d) out of range (size %d)", off, need, r.fileSize)
+	dataEnd := r.dataEnd
+	if dataEnd == 0 {
+		dataEnd = r.fileSize
+	}
+	if off < r.dataStart || off >= dataEnd || need > dataEnd-off {
+		return 0, fmt.Errorf("pointer offset %d (+%d) out of range [%d, %d)", off, need, r.dataStart, dataEnd)
 	}
 	return int64(off), nil
 }

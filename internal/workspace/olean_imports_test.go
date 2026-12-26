@@ -21,6 +21,78 @@ import (
 	"github.com/orbitingflea/lean-fast/internal/toolchain"
 )
 
+func installedToolchainLibDirByOleanVersion(t *testing.T, wantVer uint8) (string, string) {
+	t.Helper()
+	elanHome := os.Getenv("ELAN_HOME")
+	if elanHome == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			elanHome = filepath.Join(home, ".elan")
+		}
+	}
+	if elanHome == "" {
+		return "", ""
+	}
+	tcRoot := filepath.Join(elanHome, "toolchains")
+	ents, err := os.ReadDir(tcRoot)
+	if err != nil {
+		return "", ""
+	}
+	for _, ent := range ents {
+		if !ent.IsDir() {
+			continue
+		}
+		lib := filepath.Join(tcRoot, ent.Name(), "lib", "lean")
+		initPath := filepath.Join(lib, "Init.olean")
+		f, err := os.Open(initPath)
+		if err != nil {
+			continue
+		}
+		var hdr [6]byte
+		n, _ := io.ReadFull(f, hdr[:])
+		_ = f.Close()
+		if n == 6 && string(hdr[:5]) == oleanMagicPrefix && hdr[5] == wantVer {
+			return ent.Name(), lib
+		}
+	}
+	return "", ""
+}
+
+func assertRealToolchainOleanImports(t *testing.T, libDir string, wantVer uint8) {
+	t.Helper()
+	initPath := filepath.Join(libDir, "Init.olean")
+	raw, err := os.ReadFile(initPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", initPath, err)
+	}
+	if len(raw) < 6 || string(raw[:5]) != oleanMagicPrefix || raw[5] != wantVer {
+		t.Fatalf("%s version = %v, want %d", initPath, raw[:min(len(raw), 6)], wantVer)
+	}
+
+	imps, ok, err := readOleanImports(initPath)
+	if err != nil || !ok {
+		t.Fatalf("readOleanImports(%s) = (%v, %v, %v)", initPath, imps, ok, err)
+	}
+	if !slices.Contains(imps, "Init.Prelude") || !slices.Contains(imps, "Init.Core") {
+		t.Fatalf("Init.olean imports missing Init.Prelude/Init.Core: %v", imps)
+	}
+
+	coreImps, ok, err := readOleanImports(filepath.Join(libDir, "Init", "Core.olean"))
+	if err != nil || !ok {
+		t.Fatalf("readOleanImports(Init/Core.olean) = (%v, %v, %v)", coreImps, ok, err)
+	}
+	if len(coreImps) == 0 {
+		t.Fatalf("expected non-empty Init.Core imports")
+	}
+
+	preImps, ok, err := readOleanImports(filepath.Join(libDir, "Init", "Prelude.olean"))
+	if err != nil || !ok {
+		t.Fatalf("readOleanImports(Init/Prelude.olean) = (%v, %v, %v)", preImps, ok, err)
+	}
+	if len(preImps) != 0 {
+		t.Fatalf("Init.Prelude should have 0 imports, got %v", preImps)
+	}
+}
+
 func TestReadOleanImportsRealToolchainAndErrors(t *testing.T) {
 	libDir := installedTestSysrootLibDir(t)
 
@@ -47,6 +119,53 @@ func TestReadOleanImportsRealToolchainAndErrors(t *testing.T) {
 		}
 		if len(preImps) != 0 {
 			t.Fatalf("Init.Prelude should have 0 imports, got %v", preImps)
+		}
+	})
+
+	t.Run("real_v2_toolchain_explicit", func(t *testing.T) {
+		tcName, v2LibDir := installedToolchainLibDirByOleanVersion(t, oleanVersion2)
+		if v2LibDir == "" {
+			t.Skip("no installed Lean toolchain emitting .olean v2")
+		}
+		t.Logf("testing real .olean v2 toolchain %s", tcName)
+		assertRealToolchainOleanImports(t, v2LibDir, oleanVersion2)
+	})
+
+	t.Run("real_v4_toolchain_explicit", func(t *testing.T) {
+		tcName, v4LibDir := installedToolchainLibDirByOleanVersion(t, oleanVersion4)
+		if v4LibDir == "" {
+			t.Skip("no installed Lean toolchain emitting .olean v4")
+		}
+		t.Logf("testing real .olean v4 toolchain %s", tcName)
+		assertRealToolchainOleanImports(t, v4LibDir, oleanVersion4)
+		if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+			initPath := filepath.Join(v4LibDir, "Init.olean")
+			st, err := os.Stat(initPath)
+			if err != nil {
+				t.Fatalf("stat %s: %v", initPath, err)
+			}
+			stamp, ok := fsutil.StrictStampFromStat(st)
+			if !ok {
+				t.Fatal("expected StrictStampFromStat on real v4 Init.olean")
+			}
+			oleanImportsMu.Lock()
+			prevMap := oleanImportsCache
+			oleanImportsCache = make(map[fsutil.StrictFileStamp]oleanImportsCacheEntry, 1024)
+			oleanImportsMu.Unlock()
+			t.Cleanup(func() {
+				oleanImportsMu.Lock()
+				oleanImportsCache = prevMap
+				oleanImportsMu.Unlock()
+			})
+			mock := newMockExternalStampCache()
+			imps, isDecoded, err := readOleanImportsWithCache(initPath, st, mock, false)
+			if err != nil || !isDecoded || !slices.Contains(imps, "Init.Prelude") {
+				t.Fatalf("readOleanImportsWithCache(v4 Init.olean) = (%v, %v, %v)", imps, isDecoded, err)
+			}
+			cachedImps, cachedDecoded, hit := mock.LookupOleanImports(initPath, stamp)
+			if !hit || !cachedDecoded || !slices.Equal(cachedImps, imps) {
+				t.Fatalf("cached v4 Init.olean = (%v, decoded=%v, hit=%v)", cachedImps, cachedDecoded, hit)
+			}
 		}
 	})
 
@@ -577,6 +696,7 @@ func TestPersistentOleanImportsCacheWaveBatchAndBypass(t *testing.T) {
 }
 
 type testOleanBuilder struct {
+	version  uint8
 	baseAddr uint64
 	buf      []byte
 	strings  map[string]uint64
@@ -585,6 +705,7 @@ type testOleanBuilder struct {
 
 func newTestOleanBuilder(baseAddr uint64) *testOleanBuilder {
 	b := &testOleanBuilder{
+		version:  oleanVersion2,
 		baseAddr: baseAddr,
 		buf:      make([]byte, oleanV2HeaderSize),
 		strings:  make(map[string]uint64),
@@ -592,6 +713,20 @@ func newTestOleanBuilder(baseAddr uint64) *testOleanBuilder {
 	}
 	copy(b.buf[0:5], oleanMagicPrefix)
 	b.buf[5] = oleanVersion2
+	binary.LittleEndian.PutUint64(b.buf[80:88], baseAddr)
+	return b
+}
+
+func newTestOleanV4Builder(baseAddr uint64) *testOleanBuilder {
+	b := &testOleanBuilder{
+		version:  oleanVersion4,
+		baseAddr: baseAddr,
+		buf:      make([]byte, oleanV4ObjectsOffset),
+		strings:  make(map[string]uint64),
+		names:    make(map[string]uint64),
+	}
+	copy(b.buf[0:5], oleanMagicPrefix)
+	b.buf[5] = oleanVersion4
 	binary.LittleEndian.PutUint64(b.buf[80:88], baseAddr)
 	return b
 }
@@ -700,6 +835,14 @@ func (b *testOleanBuilder) finishWithImports(impPtrs []uint64, padMiddle int) []
 	mod[7] = 0
 	binary.LittleEndian.PutUint64(mod[8:16], arrPtr)
 	b.buf = append(b.buf, mod[:]...)
+	if b.version == oleanVersion4 {
+		dataSize := uint64(len(b.buf) - oleanV4DataOffset)
+		binary.LittleEndian.PutUint64(b.buf[88:96], dataSize)
+		binary.LittleEndian.PutUint64(b.buf[96:104], rootPtr)
+		var emptyTrailer [oleanV4EmptyTrailerSize]byte
+		b.buf = append(b.buf, emptyTrailer[:]...)
+		return b.buf
+	}
 	binary.LittleEndian.PutUint64(b.buf[88:96], rootPtr)
 	return b.buf
 }
@@ -1018,6 +1161,484 @@ func TestOleanRegionReaderShrunkAndErrorHandling(t *testing.T) {
 			if err != nil || ok || len(imps) != 0 || st == nil {
 				t.Fatalf("%s: got (%v, %v, %v, %v), want (nil, false, non-nil, nil)", name, imps, ok, st, err)
 			}
+		}
+	})
+}
+
+func TestReadOleanImportsV4LayoutAndGuardrails(t *testing.T) {
+	makeValidV4 := func(padMiddle int) []byte {
+		b := newTestOleanV4Builder(0x30000000)
+		shared := b.addName([]string{"Mathlib", "Algebra"})
+		impPtrs := []uint64{
+			b.addImport(b.addNameStr(shared, "Basic")),
+			b.addImport(b.addNameStr(shared, "Defs")),
+			b.addImport(b.addNameNum(shared, 42)),
+			b.addImport(b.addName([]string{"Foo.Bar", "Baz Qux"})),
+			b.addImport(1), // Name.anonymous skipped
+		}
+		return b.finishWithImports(impPtrs, padMiddle)
+	}
+
+	wantImports := []string{
+		"Mathlib.Algebra.Basic",
+		"Mathlib.Algebra.Defs",
+		"Mathlib.Algebra.42",
+		"«Foo.Bar».«Baz Qux»",
+	}
+
+	t.Run("valid_v4_small_large_and_page_straddling_trailer", func(t *testing.T) {
+		dir := t.TempDir()
+		for _, tc := range []struct {
+			name string
+			pad  int
+		}{
+			{"small", 0},
+			{"straddle_page_boundary", oleanPageSize - 512},
+			{"large_4MiB", 4 * 1024 * 1024},
+		} {
+			data := makeValidV4(tc.pad)
+			p := filepath.Join(dir, tc.name+".olean")
+			if err := os.WriteFile(p, data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			imps, ok, postSt, err := readOleanImportsWithStat(p)
+			if err != nil || !ok || postSt == nil {
+				t.Fatalf("%s: readOleanImportsWithStat = (%v, %v, %v, %v)", tc.name, imps, ok, postSt, err)
+			}
+			if !slices.Equal(imps, wantImports) {
+				t.Fatalf("%s: got %q, want %q", tc.name, imps, wantImports)
+			}
+		}
+
+		// Verify a file whose 8-byte v4 trailer straddles the 32 KiB page boundary.
+		b := newTestOleanV4Builder(0x30000000)
+		imp := b.addImport(b.addName([]string{"Init", "Core"}))
+		// Place ModuleData so compacted data ends at oleanPageSize-4; trailer spans [32764:32772).
+		arrPtr := b.baseAddr + uint64(len(b.buf))
+		var arrHdr [24]byte
+		arrHdr[7] = oleanTagArray
+		binary.LittleEndian.PutUint64(arrHdr[8:16], 1)
+		binary.LittleEndian.PutUint64(arrHdr[16:24], 1)
+		b.buf = append(b.buf, arrHdr[:]...)
+		var u [8]byte
+		binary.LittleEndian.PutUint64(u[:], imp)
+		b.buf = append(b.buf, u[:]...)
+		b.padTo(oleanPageSize - 4 - 16)
+		rootPtr := b.baseAddr + uint64(len(b.buf))
+		var mod [16]byte
+		mod[6] = 1
+		mod[7] = 0
+		binary.LittleEndian.PutUint64(mod[8:16], arrPtr)
+		b.buf = append(b.buf, mod[:]...)
+		binary.LittleEndian.PutUint64(b.buf[88:96], uint64(len(b.buf)-oleanV4DataOffset))
+		binary.LittleEndian.PutUint64(b.buf[96:104], rootPtr)
+		b.buf = append(b.buf, make([]byte, oleanV4EmptyTrailerSize)...)
+		if len(b.buf) != oleanPageSize+4 {
+			t.Fatalf("test setup: len=%d, want %d", len(b.buf), oleanPageSize+4)
+		}
+		sp := filepath.Join(dir, "trailer_straddle.olean")
+		if err := os.WriteFile(sp, b.buf, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		imps, ok, err := readOleanImports(sp)
+		if err != nil || !ok || !slices.Equal(imps, []string{"Init.Core"}) {
+			t.Fatalf("trailer_straddle: got (%v, %v, %v), want ([Init.Core], true, nil)", imps, ok, err)
+		}
+
+		// Verify 4 MiB padded v4 uses 2 ReadAt calls when reading trailer + rootPtr via reader.
+		large := makeValidV4(4 * 1024 * 1024)
+		baseAddr := binary.LittleEndian.Uint64(large[80:88])
+		dataSize := binary.LittleEndian.Uint64(large[88:96])
+		rootPtr = binary.LittleEndian.Uint64(large[96:104])
+		cnt := &countingReaderAt{ra: bytes.NewReader(large)}
+		r := oleanRegionReader{
+			ra:        cnt,
+			baseAddr:  baseAddr,
+			fileSize:  uint64(len(large)),
+			dataStart: oleanV4ObjectsOffset,
+			dataEnd:   oleanV4DataOffset + dataSize,
+		}
+		var trailer [oleanV4EmptyTrailerSize]byte
+		if err := r.readAtOffset(int64(r.dataEnd), trailer[:]); err != nil {
+			t.Fatalf("read trailer: %v", err)
+		}
+		got, err := r.decodeModuleImports(rootPtr)
+		if err != nil || !slices.Equal(got, wantImports) {
+			t.Fatalf("decodeModuleImports = (%v, %v)", got, err)
+		}
+		if cnt.calls != 2 {
+			t.Fatalf("expected 2 page ReadAt calls for 4 MiB padded v4 olean, got %d", cnt.calls)
+		}
+	})
+
+	t.Run("truncated_v4_rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		valid := makeValidV4(0)
+		for _, cut := range []int{5, 6, 87, 88, 95, 96, 103, 104, 111, 112, len(valid) - 9, len(valid) - 8, len(valid) - 1} {
+			p := filepath.Join(dir, fmt.Sprintf("trunc_%d.olean", cut))
+			if err := os.WriteFile(p, valid[:cut], 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok, err := readOleanImports(p); err == nil || ok || !errors.Is(err, errUnsupportedOlean) {
+				t.Fatalf("cut=%d: got (ok=%v, err=%v), want errUnsupportedOlean", cut, ok, err)
+			}
+		}
+
+		// Exactly 112 bytes with matching data_size=8 and zero trailer still has empty object region.
+		minBuf := make([]byte, oleanV4MinFileSize)
+		copy(minBuf[0:5], oleanMagicPrefix)
+		minBuf[5] = oleanVersion4
+		binary.LittleEndian.PutUint64(minBuf[80:88], 0x30000000)
+		binary.LittleEndian.PutUint64(minBuf[88:96], 8)
+		binary.LittleEndian.PutUint64(minBuf[96:104], 0x30000000+oleanV4ObjectsOffset)
+		minPath := filepath.Join(dir, "min112.olean")
+		if err := os.WriteFile(minPath, minBuf, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, err := readOleanImports(minPath); err == nil || ok || !errors.Is(err, errUnsupportedOlean) {
+			t.Fatalf("min112: got (ok=%v, err=%v), want errUnsupportedOlean", ok, err)
+		}
+	})
+
+	t.Run("data_size_overflow_and_mismatch_rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		valid := makeValidV4(0)
+		expectedDataSize := uint64(len(valid)) - oleanV4DataOffset - oleanV4EmptyTrailerSize
+		badSizes := []uint64{
+			0,
+			4,
+			expectedDataSize - 8,
+			expectedDataSize + 8,
+			^uint64(0),
+			^uint64(0) - oleanV4DataOffset + 1,
+			^uint64(0) - oleanV4ObjectsOffset + 1,
+		}
+		for i, bad := range badSizes {
+			buf := slices.Clone(valid)
+			binary.LittleEndian.PutUint64(buf[88:96], bad)
+			p := filepath.Join(dir, fmt.Sprintf("badsz_%d.olean", i))
+			if err := os.WriteFile(p, buf, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok, err := readOleanImports(p); err == nil || ok || !errors.Is(err, errUnsupportedOlean) {
+				t.Fatalf("data_size=%d: got (ok=%v, err=%v), want errUnsupportedOlean", bad, ok, err)
+			}
+		}
+	})
+
+	t.Run("malformed_nonzero_v4_trailer_rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		for _, sizeCase := range []struct {
+			name string
+			pad  int
+		}{
+			{"small", 0},
+			{"large_past_page0", oleanPageSize + 4096},
+		} {
+			valid := makeValidV4(sizeCase.pad)
+			trailerOff := len(valid) - oleanV4EmptyTrailerSize
+			for _, tc := range []struct {
+				name     string
+				closures uint32
+				libs     uint32
+			}{
+				{"nonzero_closures", 1, 0},
+				{"nonzero_libs", 0, 1},
+				{"both_nonzero", 2, 3},
+			} {
+				buf := slices.Clone(valid)
+				binary.LittleEndian.PutUint32(buf[trailerOff:trailerOff+4], tc.closures)
+				binary.LittleEndian.PutUint32(buf[trailerOff+4:trailerOff+8], tc.libs)
+				p := filepath.Join(dir, sizeCase.name+"_"+tc.name+".olean")
+				if err := os.WriteFile(p, buf, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if _, ok, err := readOleanImports(p); err == nil || ok || !errors.Is(err, errUnsupportedOlean) {
+					t.Fatalf("%s/%s: got (ok=%v, err=%v), want errUnsupportedOlean", sizeCase.name, tc.name, ok, err)
+				}
+			}
+		}
+	})
+
+	t.Run("pointers_bounded_to_compacted_data_region", func(t *testing.T) {
+		dir := t.TempDir()
+		validV4 := makeValidV4(0)
+		baseV4 := binary.LittleEndian.Uint64(validV4[80:88])
+		dataEndV4 := uint64(len(validV4) - oleanV4EmptyTrailerSize)
+
+		for _, tc := range []struct {
+			name string
+			ptr  uint64
+		}{
+			{"root_in_header_0", baseV4},
+			{"root_in_base_addr", baseV4 + 80},
+			{"root_in_data_size", baseV4 + 88},
+			{"root_in_root_slot", baseV4 + 96},
+			{"root_straddling_trailer", baseV4 + dataEndV4 - 8},
+			{"root_inside_trailer", baseV4 + dataEndV4},
+		} {
+			buf := slices.Clone(validV4)
+			binary.LittleEndian.PutUint64(buf[96:104], tc.ptr)
+			p := filepath.Join(dir, "v4_"+tc.name+".olean")
+			if err := os.WriteFile(p, buf, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok, err := readOleanImports(p); err == nil || ok || !errors.Is(err, errUnsupportedOlean) {
+				t.Fatalf("v4 %s: got (ok=%v, err=%v), want errUnsupportedOlean", tc.name, ok, err)
+			}
+		}
+
+		// arrPtr pointing into header or trailer must also be rejected.
+		rootOffV4 := binary.LittleEndian.Uint64(validV4[96:104]) - baseV4
+		for _, tc := range []struct {
+			name string
+			ptr  uint64
+		}{
+			{"arr_in_root_slot", baseV4 + 96},
+			{"arr_in_trailer", baseV4 + dataEndV4},
+		} {
+			buf := slices.Clone(validV4)
+			binary.LittleEndian.PutUint64(buf[rootOffV4+8:rootOffV4+16], tc.ptr)
+			p := filepath.Join(dir, "v4_"+tc.name+".olean")
+			if err := os.WriteFile(p, buf, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok, err := readOleanImports(p); err == nil || ok || !errors.Is(err, errUnsupportedOlean) {
+				t.Fatalf("v4 %s: got (ok=%v, err=%v), want errUnsupportedOlean", tc.name, ok, err)
+			}
+		}
+
+		// Craft a v4 file whose string payload spills into the 8-byte trailer.
+		b2 := newTestOleanV4Builder(0x30000000)
+		var nameObj [24]byte
+		nameObj[6] = 2
+		nameObj[7] = 1
+		binary.LittleEndian.PutUint64(nameObj[8:16], 1)
+		nameOff2 := len(b2.buf)
+		namePtr2 := b2.baseAddr + uint64(nameOff2)
+		b2.buf = append(b2.buf, nameObj[:]...)
+		impPtr2 := b2.addImport(namePtr2)
+		arrPtr2 := b2.baseAddr + uint64(len(b2.buf))
+		var ah [24]byte
+		ah[7] = oleanTagArray
+		binary.LittleEndian.PutUint64(ah[8:16], 1)
+		binary.LittleEndian.PutUint64(ah[16:24], 1)
+		b2.buf = append(b2.buf, ah[:]...)
+		var u [8]byte
+		binary.LittleEndian.PutUint64(u[:], impPtr2)
+		b2.buf = append(b2.buf, u[:]...)
+		rootPtr2 := b2.baseAddr + uint64(len(b2.buf))
+		var mod [16]byte
+		mod[6] = 1
+		mod[7] = 0
+		binary.LittleEndian.PutUint64(mod[8:16], arrPtr2)
+		b2.buf = append(b2.buf, mod[:]...)
+		strPtr2 := b2.baseAddr + uint64(len(b2.buf))
+		binary.LittleEndian.PutUint64(b2.buf[nameOff2+16:nameOff2+24], strPtr2)
+		var strHdr [32]byte
+		strHdr[7] = oleanTagString
+		binary.LittleEndian.PutUint64(strHdr[8:16], 10) // 9 payload bytes + NUL
+		binary.LittleEndian.PutUint64(strHdr[16:24], 10)
+		binary.LittleEndian.PutUint64(strHdr[24:32], 9)
+		b2.buf = append(b2.buf, strHdr[:]...)
+		b2.buf = append(b2.buf, "abcd"...) // only 4 bytes inside compacted data; 5 spill into trailer
+		binary.LittleEndian.PutUint64(b2.buf[88:96], uint64(len(b2.buf)-oleanV4DataOffset))
+		binary.LittleEndian.PutUint64(b2.buf[96:104], rootPtr2)
+		b2.buf = append(b2.buf, make([]byte, oleanV4EmptyTrailerSize)...)
+		spillPath := filepath.Join(dir, "v4_str_spill.olean")
+		if err := os.WriteFile(spillPath, b2.buf, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, err := readOleanImports(spillPath); err == nil || ok || !errors.Is(err, errUnsupportedOlean) {
+			t.Fatalf("v4 string spill into trailer: got (ok=%v, err=%v), want errUnsupportedOlean", ok, err)
+		}
+
+		// Also verify v2 rejects pointers into its header/rootPtr region [0, 96).
+		bv2 := newTestOleanBuilder(0x10000000)
+		validV2 := bv2.finishWithImports([]uint64{bv2.addImport(bv2.addName([]string{"A"}))}, 0)
+		for _, off := range []uint64{0, 80, 88} {
+			buf := slices.Clone(validV2)
+			binary.LittleEndian.PutUint64(buf[88:96], 0x10000000+off)
+			p := filepath.Join(dir, fmt.Sprintf("v2_hdr_%d.olean", off))
+			if err := os.WriteFile(p, buf, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok, err := readOleanImports(p); err == nil || ok || !errors.Is(err, errUnsupportedOlean) {
+				t.Fatalf("v2 ptr off=%d: got (ok=%v, err=%v), want errUnsupportedOlean", off, ok, err)
+			}
+		}
+	})
+
+	t.Run("v4_cache_semantics_fallback_and_bypass", func(t *testing.T) {
+		if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+			t.Skip("StrictFileStamp requires linux or darwin")
+		}
+		tcID := mockTestToolchain(t)
+		ctx := context.Background()
+		proj := t.TempDir()
+		mustWriteFile(t, filepath.Join(proj, "lean-toolchain"), tcID+"\n")
+		tc, err := toolchain.Resolve(ctx, proj, toolchain.ResolveOptions{})
+		if err != nil {
+			t.Fatalf("toolchain.Resolve: %v", err)
+		}
+
+		pkgRoot := filepath.Join(t.TempDir(), "dep")
+		pkgLib := filepath.Join(pkgRoot, ".lake", "build", "lib", "lean")
+		if err := os.MkdirAll(pkgLib, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Valid v4 Foo -> Leaf (no sibling .lean files), plus unrelated Unrel.olean.
+		bLeaf := newTestOleanV4Builder(0x30000000)
+		leafData := bLeaf.finishWithImports(nil, 0)
+		bFoo := newTestOleanV4Builder(0x30000000)
+		fooData := bFoo.finishWithImports([]uint64{bFoo.addImport(bFoo.addName([]string{"Leaf"}))}, 0)
+
+		fooPath := filepath.Join(pkgLib, "Foo.olean")
+		leafPath := filepath.Join(pkgLib, "Leaf.olean")
+		unrelPath := filepath.Join(pkgLib, "Unrel.olean")
+		if err := os.WriteFile(fooPath, fooData, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(leafPath, leafData, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mustWriteFile(t, unrelPath, "unrelated-v1")
+
+		oleanImportsMu.Lock()
+		prevMap := oleanImportsCache
+		oleanImportsCache = make(map[fsutil.StrictFileStamp]oleanImportsCacheEntry, 1024)
+		oleanImportsMu.Unlock()
+		t.Cleanup(func() {
+			oleanImportsMu.Lock()
+			oleanImportsCache = prevMap
+			oleanImportsMu.Unlock()
+		})
+
+		pkgDirs := []ReadOnlySearchDir{ReadOnlySearchDir(pkgLib)}
+		mock := newMockExternalStampCache()
+
+		d1, err := ComputeModuleExternalEnvDigestWithCache(tc, pkgDirs, []string{"Foo"}, nil, mock, mock, false)
+		if err != nil {
+			t.Fatalf("v4 cold digest: %v", err)
+		}
+		if mock.oleanStores != 2 {
+			t.Fatalf("expected 2 cached v4 olean entries, got %d", mock.oleanStores)
+		}
+		fooSt, err := os.Stat(fooPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fooStamp, ok := fsutil.StrictStampFromStat(fooSt)
+		if !ok {
+			t.Fatal("expected StrictStampFromStat on Foo.olean")
+		}
+		cachedImps, isDecoded, hit := mock.LookupOleanImports(fooPath, fooStamp)
+		if !hit || !isDecoded || !slices.Equal(cachedImps, []string{"Leaf"}) {
+			t.Fatalf("persisted v4 entry = (%v, decoded=%v, hit=%v), want ([Leaf], true, true)", cachedImps, isDecoded, hit)
+		}
+
+		// Unrelated sibling change must NOT invalidate Foo (proves v4 decoded without fallbackFull).
+		mustWriteFile(t, unrelPath, "unrelated-v2-changed")
+		// Clear in-memory map to exercise persistent cache hit path.
+		oleanImportsMu.Lock()
+		oleanImportsCache = make(map[fsutil.StrictFileStamp]oleanImportsCacheEntry, 1024)
+		oleanImportsMu.Unlock()
+		decBefore := oleanHeaderDecodeCount.Load()
+		d2, err := ComputeModuleExternalEnvDigestWithCache(tc, pkgDirs, []string{"Foo"}, nil, mock, mock, false)
+		if err != nil {
+			t.Fatalf("v4 warm digest: %v", err)
+		}
+		if d2 != d1 {
+			t.Fatalf("unrelated module invalidated valid v4 digest: %s -> %s", d1.Hex(), d2.Hex())
+		}
+		if dec := oleanHeaderDecodeCount.Load() - decBefore; dec != 0 {
+			t.Fatalf("warm persistent v4 cache re-decoded %d headers, want 0", dec)
+		}
+
+		// Poison persistent + in-memory cache and verify noCache=true bypasses both.
+		mock.StoreOleanImports(fooPath, fooStamp, []string{"Poison"}, true)
+		oleanImportsMu.Lock()
+		oleanImportsCache[fooStamp] = oleanImportsCacheEntry{imports: []string{"Poison"}, isOleanV2: true}
+		oleanImportsMu.Unlock()
+		dBypass, err := ComputeModuleExternalEnvDigestWithCache(tc, pkgDirs, []string{"Foo"}, nil, mock, mock, true)
+		if err != nil {
+			t.Fatalf("v4 noCache digest: %v", err)
+		}
+		if dBypass != d1 {
+			t.Fatalf("v4 noCache digest %s != expected %s", dBypass.Hex(), d1.Hex())
+		}
+
+		// Corrupt v4 trailer without sibling .lean: must fail closed (fallbackFull) and NOT cache.
+		badData := slices.Clone(fooData)
+		binary.LittleEndian.PutUint32(badData[len(badData)-oleanV4EmptyTrailerSize:], 1)
+		badPath := filepath.Join(pkgLib, "BadV4.olean")
+		if err := os.WriteFile(badPath, badData, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mockBad := newMockExternalStampCache()
+		badD1, err := ComputeModuleExternalEnvDigestWithCache(tc, pkgDirs, []string{"BadV4"}, nil, mockBad, mockBad, false)
+		if err != nil {
+			t.Fatalf("bad v4 digest 1: %v", err)
+		}
+		if mockBad.oleanStores != 0 {
+			t.Fatalf("corrupt v4 must not be cached, got stores=%d", mockBad.oleanStores)
+		}
+		mustWriteFile(t, unrelPath, "unrelated-v3-triggers-fallback")
+		badD2, err := ComputeModuleExternalEnvDigestWithCache(tc, pkgDirs, []string{"BadV4"}, nil, mockBad, mockBad, false)
+		if err != nil {
+			t.Fatalf("bad v4 digest 2: %v", err)
+		}
+		if badD2 == badD1 {
+			t.Fatal("corrupt v4 without sibling .lean must fail closed to full-tree hash")
+		}
+
+		// Corrupt v4 trailer WITH sibling .lean: falls back to sibling .lean imports (no fallbackFull) and NOT cached.
+		mustWriteFile(t, filepath.Join(pkgRoot, "BadV4.lean"), "prelude\nimport Leaf\ndef bad : Nat := 1\n")
+		oleanImportsMu.Lock()
+		oleanImportsCache = make(map[fsutil.StrictFileStamp]oleanImportsCacheEntry, 1024)
+		oleanImportsMu.Unlock()
+		mockSib := newMockExternalStampCache()
+		sibD1, err := ComputeModuleExternalEnvDigestWithCache(tc, pkgDirs, []string{"BadV4"}, nil, mockSib, mockSib, false)
+		if err != nil {
+			t.Fatalf("bad v4 sibling digest 1: %v", err)
+		}
+		if mockSib.oleanStores != 1 { // only Leaf.olean cached, NOT BadV4.olean
+			t.Fatalf("expected only Leaf.olean cached (1), got %d", mockSib.oleanStores)
+		}
+		if _, exists := mockSib.oleans[filepath.Clean(badPath)]; exists {
+			t.Fatal("corrupt BadV4.olean must not be present in persistent cache")
+		}
+		mustWriteFile(t, unrelPath, "unrelated-v4-ignored-by-sibling")
+		sibD2, err := ComputeModuleExternalEnvDigestWithCache(tc, pkgDirs, []string{"BadV4"}, nil, mockSib, mockSib, false)
+		if err != nil {
+			t.Fatalf("bad v4 sibling digest 2: %v", err)
+		}
+		if sibD2 != sibD1 {
+			t.Fatal("corrupt v4 with sibling .lean should decode sibling imports without fallbackFull")
+		}
+
+		// TOCTOU race on a valid v4 .olean: stale pre-read FileInfo must NOT cache under old stamp.
+		raceV4Path := filepath.Join(t.TempDir(), "RaceV4.olean")
+		if err := os.WriteFile(raceV4Path, leafData, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fixed := time.Unix(1700000300, 456000)
+		_ = os.Chtimes(raceV4Path, fixed, fixed)
+		staleSt, err := os.Stat(raceV4Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(raceV4Path, fooData, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(raceV4Path, fixed, fixed)
+		raceCache := newMockExternalStampCache()
+		if imps, isDecoded, rErr := readOleanImportsWithCache(raceV4Path, staleSt, raceCache, false); rErr != nil || !isDecoded || !slices.Equal(imps, []string{"Leaf"}) {
+			t.Fatalf("readOleanImportsWithCache(raceV4) = (%v, %v, %v)", imps, isDecoded, rErr)
+		}
+		if raceCache.oleanStores != 0 {
+			t.Fatalf("TOCTOU v4 overwrite must NOT be cached, got stores=%d", raceCache.oleanStores)
 		}
 	})
 }
