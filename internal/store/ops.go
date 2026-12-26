@@ -488,6 +488,8 @@ func (s *Store) DeleteModule(ctx context.Context, key string) error {
 
 // RecordWorktree registers or updates a worktree directory tracked under
 // <cacheDir>/worktrees/<key>. absPath must be an absolute filesystem path.
+// When the row already matches cleanPath and last_used_unix was updated within
+// touchInterval, the write is skipped via a read-only pre-check.
 func (s *Store) RecordWorktree(ctx context.Context, key, absPath string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -506,7 +508,20 @@ func (s *Store) RecordWorktree(ctx context.Context, key, absPath string) error {
 	defer s.opMu.RUnlock()
 
 	nowUnix := s.now().Unix()
-	_, err := s.writeDB.ExecContext(ctx, `
+	var existingPath string
+	var lastUsed int64
+	err := s.readDB.QueryRowContext(ctx,
+		`SELECT worktree_path, last_used_unix FROM worktrees WHERE key = ?`, key,
+	).Scan(&existingPath, &lastUsed)
+	if err == nil {
+		if existingPath == cleanPath && !shouldTouch(nowUnix, lastUsed, s.touchInterval) {
+			return nil
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
+	_, err = s.writeDB.ExecContext(ctx, `
 		INSERT INTO worktrees (key, worktree_path, last_used_unix)
 		VALUES (?, ?, ?)
 		ON CONFLICT(key) DO UPDATE SET

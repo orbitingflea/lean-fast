@@ -2467,3 +2467,180 @@ func TestCollapseNestedPaths(t *testing.T) {
 		}
 	}
 }
+
+func worktreeRow(t *testing.T, s *Store, key string) (string, int64) {
+	t.Helper()
+	var path string
+	var lastUsed int64
+	if err := s.readDB.QueryRow(
+		`SELECT worktree_path, last_used_unix FROM worktrees WHERE key = ?`, key,
+	).Scan(&path, &lastUsed); err != nil {
+		t.Fatalf("worktreeRow(%q): %v", key, err)
+	}
+	return path, lastUsed
+}
+
+func TestRecordWorktreeThrottledPreCheck(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock(1_000_000)
+	dir := t.TempDir()
+
+	s, err := Open(dir, WithNow(clk.Now)) // default touchInterval = 1h
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	wt1 := filepath.Join(t.TempDir(), "wt1")
+	wt2 := filepath.Join(t.TempDir(), "wt2")
+
+	// Initial insert writes the row.
+	if err := s.RecordWorktree(ctx, "wt1", wt1); err != nil {
+		t.Fatalf("initial RecordWorktree: %v", err)
+	}
+	gotPath, lastUsed := worktreeRow(t, s, "wt1")
+	if gotPath != filepath.Clean(wt1) || lastUsed != 1_000_000 {
+		t.Fatalf("initial row = (%q, %d), want (%q, 1000000)", gotPath, lastUsed, filepath.Clean(wt1))
+	}
+
+	observer, err := sql.Open("sqlite", buildDSN(s.DBPath(), true, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = observer.Close() }()
+	verBefore := pragmaInt(t, observer, "data_version")
+
+	// Advance 3599s (< 1h): unchanged path (even uncleaned) MUST skip SQLite writes.
+	clk.Set(1_000_000 + 3599)
+	if err := s.RecordWorktree(ctx, "wt1", wt1+string(filepath.Separator)+"."); err != nil {
+		t.Fatalf("throttled RecordWorktree: %v", err)
+	}
+	gotPath, lastUsed = worktreeRow(t, s, "wt1")
+	if gotPath != filepath.Clean(wt1) || lastUsed != 1_000_000 {
+		t.Fatalf("expected throttled skip at +3599s, got (%q, %d)", gotPath, lastUsed)
+	}
+	if verAfter := pragmaInt(t, observer, "data_version"); verAfter != verBefore {
+		t.Fatalf("expected zero writes during throttled RecordWorktree: data_version %d -> %d", verBefore, verAfter)
+	}
+
+	// While another connection holds BEGIN IMMEDIATE (SQLite write lock),
+	// a throttled RecordWorktree must return immediately without blocking.
+	blockerDB, err := sql.Open("sqlite", buildDSN(s.DBPath(), false, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = blockerDB.Close() }()
+	blockerConn, err := blockerDB.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = blockerConn.Close() }()
+	if _, err := blockerConn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		t.Fatalf("BEGIN IMMEDIATE: %v", err)
+	}
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			_, _ = blockerConn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+
+	shortCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	if err := s.RecordWorktree(shortCtx, "wt1", wt1); err != nil {
+		t.Fatalf("throttled RecordWorktree blocked under BEGIN IMMEDIATE: %v", err)
+	}
+	if _, err := blockerConn.ExecContext(ctx, "ROLLBACK"); err != nil {
+		t.Fatalf("ROLLBACK: %v", err)
+	}
+	unlocked = true
+
+	// Path change within touchInterval writes immediately.
+	clk.Set(1_000_000 + 100)
+	if err := s.RecordWorktree(ctx, "wt1", wt2); err != nil {
+		t.Fatalf("path-change RecordWorktree: %v", err)
+	}
+	gotPath, lastUsed = worktreeRow(t, s, "wt1")
+	if gotPath != filepath.Clean(wt2) || lastUsed != 1_000_100 {
+		t.Fatalf("after path change = (%q, %d), want (%q, 1000100)", gotPath, lastUsed, filepath.Clean(wt2))
+	}
+
+	// Advancing by exact touchInterval (+3600s) updates last_used_unix.
+	clk.Set(1_000_100 + 3600)
+	if err := s.RecordWorktree(ctx, "wt1", wt2); err != nil {
+		t.Fatalf("post-interval RecordWorktree: %v", err)
+	}
+	gotPath, lastUsed = worktreeRow(t, s, "wt1")
+	if gotPath != filepath.Clean(wt2) || lastUsed != 1_003_700 {
+		t.Fatalf("at +3600s = (%q, %d), want (%q, 1003700)", gotPath, lastUsed, filepath.Clean(wt2))
+	}
+
+	// Backward clock skew with unchanged path skips without regressing last_used_unix.
+	verBefore = pragmaInt(t, observer, "data_version")
+	clk.Set(1_000_500)
+	if err := s.RecordWorktree(ctx, "wt1", wt2); err != nil {
+		t.Fatalf("backward-skew RecordWorktree: %v", err)
+	}
+	gotPath, lastUsed = worktreeRow(t, s, "wt1")
+	if gotPath != filepath.Clean(wt2) || lastUsed != 1_003_700 {
+		t.Fatalf("backward clock regressed row to (%q, %d)", gotPath, lastUsed)
+	}
+	if verAfter := pragmaInt(t, observer, "data_version"); verAfter != verBefore {
+		t.Fatalf("expected zero writes on backward clock skew: data_version %d -> %d", verBefore, verAfter)
+	}
+
+	// Read-only store still returns ErrReadOnly even when the existing row
+	// matches cleanPath and is within touchInterval.
+	ro, err := OpenReadOnly(ctx, dir, WithNow(clk.Now))
+	if err != nil {
+		t.Fatalf("OpenReadOnly: %v", err)
+	}
+	defer func() { _ = ro.Close() }()
+	if err := ro.RecordWorktree(ctx, "wt1", wt2); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("ro.RecordWorktree on unchanged row = %v, want ErrReadOnly", err)
+	}
+}
+
+func TestRecordWorktreeZeroTouchInterval(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock(2_000_000)
+
+	s, err := Open(t.TempDir(), WithNow(clk.Now), WithTouchInterval(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	wt := filepath.Join(t.TempDir(), "wt0")
+	if err := s.RecordWorktree(ctx, "wt0", wt); err != nil {
+		t.Fatalf("initial RecordWorktree: %v", err)
+	}
+	_, lastUsed := worktreeRow(t, s, "wt0")
+	if lastUsed != 2_000_000 {
+		t.Fatalf("initial last_used_unix = %d, want 2000000", lastUsed)
+	}
+
+	// Same-second call with unchanged path skips redundant write.
+	observer, err := sql.Open("sqlite", buildDSN(s.DBPath(), true, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = observer.Close() }()
+	verBefore := pragmaInt(t, observer, "data_version")
+	if err := s.RecordWorktree(ctx, "wt0", wt); err != nil {
+		t.Fatalf("same-second RecordWorktree: %v", err)
+	}
+	if verAfter := pragmaInt(t, observer, "data_version"); verAfter != verBefore {
+		t.Fatalf("expected zero writes for same-second unchanged row: data_version %d -> %d", verBefore, verAfter)
+	}
+
+	// Next second writes immediately when touchInterval is 0.
+	clk.Set(2_000_001)
+	if err := s.RecordWorktree(ctx, "wt0", wt); err != nil {
+		t.Fatalf("next-second RecordWorktree: %v", err)
+	}
+	_, lastUsed = worktreeRow(t, s, "wt0")
+	if lastUsed != 2_000_001 {
+		t.Fatalf("next-second last_used_unix = %d, want 2000001", lastUsed)
+	}
+}
