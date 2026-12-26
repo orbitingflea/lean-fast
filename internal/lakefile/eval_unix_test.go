@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -28,6 +29,24 @@ func waitPIDDead(t *testing.T, pid int, timeout time.Duration) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("grandchild pid %d still alive after %s", pid, timeout)
+}
+
+func TestWaitPIDDeadTreatsZombieAsDead(t *testing.T) {
+	cmd := exec.Command("/bin/sh", "-c", "exit 0")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	reaped := false
+	t.Cleanup(func() {
+		if !reaped {
+			_ = cmd.Wait()
+		}
+	})
+	waitPIDDead(t, cmd.Process.Pid, 500*time.Millisecond)
+	reaped = true
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("expected unreaped zombie child to reap cleanly: %v", err)
+	}
 }
 
 func TestEvalViaLeanProcessGroupTeardownAndPreReap(t *testing.T) {
