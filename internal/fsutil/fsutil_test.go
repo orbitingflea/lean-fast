@@ -761,3 +761,182 @@ func TestStrictHashFilesWithOptionsSerialVsParallelAndErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestCollectDirTreePathNormalizationSkipOrderAndSymlinks(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "tree")
+	files := []string{
+		"Init.olean",
+		filepath.Join("Init", "Core.olean"),
+		filepath.Join("Init", "Init.olean"),
+		"a-file.txt",
+		filepath.Join("a", "z.txt"),
+		filepath.Join("skipdir", "hidden.txt"),
+	}
+	for _, rel := range files {
+		full := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("data:"+rel), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Verify equivalent relative paths, callback order, fs.SkipDir, and sorted output
+	// across clean, trailing-separator, non-clean, and relative root spellings.
+	rootSpellings := []struct {
+		name  string
+		chdir string
+		root  string
+	}{
+		{"clean_abs", "", root},
+		{"trailing_sep", "", root + string(filepath.Separator)},
+		{"dotdot_abs", "", filepath.Join(root, "a", "..")},
+		{"dot_relative", root, "."},
+		{"dot_slash_sub", base, "." + string(filepath.Separator) + "tree"},
+	}
+
+	wantRels := []string{
+		"Init/Core.olean",
+		"Init/Init.olean",
+		"a-file.txt",
+		"a/z.txt",
+	}
+	wantOrder := []string{
+		".",
+		"Init",
+		"Init/Core.olean",
+		"Init/Init.olean",
+		"Init.olean",
+		"a",
+		"a/z.txt",
+		"a-file.txt",
+		"skipdir",
+	}
+
+	for _, tc := range rootSpellings {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.chdir != "" {
+				t.Chdir(tc.chdir)
+			}
+			var seen []string
+			entries, err := CollectDirTree(tc.root, func(rel string, d fs.DirEntry) (bool, error) {
+				seen = append(seen, rel)
+				if rel == "skipdir" && d.IsDir() {
+					return false, fs.SkipDir
+				}
+				return rel == "Init.olean", nil
+			})
+			if err != nil {
+				t.Fatalf("CollectDirTree(%q): %v", tc.root, err)
+			}
+			if len(seen) != len(wantOrder) {
+				t.Fatalf("callback order len=%d (%v), want %d (%v)", len(seen), seen, len(wantOrder), wantOrder)
+			}
+			for i := range wantOrder {
+				if seen[i] != wantOrder[i] {
+					t.Fatalf("callback[%d] = %q, want %q (all=%v)", i, seen[i], wantOrder[i], seen)
+				}
+			}
+			if len(entries) != len(wantRels) {
+				t.Fatalf("got %d entries, want %d", len(entries), len(wantRels))
+			}
+			for i, want := range wantRels {
+				if entries[i].Rel != want {
+					t.Fatalf("entries[%d].Rel = %q, want %q", i, entries[i].Rel, want)
+				}
+				refRel, err := filepath.Rel(tc.root, entries[i].Path)
+				if err != nil {
+					t.Fatalf("filepath.Rel(%q, %q): %v", tc.root, entries[i].Path, err)
+				}
+				if got, exp := entries[i].Rel, filepath.ToSlash(refRel); got != exp {
+					t.Fatalf("entries[%d].Rel = %q != filepath.ToSlash(filepath.Rel) %q", i, got, exp)
+				}
+			}
+		})
+	}
+
+	// Single-file root returns Rel == ".".
+	singleFile := filepath.Join(root, "a-file.txt")
+	singleEntries, err := CollectDirTree(singleFile, nil)
+	if err != nil {
+		t.Fatalf("CollectDirTree(singleFile): %v", err)
+	}
+	if len(singleEntries) != 1 || singleEntries[0].Rel != "." {
+		t.Fatalf("singleFile entries = %+v, want single entry with Rel \".\"", singleEntries)
+	}
+
+	// Custom skip error propagates.
+	sentinel := errors.New("stop walk")
+	if _, err := CollectDirTree(root, func(rel string, _ fs.DirEntry) (bool, error) {
+		if rel == "a-file.txt" {
+			return false, sentinel
+		}
+		return false, nil
+	}); !errors.Is(err, sentinel) {
+		t.Fatalf("expected sentinel error, got %v", err)
+	}
+
+	// Symlink handling: file symlink followed, directory cycle skipped without looping,
+	// dangling symlink fails loudly.
+	if runtime.GOOS != "windows" {
+		symRoot := t.TempDir()
+		targetFile := filepath.Join(t.TempDir(), "ext.txt")
+		if err := os.WriteFile(targetFile, []byte("hello"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(targetFile, filepath.Join(symRoot, "file-link.txt")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(symRoot, filepath.Join(symRoot, "dir-cycle")); err != nil {
+			t.Fatal(err)
+		}
+		got, err := CollectDirTree(symRoot, nil)
+		if err != nil {
+			t.Fatalf("CollectDirTree(symRoot): %v", err)
+		}
+		if len(got) != 1 || got[0].Rel != "file-link.txt" || got[0].Info.Size() != 5 {
+			t.Fatalf("symRoot entries = %+v, want only file-link.txt (size 5)", got)
+		}
+
+		if err := os.Symlink(filepath.Join(symRoot, "does-not-exist"), filepath.Join(symRoot, "dangling")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := CollectDirTree(symRoot, nil); err == nil {
+			t.Fatal("expected CollectDirTree to fail on dangling symlink")
+		}
+	}
+}
+
+func BenchmarkCollectDirTree(b *testing.B) {
+	root := b.TempDir()
+	for d := 0; d < 20; d++ {
+		sub := filepath.Join(root, "pkg"+strconv.Itoa(d), "sub")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			b.Fatal(err)
+		}
+		for f := 0; f < 50; f++ {
+			p := filepath.Join(sub, "mod"+strconv.Itoa(f)+".olean")
+			if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "Init.olean"), []byte("init"), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		entries, err := CollectDirTree(root, func(rel string, _ fs.DirEntry) (bool, error) {
+			return rel == "Init.olean", nil
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(entries) != 1000 {
+			b.Fatalf("got %d entries, want 1000", len(entries))
+		}
+	}
+}

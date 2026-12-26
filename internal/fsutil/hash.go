@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -503,13 +504,33 @@ func CollectDirTree(root string, skip func(rel string, d fs.DirEntry) (bool, err
 		path string
 	}
 	var cands []pendingEntry
+	cleanRoot := filepath.Clean(root)
+	var rootPrefix string
+	if cleanRoot != "." {
+		if strings.HasSuffix(cleanRoot, string(filepath.Separator)) {
+			rootPrefix = cleanRoot
+		} else {
+			rootPrefix = cleanRoot + string(filepath.Separator)
+		}
+	}
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
+		var rel string
+		if path == root {
+			rel = "."
+		} else if rootPrefix != "" {
+			if trimmed, ok := strings.CutPrefix(path, rootPrefix); ok && trimmed != "" {
+				rel = trimmed
+			}
+		}
+		if rel == "" {
+			var relErr error
+			rel, relErr = filepath.Rel(root, path)
+			if relErr != nil {
+				return relErr
+			}
 		}
 		relSlash := filepath.ToSlash(rel)
 		if skip != nil {
