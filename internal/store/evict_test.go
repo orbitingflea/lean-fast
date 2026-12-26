@@ -22,6 +22,12 @@ func TestEnforceBudgetEvictsFileStampsToMeetBudget(t *testing.T) {
 	}
 	defer func() { _ = s.Close() }()
 
+	allocOld := writeModuleBundle(t, s, "00/mod_old", 1, 128*1024)
+	if err := s.RegisterModule(ctx, "mod_old", "00/mod_old", allocOld); err != nil {
+		t.Fatal(err)
+	}
+
+	clk.Advance(time.Hour)
 	pad := `["` + strings.Repeat("Mod", 200) + `"]`
 	stamps := make([]FileStamp, 2500)
 	for i := range stamps {
@@ -42,34 +48,43 @@ func TestEnforceBudgetEvictsFileStampsToMeetBudget(t *testing.T) {
 	if err := s.PutProof(ctx, "proof1", []byte("proof-payload")); err != nil {
 		t.Fatal(err)
 	}
-	alloc := writeModuleBundle(t, s, "ab/mod1", 8, 32*1024)
-	if err := s.RegisterModule(ctx, "mod1", "ab/mod1", alloc); err != nil {
+	allocNew := writeModuleBundle(t, s, "ab/mod1", 8, 32*1024)
+	if err := s.RegisterModule(ctx, "mod1", "ab/mod1", allocNew); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.walCheckpointTruncate(ctx); err != nil {
 		t.Fatal(err)
 	}
 
-	stampsOnlyBytes, err := s.liveDiskBytes()
+	totalBytes, err := s.liveDiskBytes()
 	if err != nil {
 		t.Fatal(err)
 	}
-	modBudget := stampsOnlyBytes - alloc/2
-	repMod, err := s.EnforceBudget(ctx, modBudget, clk.Now())
+	modOldBudget := totalBytes - allocOld/2
+	repOld, err := s.EnforceBudget(ctx, modOldBudget, clk.Now())
 	if err != nil {
-		t.Fatalf("EnforceBudget(modBudget): %v", err)
+		t.Fatalf("EnforceBudget(modOldBudget): %v", err)
 	}
-	if repMod.DiskBytesAfter > modBudget {
-		t.Fatalf("DiskBytesAfter = %d, want <= %d", repMod.DiskBytesAfter, modBudget)
+	if repOld.DiskBytesAfter > modOldBudget {
+		t.Fatalf("DiskBytesAfter = %d, want <= %d", repOld.DiskBytesAfter, modOldBudget)
 	}
-	stAfterMod, err := s.Stats(ctx)
+	if repOld.EvictedModules != 1 {
+		t.Fatalf("EvictedModules = %d, want 1 (mod_old)", repOld.EvictedModules)
+	}
+	if ok, err := s.HasModule(ctx, "mod_old"); err != nil || ok {
+		t.Fatalf("mod_old should be evicted: ok=%v err=%v", ok, err)
+	}
+	stAfterOld, err := s.Stats(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stAfterMod.CachedFileStamps != len(stamps) {
-		t.Fatalf("CachedFileStamps = %d, want %d preserved when module eviction suffices", stAfterMod.CachedFileStamps, len(stamps))
+	if stAfterOld.CachedFileStamps != len(stamps) {
+		t.Fatalf("CachedFileStamps = %d, want %d preserved when older module eviction suffices", stAfterOld.CachedFileStamps, len(stamps))
 	}
 
-	tightBudget := int64(512 * 1024)
-	if repMod.DiskBytesAfter <= tightBudget {
-		t.Fatalf("test setup: DiskBytesAfter = %d, want > %d", repMod.DiskBytesAfter, tightBudget)
+	tightBudget := int64(1024 * 1024)
+	if repOld.DiskBytesAfter <= tightBudget {
+		t.Fatalf("test setup: DiskBytesAfter = %d, want > %d", repOld.DiskBytesAfter, tightBudget)
 	}
 	rep, err := s.EnforceBudget(ctx, tightBudget, clk.Now())
 	if err != nil {
@@ -78,27 +93,162 @@ func TestEnforceBudgetEvictsFileStampsToMeetBudget(t *testing.T) {
 	if rep.DiskBytesAfter > tightBudget {
 		t.Fatalf("DiskBytesAfter = %d, want <= %d (report=%+v)", rep.DiskBytesAfter, tightBudget, rep)
 	}
+	if rep.EvictedModules != 0 || rep.EvictedProofs != 0 {
+		t.Fatalf("older file_stamps should be evicted before newer mod1/proof1: %+v", rep)
+	}
+	if ok, err := s.HasModule(ctx, "mod1"); err != nil || !ok {
+		t.Fatalf("mod1 was wiped by older file_stamps: ok=%v err=%v", ok, err)
+	}
+	if _, hit, err := s.GetProof(ctx, "proof1"); err != nil || !hit {
+		t.Fatalf("proof1 was wiped by older file_stamps: hit=%v err=%v", hit, err)
+	}
 	st, err := s.Stats(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.CachedFileStamps >= len(stamps) {
-		t.Fatalf("CachedFileStamps = %d, expected eviction below %d", st.CachedFileStamps, len(stamps))
+	if st.CachedFileStamps == 0 || st.CachedFileStamps >= len(stamps) {
+		t.Fatalf("CachedFileStamps = %d, want partial trim in (0, %d)", st.CachedFileStamps, len(stamps))
 	}
 
-	alloc2 := writeModuleBundle(t, s, "cd/mod2", 2, 16*1024)
+	stampsBeforeFollowUp := st.CachedFileStamps
+	alloc2 := writeModuleBundle(t, s, "cd/mod2", 2, 256*1024)
 	if err := s.RegisterModule(ctx, "mod2", "cd/mod2", alloc2); err != nil {
 		t.Fatal(err)
+	}
+	beforeFollowUp, err := s.liveDiskBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if beforeFollowUp <= tightBudget {
+		t.Fatalf("test setup: beforeFollowUp = %d, want > %d", beforeFollowUp, tightBudget)
 	}
 	repNext, err := s.EnforceBudget(ctx, tightBudget, clk.Now())
 	if err != nil {
 		t.Fatalf("EnforceBudget(follow-up): %v", err)
 	}
-	if repNext.EvictedModules != 0 {
-		t.Fatalf("follow-up check evicted new module due to zero headroom after file_stamps trim: %+v", repNext)
+	if repNext.DiskBytesAfter > tightBudget {
+		t.Fatalf("follow-up DiskBytesAfter = %d, want <= %d", repNext.DiskBytesAfter, tightBudget)
+	}
+	if repNext.EvictedModules != 0 || repNext.EvictedProofs != 0 {
+		t.Fatalf("follow-up check evicted newer module/proof instead of older stamps: %+v", repNext)
+	}
+	if ok, err := s.HasModule(ctx, "mod1"); err != nil || !ok {
+		t.Fatalf("mod1 missing after follow-up EnforceBudget: ok=%v err=%v", ok, err)
 	}
 	if ok, err := s.HasModule(ctx, "mod2"); err != nil || !ok {
 		t.Fatalf("mod2 missing after follow-up EnforceBudget: ok=%v err=%v", ok, err)
+	}
+	stFollowUp, err := s.Stats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stFollowUp.CachedFileStamps >= stampsBeforeFollowUp {
+		t.Fatalf("expected follow-up EnforceBudget to trim older stamps below %d, got %d", stampsBeforeFollowUp, stFollowUp.CachedFileStamps)
+	}
+}
+
+func TestEnforceBudgetInterleavedFileStampsAndModulesLRU(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock(1_000_000)
+	s, err := Open(t.TempDir(), WithNow(clk.Now), WithTouchInterval(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	pad := `["` + strings.Repeat("Stamp", 160) + `"]`
+	makeStamps := func(prefix string, n int) []FileStamp {
+		out := make([]FileStamp, n)
+		for i := range out {
+			out[i] = FileStamp{
+				Path:        fmt.Sprintf("/%s/Mod%05d.lean", prefix, i),
+				SizeBytes:   128,
+				MtimeNS:     int64(i + 1),
+				Ino:         uint64(i + 1),
+				SHA256:      make([]byte, 32),
+				ImportsJSON: pad,
+			}
+		}
+		return out
+	}
+
+	if err := s.UpsertFileStamps(ctx, makeStamps("old", 400)); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Hour)
+	allocMid := writeModuleBundle(t, s, "aa/mod_mid", 10, 128*1024)
+	if err := s.RegisterModule(ctx, "mod_mid", "aa/mod_mid", allocMid); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Hour)
+	if err := s.UpsertFileStamps(ctx, makeStamps("new", 400)); err != nil {
+		t.Fatal(err)
+	}
+	allocEq := writeModuleBundle(t, s, "bb/mod_eq", 11, 128*1024)
+	if err := s.RegisterModule(ctx, "mod_eq", "bb/mod_eq", allocEq); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.walCheckpointTruncate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	totalBytes, err := s.liveDiskBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldPrefixMap, err := s.LoadFileStampsByPrefix(ctx, "/old")
+	if err != nil || len(oldPrefixMap) != 400 {
+		t.Fatalf("setup old stamps = %d err=%v", len(oldPrefixMap), err)
+	}
+	budgetStage1 := totalBytes - 450*1024
+	rep1, err := s.EnforceBudget(ctx, budgetStage1, clk.Now())
+	if err != nil {
+		t.Fatalf("EnforceBudget(stage1): %v", err)
+	}
+	if rep1.DiskBytesAfter > budgetStage1 {
+		t.Fatalf("stage1 DiskBytesAfter = %d > %d", rep1.DiskBytesAfter, budgetStage1)
+	}
+	oldLeft, err := s.LoadFileStampsByPrefix(ctx, "/old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(oldLeft) != 0 {
+		t.Fatalf("expected all /old stamps evicted before mod_mid, %d remain", len(oldLeft))
+	}
+	if ok, err := s.HasModule(ctx, "mod_mid"); err != nil || ok {
+		t.Fatalf("expected mod_mid evicted before /new stamps: ok=%v err=%v", ok, err)
+	}
+	newLeft1, err := s.LoadFileStampsByPrefix(ctx, "/new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(newLeft1) != 400 {
+		t.Fatalf("expected all 400 /new stamps preserved when evicting /old + mod_mid sufficed, got %d", len(newLeft1))
+	}
+	if ok, err := s.HasModule(ctx, "mod_eq"); err != nil || !ok {
+		t.Fatalf("expected mod_eq preserved in stage1: ok=%v err=%v", ok, err)
+	}
+
+	budgetStage2 := rep1.DiskBytesAfter - 100*1024
+	rep2, err := s.EnforceBudget(ctx, budgetStage2, clk.Now())
+	if err != nil {
+		t.Fatalf("EnforceBudget(stage2): %v", err)
+	}
+	if rep2.DiskBytesAfter > budgetStage2 {
+		t.Fatalf("stage2 DiskBytesAfter = %d > %d", rep2.DiskBytesAfter, budgetStage2)
+	}
+	if rep2.EvictedModules != 0 {
+		t.Fatalf("expected /new stamps evicted before equal-timestamp mod_eq, got EvictedModules=%d", rep2.EvictedModules)
+	}
+	if ok, err := s.HasModule(ctx, "mod_eq"); err != nil || !ok {
+		t.Fatalf("mod_eq was evicted before equal-timestamp /new stamps: ok=%v err=%v", ok, err)
+	}
+	newLeft2, err := s.LoadFileStampsByPrefix(ctx, "/new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(newLeft2) >= len(newLeft1) {
+		t.Fatalf("expected /new stamps trimmed below %d, got %d", len(newLeft1), len(newLeft2))
 	}
 }
 

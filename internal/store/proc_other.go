@@ -2,6 +2,6 @@
 
 package store
 
-func isSameUserProcessAlive(int) bool {
+func isProcessAlive(int) bool {
 	return false
 }

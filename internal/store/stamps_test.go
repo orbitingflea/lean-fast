@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -247,6 +248,44 @@ func TestPruneFileStampsOrderAndQueryPlan(t *testing.T) {
 	if len(got) != 2 || got["d.olean"].Path != "d.olean" || got["e.olean"].Path != "e.olean" {
 		t.Fatalf("expected only d.olean and e.olean surviving, got %+v", got)
 	}
+
+	prunePlan := explainQueryPlan(t, s.writeDB, pruneFileStampsQuery, math.MaxInt64, 10)
+	if !strings.Contains(prunePlan, "idx_file_stamps_updated") {
+		t.Fatalf("pruneFileStampsQuery plan does not use idx_file_stamps_updated:\n%s", prunePlan)
+	}
+	if strings.Contains(strings.ToUpper(prunePlan), "TEMP B-TREE") {
+		t.Fatalf("pruneFileStampsQuery plan uses unexpected TEMP B-TREE:\n%s", prunePlan)
+	}
+
+	oldestPlan := explainQueryPlan(t, s.readDB, oldestFileStampUnixQuery)
+	if !strings.Contains(oldestPlan, "idx_file_stamps_updated") {
+		t.Fatalf("oldestFileStampUnixQuery plan does not use idx_file_stamps_updated:\n%s", oldestPlan)
+	}
+	if strings.Contains(strings.ToUpper(oldestPlan), "TEMP B-TREE") {
+		t.Fatalf("oldestFileStampUnixQuery plan uses unexpected TEMP B-TREE:\n%s", oldestPlan)
+	}
+}
+
+func explainQueryPlan(t *testing.T, db *sql.DB, query string, args ...any) string {
+	t.Helper()
+	rows, err := db.Query("EXPLAIN QUERY PLAN "+query, args...)
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var details []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		details = append(details, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(details, "\n")
 }
 
 func TestOpenMigratesLegacyFiveTableV1DBToIncludeFileStamps(t *testing.T) {
@@ -876,6 +915,15 @@ func TestLoadFileStampsByPrefixAndIndexPlan(t *testing.T) {
 		if b, ok := got[inPrefixB]; !ok || b.Ino != highIno || !bytes.Equal(b.SHA256, digB[:]) {
 			t.Fatalf("missing/corrupt row %q: %+v", inPrefixB, b)
 		}
+	}
+
+	lo, hi := dirPrefixBounds(exactDir)
+	prefixPlan := explainQueryPlan(t, s.readDB, loadFileStampsByPrefixQuery, lo, hi)
+	if !strings.Contains(prefixPlan, "sqlite_autoindex_file_stamps_1") {
+		t.Fatalf("loadFileStampsByPrefixQuery plan does not use primary-key range scan:\n%s", prefixPlan)
+	}
+	if strings.Contains(strings.ToUpper(prefixPlan), "SCAN ") {
+		t.Fatalf("loadFileStampsByPrefixQuery plan uses full table SCAN:\n%s", prefixPlan)
 	}
 
 	ro, err := OpenReadOnly(ctx, dir)

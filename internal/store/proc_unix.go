@@ -2,8 +2,15 @@
 
 package store
 
-import "syscall"
+import (
+	"errors"
+	"syscall"
+)
 
-func isSameUserProcessAlive(pid int) bool {
-	return pid > 0 && syscall.Kill(pid, 0) == nil
+func isProcessAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
 }
