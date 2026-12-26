@@ -99,6 +99,7 @@ type PlannedModule struct {
 	EmitOleanBase          string                       `json:"emit_olean_base,omitempty"`
 	InitialPlan            ModulePlanKind               `json:"initial_plan"`
 	PreResolved            *ResolvedModuleArtifact      `json:"pre_resolved,omitempty"`
+	PreResolvedCASKey      string                       `json:"pre_resolved_cas_key,omitempty"`
 }
 
 // CheckPlan is the topologically leveled module check plan produced by PlanCheck.
@@ -776,11 +777,15 @@ func classifyCachedOrDonor(
 		return
 	}
 
-	if art, ok := MatchCASArtifact(layout.CacheRoot, layout.Toolchain.Digest, layout.PackageName, *pm, resolved); ok {
-		pm.InitialPlan = PlanSkipOverlay
-		pm.PreResolved = &art
-		resolved[pm.Module] = art
-		return
+	if layout.CacheRoot != "" {
+		casKey := ComputeModuleCASKeyForModule(layout.Toolchain.Digest, layout.PackageName, *pm, resolved)
+		if art, ok := MatchCASArtifactWithKey(layout.CacheRoot, casKey, *pm, resolved); ok {
+			pm.InitialPlan = PlanSkipOverlay
+			pm.PreResolved = &art
+			pm.PreResolvedCASKey = casKey
+			resolved[pm.Module] = art
+			return
+		}
 	}
 
 	if !allDepsDonor || donorLoader == nil || donorLoader.unusable() ||

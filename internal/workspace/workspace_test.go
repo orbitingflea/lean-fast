@@ -704,8 +704,8 @@ root = "Helper"
 			t.Fatalf("expected 2 levels (Base -> Client, Untracked), got %d", len(dirtyPlan.Levels))
 		}
 		baseNode := dirtyPlan.Levels[0][0]
-		if baseNode.Module != "Synth.Base" || baseNode.InitialPlan != PlanLinkDonor || baseNode.PreResolved == nil {
-			t.Fatalf("expected unmodified Synth.Base classified as PlanLinkDonor, got %+v", baseNode)
+		if baseNode.Module != "Synth.Base" || baseNode.InitialPlan != PlanLinkDonor || baseNode.PreResolved == nil || baseNode.PreResolvedCASKey != "" {
+			t.Fatalf("expected unmodified Synth.Base classified as PlanLinkDonor with empty PreResolvedCASKey, got %+v", baseNode)
 		}
 		for _, pm := range dirtyPlan.Levels[1] {
 			if pm.InitialPlan != PlanElaborate || !pm.IsTarget || pm.IsVolatile || pm.EmitOleanBase == "" {
@@ -776,8 +776,8 @@ root = "Helper"
 		if err != nil {
 			t.Fatalf("skipPlan: %v", err)
 		}
-		if skipPlan.Levels[1][0].InitialPlan != PlanSkipOverlay {
-			t.Fatalf("expected PlanSkipOverlay for unchanged Synth.Client, got %s", skipPlan.Levels[1][0].InitialPlan)
+		if skipPlan.Levels[1][0].InitialPlan != PlanSkipOverlay || skipPlan.Levels[1][0].PreResolvedCASKey != clientCASKey {
+			t.Fatalf("expected PlanSkipOverlay with PreResolvedCASKey=%q for unchanged Synth.Client, got plan=%s key=%q", clientCASKey, skipPlan.Levels[1][0].InitialPlan, skipPlan.Levels[1][0].PreResolvedCASKey)
 		}
 
 		_ = SaveFastModuleMeta(clientCASLib, FastModuleMeta{
@@ -1252,8 +1252,8 @@ func TestFastModuleMetaV3WarningsSorrySkipAndRelocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	pmB := planB.Levels[0][0]
-	if pmB.InitialPlan != PlanSkipOverlay || pmB.PreResolved == nil {
-		t.Fatalf("expected PlanSkipOverlay across worktrees with sorry+warnings, got %+v", pmB)
+	if pmB.InitialPlan != PlanSkipOverlay || pmB.PreResolved == nil || pmB.PreResolvedCASKey != casKey {
+		t.Fatalf("expected PlanSkipOverlay with matching PreResolvedCASKey across worktrees with sorry+warnings, got %+v", pmB)
 	}
 	if pmB.PreResolved.WarningCount != 2 || pmB.PreResolved.SorryCount != 1 || !reflect.DeepEqual(pmB.PreResolved.SorryDecls, []string{"s"}) {
 		t.Fatalf("unexpected PreResolved metadata: %+v", pmB.PreResolved)
