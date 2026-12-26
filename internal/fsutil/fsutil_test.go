@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -116,6 +117,49 @@ func TestAtomicJSONAndLock(t *testing.T) {
 		t.Fatalf("re-acquire after unlock failed: %v", err)
 	}
 	unlock2()
+
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	canceledLock := filepath.Join(dir, "canceled.lock")
+	if _, err := AcquireFileLock(canceledCtx, canceledLock); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled AcquireFileLock err = %v, want context.Canceled", err)
+	}
+	if _, err := os.Stat(canceledLock); !os.IsNotExist(err) {
+		t.Fatalf("canceled AcquireFileLock created lock file: err=%v", err)
+	}
+	if ErrFlockUnsupported == nil {
+		t.Fatal("ErrFlockUnsupported must be non-nil")
+	}
+
+	const workers = 16
+	var (
+		inFlight atomic.Int32
+		entered  int
+		wg       sync.WaitGroup
+	)
+	start := make(chan struct{})
+	for range workers {
+		wg.Go(func() {
+			<-start
+			u, err := AcquireFileLock(context.Background(), lockPath)
+			if err != nil {
+				t.Errorf("concurrent AcquireFileLock failed: %v", err)
+				return
+			}
+			defer u()
+			if cur := inFlight.Add(1); cur != 1 {
+				t.Errorf("AcquireFileLock allowed %d concurrent holders", cur)
+			}
+			entered++
+			time.Sleep(time.Millisecond)
+			inFlight.Add(-1)
+		})
+	}
+	close(start)
+	wg.Wait()
+	if entered != workers {
+		t.Fatalf("concurrent AcquireFileLock entered = %d, want %d", entered, workers)
+	}
 }
 
 func TestStrictContentCacheBoundedEviction(t *testing.T) {

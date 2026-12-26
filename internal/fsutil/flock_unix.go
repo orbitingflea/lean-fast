@@ -15,6 +15,9 @@ import (
 // AcquireFileLock takes an advisory exclusive flock on lockPath, polling until
 // acquired or ctx is canceled.
 func AcquireFileLock(ctx context.Context, lockPath string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
 		return nil, err
 	}
@@ -29,6 +32,9 @@ func AcquireFileLock(ctx context.Context, lockPath string) (func(), error) {
 // directory without creating lock files inside it, polling until acquired or
 // ctx is canceled.
 func AcquireDirLock(ctx context.Context, dirPath string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	lfi, err := os.Lstat(dirPath)
 	if err != nil {
 		return nil, err
@@ -56,6 +62,8 @@ func AcquireDirLock(ctx context.Context, dirPath string) (func(), error) {
 }
 
 func flockOpenFile(ctx context.Context, f *os.File, path string) (func(), error) {
+	const maxDelay = 25 * time.Millisecond
+	delay := time.Millisecond
 	for {
 		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
@@ -64,17 +72,23 @@ func flockOpenFile(ctx context.Context, f *os.File, path string) (func(), error)
 				_ = f.Close()
 			}, nil
 		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
 		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
 			_ = f.Close()
 			return nil, fmt.Errorf("flock %s: %w", path, err)
 		}
-		timer := time.NewTimer(25 * time.Millisecond)
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			_ = f.Close()
 			return nil, ctx.Err()
 		case <-timer.C:
+		}
+		if delay < maxDelay {
+			delay = min(delay*2, maxDelay)
 		}
 	}
 }
