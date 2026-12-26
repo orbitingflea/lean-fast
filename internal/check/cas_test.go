@@ -332,7 +332,7 @@ func TestPublishStagedCASAtomicAndNonDestructive(t *testing.T) {
 	}
 
 	sr1, sl1, so1, cm1 := makeStage("new-unstubbed")
-	job := &moduleJob{w: &waveExecContext{cacheDir: cacheDir}, pm: &pm, needUnstubbed: true, casKey: casKey, stageRoot: sr1, stageLib: sl1, targetOverlayLib: targetLib}
+	job := &moduleJob{w: &waveExecContext{cacheDir: cacheDir}, layout: &workspace.ProjectLayout{}, pm: &pm, needUnstubbed: true, casKey: casKey, stageRoot: sr1, stageLib: sl1, targetOverlayLib: targetLib}
 	if gotArt, pub, _, cons := job.publishStagedCAS(ctx, cm1, cm1.resolvedArtifact()); pub || cons || gotArt.BaseOleanPath != so1 {
 		t.Fatalf("expected non-destructive fallback over live stubbed bundle, got pub=%v cons=%v", pub, cons)
 	}

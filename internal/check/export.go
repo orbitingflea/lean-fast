@@ -275,43 +275,70 @@ func exportResolvedArtifacts(
 			cleanupTemps()
 			return f
 		}
-		backup := func(dst string) {
+		backup := func(dst string) (bool, error) {
 			bak := filepath.Join(filepath.Dir(dst), fmt.Sprintf(".%s.bak.tmp.%d.%d", filepath.Base(dst), os.Getpid(), exportTmpSeq.Add(1)))
-			if os.Link(dst, bak) == nil {
-				baks[dst] = bak
+			if err := os.Link(dst, bak); err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return false, nil
+				}
+				return false, err
 			}
+			baks[dst] = bak
+			return true, nil
 		}
-		for _, s := range staged {
-			if s.existed {
-				backup(s.part.dst)
+		for i := range staged {
+			if staged[i].existed {
+				ok, err := backup(staged[i].part.dst)
+				if err != nil {
+					cleanupTemps()
+					return makeFailure(abstract.ErrOther, false, "backup %q for %s: %v", staged[i].part.dst, p.mod, err)
+				}
+				staged[i].existed = ok
 			}
 		}
 		for _, stale := range stales {
-			backup(stale)
+			if _, err := backup(stale); err != nil {
+				cleanupTemps()
+				return makeFailure(abstract.ErrOther, false, "backup %q for %s: %v", stale, p.mod, err)
+			}
 		}
-		rollback := func(committed int) {
-			for dst, bak := range baks {
-				if os.Rename(bak, dst) == nil {
+		rollback := func(committed, removed int) string {
+			var errs []string
+			restore := func(dst string) {
+				if bak := baks[dst]; bak != "" {
+					if rErr := os.Rename(bak, dst); rErr != nil {
+						errs = append(errs, fmt.Sprintf("restore %q from %q: %v", dst, bak, rErr))
+					}
 					delete(baks, dst)
 				}
 			}
-			for i := 0; i < committed; i++ {
-				if !staged[i].existed {
+			for i := removed - 1; i >= 0; i-- {
+				restore(stales[i])
+			}
+			for i := committed - 1; i >= 0; i-- {
+				if staged[i].existed {
+					restore(staged[i].part.dst)
+				} else {
 					_ = os.Remove(staged[i].part.dst)
 				}
 			}
 			cleanupTemps()
+			return strings.Join(errs, "; ")
 		}
 		for i := range staged {
 			if err := os.Rename(staged[i].tmpPath, staged[i].part.dst); err != nil {
-				rollback(i)
+				if rb := rollback(i, 0); rb != "" {
+					return makeFailure(abstract.ErrOther, false, "export %s (%s): %v (rollback errors: %s)", p.mod, staged[i].part.suffix, err, rb)
+				}
 				return makeFailure(abstract.ErrOther, false, "export %s (%s): %v", p.mod, staged[i].part.suffix, err)
 			}
 			staged[i].tmpPath = ""
 		}
-		for _, stale := range stales {
+		for i, stale := range stales {
 			if rmErr := os.Remove(stale); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-				rollback(len(staged))
+				if rb := rollback(len(staged), i); rb != "" {
+					return makeFailure(abstract.ErrOther, false, "remove stale companion %q for %s: %v (rollback errors: %s)", stale, p.mod, rmErr, rb)
+				}
 				return makeFailure(abstract.ErrOther, false, "remove stale companion %q for %s: %v", stale, p.mod, rmErr)
 			}
 		}

@@ -454,9 +454,33 @@ type rippleState struct {
 	// promoted holds every module already checked as a target.
 	promoted map[string]bool
 	// wavePromoted holds the modules the previous wave promoted into this one.
-	wavePromoted map[string]bool
-	revDeps      *workspace.WorkspaceReverseDeps
-	pending      []pendingBaselineUpdate
+	wavePromoted   map[string]bool
+	revDeps        *workspace.WorkspaceReverseDeps
+	pending        []pendingBaselineUpdate
+	queuedBaseline map[string]bool
+}
+
+func (rip *rippleState) queueBaseline(plan *workspace.CheckPlan, okMods map[string]bool, resolved map[string]workspace.ResolvedModuleArtifact) {
+	if plan == nil || len(okMods) == 0 || len(resolved) == 0 {
+		return
+	}
+	if rip.queuedBaseline == nil {
+		rip.queuedBaseline = make(map[string]bool, len(okMods))
+	}
+	var kept []workspace.PlannedModule
+	for _, lvl := range plan.Levels {
+		for _, pm := range lvl {
+			if okMods[pm.Module] && (!rip.queuedBaseline[pm.Module] || rip.wavePromoted[pm.Module]) {
+				rip.queuedBaseline[pm.Module] = true
+				kept = append(kept, pm)
+			}
+		}
+	}
+	if len(kept) == 0 {
+		return
+	}
+	plan.Levels = [][]workspace.PlannedModule{kept}
+	rip.pending = append(rip.pending, pendingBaselineUpdate{plan: plan, okMods: okMods, resolved: resolved})
 }
 
 func (r *checkRun) execute(ctx context.Context) abstract.CheckResult {
@@ -554,12 +578,18 @@ func (r *checkRun) runWave(ctx context.Context, wave int, rip *rippleState, prog
 		syncPlanFileStamps(ctx, r.store, plan, &r.metrics)
 	}
 
-	waveResolved, waveFail := r.executeWave(ctx, wave, plan, rip, prog)
+	okMods, waveResolved, waveFail := r.executeWave(ctx, wave, plan, rip, prog)
 	if waveFail != nil {
 		prog.fail(waveFail)
 		return false
 	}
-	if !prog.allOK || !shouldRipple || len(waveResolved) == 0 {
+	if !prog.allOK {
+		return false
+	}
+	if !shouldRipple || len(waveResolved) == 0 {
+		if !r.vin.isStdin && !r.req.SkipReverseDeps {
+			rip.queueBaseline(plan, okMods, waveResolved)
+		}
 		return false
 	}
 
@@ -572,6 +602,7 @@ func (r *checkRun) runWave(ctx context.Context, wave int, rip *rippleState, prog
 		prog.fail(f)
 		return false
 	}
+	rip.queueBaseline(plan, okMods, waveResolved)
 	return more
 }
 
@@ -649,7 +680,7 @@ func (r *checkRun) adoptFirstPlan(ctx context.Context, plan *workspace.CheckPlan
 // executeWave runs the plan's modules and folds the results into prog and the
 // ripple baselines. It returns the wave's resolved artifacts and any failure
 // that aborts the run.
-func (r *checkRun) executeWave(ctx context.Context, wave int, plan *workspace.CheckPlan, rip *rippleState, prog *checkProgress) (map[string]workspace.ResolvedModuleArtifact, *abstract.Failure) {
+func (r *checkRun) executeWave(ctx context.Context, wave int, plan *workspace.CheckPlan, rip *rippleState, prog *checkProgress) (map[string]bool, map[string]workspace.ResolvedModuleArtifact, *abstract.Failure) {
 	if !r.hasDispRoot || r.dispRoot.root != projectDisplayRoot(plan.Layout, r.vin.canonProj) {
 		r.dispRoot = resolveDisplayRoot(plan.Layout, r.vin.canonProj)
 		r.hasDispRoot = true
@@ -674,9 +705,6 @@ func (r *checkRun) executeWave(ctx context.Context, wave int, plan *workspace.Ch
 	if waveWrote {
 		prog.wroteCache = true
 	}
-	if !r.vin.isStdin && !r.req.SkipReverseDeps && len(waveResolved) > 0 && len(okMods) > 0 {
-		rip.pending = append(rip.pending, pendingBaselineUpdate{plan: plan, okMods: okMods, resolved: waveResolved})
-	}
 	if r.vin.exportOleanDir != "" {
 		for mod, art := range waveResolved {
 			prog.resolvedAll[mod] = art
@@ -686,7 +714,7 @@ func (r *checkRun) executeWave(ctx context.Context, wave int, plan *workspace.Ch
 		prog.allOK = false
 	}
 	prog.merge(waveMods, wave > 0, rip.wavePromoted)
-	return waveResolved, waveFail
+	return okMods, waveResolved, waveFail
 }
 
 // advance computes the next wave's targets from the reverse dependencies of
@@ -1604,24 +1632,21 @@ func (m *moduleJob) publishStagedCAS(
 	if err := os.MkdirAll(filepath.Dir(bundleDir), 0o700); err != nil {
 		return stagedArt, false, false, false
 	}
-	if err := os.Rename(m.stageRoot, bundleDir); err == nil {
-		reloc := relocateResolvedArtifact(m.stageLib, targetLib, stagedArt)
-		return reloc, true, m.w.registerCASBundle(ctx, m.casKey), true
-	}
-
-	if existing, reg, ok := m.matchCAS(ctx, false); ok {
-		return existing, true, reg, false
-	}
 	unlock, err := fsutil.AcquireDirLock(ctx, filepath.Dir(bundleDir))
 	if err != nil {
 		return stagedArt, false, false, false
 	}
 	defer unlock()
 
+	if err := os.Rename(m.stageRoot, bundleDir); err == nil {
+		reloc := relocateResolvedArtifact(m.stageLib, targetLib, stagedArt)
+		return reloc, true, m.w.registerCASBundle(ctx, m.casKey), true
+	}
 	if existing, reg, ok := m.matchCAS(ctx, false); ok {
 		return existing, true, reg, false
 	}
-	if _, ok := workspace.MatchCASArtifactWithKey(m.w.cacheDir, m.casKey, *m.pm, m.resolved); ok {
+	metaPath := workspace.ModuleMetaPath(m.targetOverlayLib, m.pm.Module)
+	if _, statErr := os.Lstat(metaPath); !errors.Is(statErr, os.ErrNotExist) {
 		return stagedArt, false, false, false
 	}
 	trashDir := filepath.Join(m.w.cacheDir, store.ModulesDirName, fmt.Sprintf("tmp.stale.%d.%d", os.Getpid(), runScratchSeq.Add(1)))
@@ -1633,9 +1658,6 @@ func (m *moduleJob) publishStagedCAS(
 	if err := os.Rename(m.stageRoot, bundleDir); err == nil {
 		reloc := relocateResolvedArtifact(m.stageLib, targetLib, stagedArt)
 		return reloc, true, m.w.registerCASBundle(ctx, m.casKey), true
-	}
-	if existing, reg, ok := m.matchCAS(ctx, false); ok {
-		return existing, true, reg, false
 	}
 	return stagedArt, false, false, false
 }
