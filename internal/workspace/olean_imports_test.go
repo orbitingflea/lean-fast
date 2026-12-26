@@ -1674,3 +1674,36 @@ func TestReadOleanImportsV4LayoutAndGuardrails(t *testing.T) {
 		}
 	})
 }
+
+func TestExternalDigestSkipsOnlyDonorPartTimes(t *testing.T) {
+	lib := filepath.Join(t.TempDir(), "lib")
+	dir := filepath.Join(lib, "lean")
+	part := filepath.Join(dir, "Dep.olean")
+	writeSyntheticOlean(t, part, nil)
+	writeTBFile(t, part+".hash", "restored")
+	native := filepath.Join(lib, "libdep.so")
+	writeTBFile(t, native, "native")
+	st, err := os.Stat(native)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := st.ModTime().Truncate(time.Second).Add(time.Hour)
+	if err := os.Chtimes(part+".hash", restored, restored); err != nil {
+		t.Fatal(err)
+	}
+
+	var tc Toolchain
+	dirs := []ReadOnlySearchDir{ReadOnlySearchDir(dir)}
+	seeds := []string{"Dep"}
+	direct := newExternalImportCache(tc, dirs, nil, nil, true)
+	want, mt, err := direct.computeDigestWithMTime(tc, seeds, nil)
+	if err != nil || !mt.Equal(restored) {
+		t.Fatalf("direct digest timestamp = %v, want %v, err = %v", mt, restored, err)
+	}
+	withoutDonor := newExternalImportCache(tc, dirs, nil, nil, false)
+	withoutDonor.skipPartMTime = true
+	got, mt, err := withoutDonor.computeDigestWithMTime(tc, seeds, nil)
+	if err != nil || got != want || !mt.Equal(st.ModTime()) {
+		t.Fatalf("without donor got (%s, %v), want (%s, %v), err = %v", got.Hex(), mt, want.Hex(), st.ModTime(), err)
+	}
+}

@@ -663,6 +663,7 @@ type externalImportCache struct {
 	digestCache   fsutil.FileDigestCache
 	oleanCache    OleanImportsCache
 	noCache       bool
+	skipPartMTime bool
 	mods          map[string]*externalModuleNode
 	ordered       []*externalModuleNode
 	orderedSorted int
@@ -1328,7 +1329,7 @@ func (c *externalImportCache) computeDigestUncached(
 			if pm.loc.status == 2 {
 				partSums = sums[pm.partStart : pm.partStart+len(pm.loc.parts)]
 				for _, lp := range pm.loc.parts {
-					if lp.info != nil {
+					if !c.skipPartMTime && lp.info != nil {
 						if mt := donorPartFreshMTime(lp.path, lp.info); mt.After(recMaxMTime) {
 							recMaxMTime = mt
 						}

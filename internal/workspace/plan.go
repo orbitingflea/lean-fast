@@ -149,7 +149,12 @@ func PlanCheck(ctx context.Context, cacheRoot string, in CheckPlanInput) (*Check
 	if err != nil {
 		return nil, err
 	}
+	var donorLoader *donorContextLoader
+	if !in.NoCache && layout.DonorRoot != "" && layout.DonorLocalBuildDir != "" && layout.ProjectRoot != "" {
+		donorLoader = &donorContextLoader{}
+	}
 	extCache := newExternalImportCache(layout.Toolchain, layout.PackageSearchDirs, digestCache, oleanCache, in.NoCache)
+	extCache.skipPartMTime = donorLoader == nil
 	extMaxMTime, err := computeModuleKeys(layout, nodes, levelNames, extCache)
 	if err != nil {
 		return nil, err
@@ -160,14 +165,13 @@ func PlanCheck(ctx context.Context, cacheRoot string, in CheckPlanInput) (*Check
 	if !in.NoCache {
 		resolved := make(map[string]ResolvedModuleArtifact)
 		donorMTime := make(map[string]time.Time)
-		var donorLoader donorContextLoader
 		for _, names := range levelNames {
 			for _, mod := range names {
 				pm := nodes[mod]
 				if pm.NeedsFailClosedNoCache {
 					continue
 				}
-				classifyCachedOrDonor(ctx, layout, in, &donorLoader, pm, nodes, resolved, extMaxMTime, donorMTime)
+				classifyCachedOrDonor(ctx, layout, in, donorLoader, pm, nodes, resolved, extMaxMTime, donorMTime)
 			}
 		}
 	}
@@ -799,8 +803,7 @@ func classifyCachedOrDonor(
 		}
 	}
 
-	if !allDepsDonor || donorLoader == nil || donorLoader.unusable() ||
-		layout.DonorRoot == "" || layout.DonorLocalBuildDir == "" || layout.ProjectRoot == "" {
+	if !allDepsDonor || donorLoader == nil || donorLoader.unusable() {
 		return
 	}
 
