@@ -295,7 +295,7 @@ func runFakeWorkerProcess() int {
 var fakeWorkerSeq int
 var fakeWorkerMu sync.Mutex
 
-func makeFakeWorker(t *testing.T, spec fakeWorkerSpec) string {
+func makeFakeWorker(t testing.TB, spec fakeWorkerSpec) string {
 	t.Helper()
 	fakeWorkerMu.Lock()
 	fakeWorkerSeq++
@@ -321,7 +321,7 @@ func makeFakeWorker(t *testing.T, spec fakeWorkerSpec) string {
 	return bin
 }
 
-func makeFakeProject(t *testing.T, files map[string]string) (projDir, cacheDir string, baseEnv []string) {
+func makeFakeProject(t testing.TB, files map[string]string) (projDir, cacheDir string, baseEnv []string) {
 	t.Helper()
 	root := t.TempDir()
 	elanHome := filepath.Join(root, "elan")
@@ -3166,4 +3166,342 @@ func TestPersistentFileStampsCrossSubprocessReuse(t *testing.T) {
 	if r5.Hits != 0 || r5.Misses != 0 || r5.Writes != 0 {
 		t.Fatalf("BypassCache must not read or write file_stamps: %+v", r5)
 	}
+}
+
+func TestLazyReverseDepGraphSkipsScanWhenUnchangedAndUsesCacheOnRipple(t *testing.T) {
+	files := map[string]string{
+		"Demo/Dep.lean":  "def d : Nat := 1\n",
+		"Demo/User.lean": "import Demo.Dep\ndef u : Nat := d\n",
+	}
+	for i := 0; i < 6; i++ {
+		files[fmt.Sprintf("Demo/Other%d.lean", i)] = fmt.Sprintf("def other%d : Nat := %d\n", i, i)
+	}
+	projDir, cacheDir, baseEnv := makeFakeProject(t, files)
+	cfg := abstract.Config{ProjectDir: abstract.DirPath(projDir), CacheDir: abstract.DirPath(cacheDir)}
+
+	v1Bin := makeFakeWorker(t, fakeWorkerSpec{
+		ExportHashByMod: map[string]string{
+			"Demo.Dep":  "exp-dep-v1",
+			"Demo.User": "exp-user-v1",
+		},
+	})
+	rSeed := Check(context.Background(), cfg, abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/Dep.lean"}},
+		WithBaseEnv(baseEnv), withWorkerBinary(v1Bin))
+	if !rSeed.Passed || len(rSeed.Modules) != 2 {
+		t.Fatalf("seed check failed: %+v", rSeed)
+	}
+
+	var mWarm stampMetrics
+	rWarm := Check(context.Background(), cfg, abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/Dep.lean"}},
+		WithBaseEnv(baseEnv), withWorkerBinary(v1Bin), withStampObserver(func(m stampMetrics) { mWarm = m }))
+	if !rWarm.Passed || len(rWarm.Modules) != 1 || !rWarm.Modules[0].ModuleCacheHit {
+		t.Fatalf("warm check unexpected result: %+v", rWarm)
+	}
+	if mWarm.leanHits != 1 || mWarm.leanMisses != 0 || mWarm.writes != 0 {
+		t.Fatalf("warm check should only touch Demo/Dep.lean stamp, not scan workspace: %+v", mWarm)
+	}
+
+	depPath := filepath.Join(projDir, "Demo", "Dep.lean")
+	if err := os.WriteFile(depPath, []byte("def d : Nat := 1 -- proof edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var mProof stampMetrics
+	rProof := Check(context.Background(), cfg, abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/Dep.lean"}},
+		WithBaseEnv(baseEnv), withWorkerBinary(v1Bin), withStampObserver(func(m stampMetrics) { mProof = m }))
+	if !rProof.Passed || len(rProof.Modules) != 1 || rProof.Modules[0].ModuleCacheHit {
+		t.Fatalf("proof-only edit unexpected result: %+v", rProof)
+	}
+	if mProof.leanHits != 0 || mProof.leanMisses != 1 {
+		t.Fatalf("proof-only edit should not scan workspace reverse deps: %+v", mProof)
+	}
+
+	v2Bin := makeFakeWorker(t, fakeWorkerSpec{
+		ExportHashByMod: map[string]string{
+			"Demo.Dep":  "exp-dep-v2",
+			"Demo.User": "exp-user-v1",
+		},
+	})
+	if err := os.WriteFile(depPath, []byte("def d : Nat := 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var mRipple stampMetrics
+	rRipple := Check(context.Background(), cfg, abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/Dep.lean"}},
+		WithBaseEnv(baseEnv), withWorkerBinary(v2Bin), withStampObserver(func(m stampMetrics) { mRipple = m }))
+	if !rRipple.Passed || len(rRipple.Modules) != 2 {
+		t.Fatalf("export-changing edit expected ripple to Demo.User, got %+v", rRipple)
+	}
+	if mRipple.leanHits < len(files)-1 {
+		t.Fatalf("export-changing ripple should reuse cached file_stamps for workspace files, got %+v", mRipple)
+	}
+
+	userPath := filepath.Clean(filepath.Join(projDir, "Demo", "User.lean"))
+	st, err := store.Open(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.LoadFileStamps(context.Background(), []string{userPath})
+	if err != nil || len(rows) != 1 {
+		_ = st.Close()
+		t.Fatalf("LoadFileStamps(User.lean): len=%d err=%v", len(rows), err)
+	}
+	poisoned := rows[userPath]
+	poisoned.ImportsJSON = `{"v":1}`
+	if err := st.UpsertFileStamps(context.Background(), []store.FileStamp{poisoned}); err != nil {
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	v3Bin := makeFakeWorker(t, fakeWorkerSpec{
+		ExportHashByMod: map[string]string{
+			"Demo.Dep":  "exp-dep-v3",
+			"Demo.User": "exp-user-v1",
+		},
+	})
+	if err := os.WriteFile(depPath, []byte("def d : Nat := 3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rPoisoned := Check(context.Background(), cfg, abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/Dep.lean"}},
+		WithBaseEnv(baseEnv), withWorkerBinary(v3Bin))
+	if !rPoisoned.Passed || len(rPoisoned.Modules) != 1 {
+		t.Fatalf("cached builder should observe file_stamps row for User.lean, got %+v", rPoisoned)
+	}
+
+	v4Bin := makeFakeWorker(t, fakeWorkerSpec{
+		ExportHashByMod: map[string]string{
+			"Demo.Dep":  "exp-dep-v4",
+			"Demo.User": "exp-user-v1",
+		},
+	})
+	if err := os.WriteFile(depPath, []byte("def d : Nat := 4\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var mBypass stampMetrics
+	rBypass := Check(context.Background(), cfg, abstract.CheckRequest{
+		Targets:     []abstract.FilePath{"Demo/Dep.lean"},
+		BypassCache: true,
+	}, WithBaseEnv(baseEnv), withWorkerBinary(v4Bin), withStampObserver(func(m stampMetrics) { mBypass = m }))
+	if !rBypass.Passed || len(rBypass.Modules) != 2 {
+		t.Fatalf("BypassCache ripple must ignore poisoned file_stamps and promote User.lean, got %+v", rBypass)
+	}
+	if mBypass.hits != 0 || mBypass.writes != 0 {
+		t.Fatalf("BypassCache ripple must not read or write file_stamps, got %+v", mBypass)
+	}
+}
+
+func TestLazyReverseDepGraphScanErrorOnlyFailsWhenRippleNeeded(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 0o000 directory unreadable check requires non-root unix")
+	}
+	projDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{
+		"Demo/Dep.lean":  "def d : Nat := 1\n",
+		"Demo/User.lean": "import Demo.Dep\ndef u : Nat := d\n",
+	})
+	cfg := abstract.Config{ProjectDir: abstract.DirPath(projDir), CacheDir: abstract.DirPath(cacheDir)}
+
+	v1Bin := makeFakeWorker(t, fakeWorkerSpec{
+		ExportHashByMod: map[string]string{
+			"Demo.Dep":  "exp-dep-v1",
+			"Demo.User": "exp-user-v1",
+		},
+	})
+	rSeed := Check(context.Background(), cfg, abstract.CheckRequest{CheckAll: true},
+		WithBaseEnv(baseEnv), withWorkerBinary(v1Bin))
+	if !rSeed.Passed || len(rSeed.Modules) != 2 {
+		t.Fatalf("seed CheckAll failed: %+v", rSeed)
+	}
+
+	blockedDir := filepath.Join(projDir, "Demo", "Blocked")
+	if err := os.MkdirAll(blockedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(blockedDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(blockedDir, 0o755)
+	})
+
+	rWarm := Check(context.Background(), cfg, abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/Dep.lean"}},
+		WithBaseEnv(baseEnv), withWorkerBinary(v1Bin))
+	if !rWarm.Passed || rWarm.Failure != nil || len(rWarm.Modules) != 1 {
+		t.Fatalf("warm check should succeed without scanning unreadable sibling dir, got %+v", rWarm)
+	}
+
+	depPath := filepath.Join(projDir, "Demo", "Dep.lean")
+	if err := os.WriteFile(depPath, []byte("def d : Nat := 1 -- proof edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rProof := Check(context.Background(), cfg, abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/Dep.lean"}},
+		WithBaseEnv(baseEnv), withWorkerBinary(v1Bin))
+	if !rProof.Passed || rProof.Failure != nil || len(rProof.Modules) != 1 {
+		t.Fatalf("proof-only edit should succeed without scanning unreadable sibling dir, got %+v", rProof)
+	}
+
+	v2Bin := makeFakeWorker(t, fakeWorkerSpec{
+		ExportHashByMod: map[string]string{
+			"Demo.Dep":  "exp-dep-v2",
+			"Demo.User": "exp-user-v1",
+		},
+	})
+	if err := os.WriteFile(depPath, []byte("def d : Nat := 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rRipple := Check(context.Background(), cfg, abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/Dep.lean"}},
+		WithBaseEnv(baseEnv), withWorkerBinary(v2Bin))
+	if rRipple.Passed || rRipple.Failure == nil || rRipple.Failure.Kind != abstract.ErrOther ||
+		!strings.Contains(rRipple.Failure.Message, "scan reverse dependencies") {
+		t.Fatalf("export-changing edit must fail with scan reverse dependencies error, got %+v", rRipple)
+	}
+}
+
+func TestRippleAdvanceContextCancelAndTimeout(t *testing.T) {
+	projDir := t.TempDir()
+	demoDir := filepath.Join(projDir, "Demo")
+	if err := os.MkdirAll(demoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	depFile := filepath.Join(demoDir, "Dep.lean")
+	if err := os.WriteFile(depFile, []byte("def d : Nat := 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plan := &workspace.CheckPlan{
+		Layout: &workspace.ProjectLayout{
+			ProjectRoot: projDir,
+			PackageName: "Demo",
+			Libs:        []workspace.LibTargetSpec{{Name: "Demo", SrcDir: projDir, Roots: []string{"Demo"}}},
+		},
+		Levels: [][]workspace.PlannedModule{{{Module: "Demo.Dep", AbsFile: depFile, IsTarget: true}}},
+	}
+	wave := map[string]workspace.ResolvedModuleArtifact{
+		"Demo.Dep": {Module: "Demo.Dep", OleanExportHash: "pub-new", PrivateExportHash: "pub-new", AxiomDigest: "ax1"},
+	}
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rip1 := rippleState{promoted: map[string]bool{"Demo.Dep": true}}
+	if more, f := rip1.advance(cancelCtx, nil, plan, nil, wave, nil); more || f == nil || f.Kind != abstract.ErrCanceled {
+		t.Fatalf("expected ErrCanceled on canceled context with ripple needed, got more=%v f=%+v", more, f)
+	}
+	matchingPre := map[string]workspace.ModuleBaseline{
+		"Demo.Dep": {OleanExportHash: "pub-new", PrivateExportHash: "pub-new", AxiomDigest: "ax1"},
+	}
+	rip1Noop := rippleState{promoted: map[string]bool{"Demo.Dep": true}}
+	if more, f := rip1Noop.advance(cancelCtx, nil, plan, matchingPre, wave, nil); more || f == nil || f.Kind != abstract.ErrCanceled {
+		t.Fatalf("expected ErrCanceled on canceled context when no ripple needed, got more=%v f=%+v", more, f)
+	}
+
+	dlCtx, dlCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer dlCancel()
+	rip2 := rippleState{promoted: map[string]bool{"Demo.Dep": true}}
+	if more, f := rip2.advance(dlCtx, nil, plan, nil, wave, nil); more || f == nil || f.Kind != abstract.ErrTimedOut {
+		t.Fatalf("expected ErrTimedOut on expired deadline, got more=%v f=%+v", more, f)
+	}
+}
+
+func BenchmarkCheckLazyReverseDeps(b *testing.B) {
+	const workspaceFiles = 2000
+
+	setupLargeWorkspace := func(b *testing.B, seedStamps bool) (string, string, []string, string, string) {
+		b.Helper()
+		files := make(map[string]string, workspaceFiles+2)
+		files["Demo/Target.lean"] = "def targetVal : Nat := 1\n"
+		files["Demo/Consumer.lean"] = "import Demo.Target\ndef consumerVal : Nat := targetVal + 1\n"
+		for i := 0; i < workspaceFiles; i++ {
+			dir := fmt.Sprintf("Demo/G%02d", i/100)
+			files[fmt.Sprintf("%s/M%04d.lean", dir, i)] = fmt.Sprintf("def m%d : Nat := %d\n", i, i)
+		}
+		projDir, cacheDir, baseEnv := makeFakeProject(b, files)
+		cfg := abstract.Config{ProjectDir: abstract.DirPath(projDir), CacheDir: abstract.DirPath(cacheDir)}
+		v1Bin := makeFakeWorker(b, fakeWorkerSpec{
+			ExportHashByMod: map[string]string{
+				"Demo.Target":   "exp-target-v1",
+				"Demo.Consumer": "exp-consumer-v1",
+			},
+		})
+		req := abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/Target.lean"}}
+		if !seedStamps {
+			req.Targets = []abstract.FilePath{"Demo/Target.lean", "Demo/Consumer.lean"}
+			req.SkipReverseDeps = true
+		}
+		r := Check(context.Background(), cfg, req, WithBaseEnv(baseEnv), withWorkerBinary(v1Bin))
+		if !r.Passed || len(r.Modules) != 2 {
+			b.Fatalf("seed check failed: passed=%v mods=%d failure=%+v", r.Passed, len(r.Modules), r.Failure)
+		}
+		v2Bin := makeFakeWorker(b, fakeWorkerSpec{
+			ExportHashByMod: map[string]string{
+				"Demo.Target":   "exp-target-v2",
+				"Demo.Consumer": "exp-consumer-v1",
+			},
+		})
+		return projDir, cacheDir, baseEnv, v1Bin, v2Bin
+	}
+
+	b.Run("WarmCheck_2000Files_WarmStamps", func(b *testing.B) {
+		projDir, cacheDir, baseEnv, v1Bin, _ := setupLargeWorkspace(b, true)
+		cfg := abstract.Config{ProjectDir: abstract.DirPath(projDir), CacheDir: abstract.DirPath(cacheDir)}
+		req := abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/Target.lean"}}
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res := Check(context.Background(), cfg, req, WithBaseEnv(baseEnv), withWorkerBinary(v1Bin))
+			if !res.Passed || res.Failure != nil || len(res.Modules) != 1 || !res.Modules[0].ModuleCacheHit {
+				b.Fatalf("unexpected warm check result: %+v", res)
+			}
+		}
+	})
+
+	b.Run("WarmCheck_2000Files_BypassCache", func(b *testing.B) {
+		projDir, cacheDir, baseEnv, v1Bin, _ := setupLargeWorkspace(b, false)
+		cfg := abstract.Config{ProjectDir: abstract.DirPath(projDir), CacheDir: abstract.DirPath(cacheDir)}
+		req := abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/Target.lean"}, BypassCache: true}
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res := Check(context.Background(), cfg, req, WithBaseEnv(baseEnv), withWorkerBinary(v1Bin))
+			if !res.Passed || res.Failure != nil || len(res.Modules) != 1 {
+				b.Fatalf("unexpected bypass-cache check result: %+v", res)
+			}
+		}
+	})
+
+	b.Run("ProofOnlyEdit_2000Files_WarmStamps", func(b *testing.B) {
+		projDir, cacheDir, baseEnv, v1Bin, _ := setupLargeWorkspace(b, true)
+		cfg := abstract.Config{ProjectDir: abstract.DirPath(projDir), CacheDir: abstract.DirPath(cacheDir)}
+		req := abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/Target.lean"}}
+		targetPath := filepath.Join(projDir, "Demo", "Target.lean")
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			if err := os.WriteFile(targetPath, []byte(fmt.Sprintf("def targetVal : Nat := 1 -- edit %d\n", i)), 0o644); err != nil {
+				b.Fatal(err)
+			}
+			b.StartTimer()
+			res := Check(context.Background(), cfg, req, WithBaseEnv(baseEnv), withWorkerBinary(v1Bin))
+			if !res.Passed || res.Failure != nil || len(res.Modules) != 1 || res.Modules[0].ModuleCacheHit {
+				b.Fatalf("unexpected proof-only edit result: %+v", res)
+			}
+		}
+	})
+
+	b.Run("ExportChangeRipple_2000Files_WarmStamps", func(b *testing.B) {
+		projDir, cacheDir, baseEnv, v1Bin, v2Bin := setupLargeWorkspace(b, true)
+		cfg := abstract.Config{ProjectDir: abstract.DirPath(projDir), CacheDir: abstract.DirPath(cacheDir)}
+		req := abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/Target.lean"}}
+		targetPath := filepath.Join(projDir, "Demo", "Target.lean")
+		bins := []string{v2Bin, v1Bin}
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			if err := os.WriteFile(targetPath, []byte(fmt.Sprintf("def targetVal : Nat := %d\n", i+2)), 0o644); err != nil {
+				b.Fatal(err)
+			}
+			b.StartTimer()
+			res := Check(context.Background(), cfg, req, WithBaseEnv(baseEnv), withWorkerBinary(bins[i%2]))
+			if !res.Passed || res.Failure != nil || len(res.Modules) != 2 ||
+				res.Modules[0].Module != "Demo.Target" || res.Modules[1].Module != "Demo.Consumer" {
+				b.Fatalf("unexpected export-change ripple result: %+v", res)
+			}
+		}
+	})
 }

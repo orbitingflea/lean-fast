@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -362,7 +363,7 @@ func TestWorkspaceReverseDepsTrickyGraphsEquivalence(t *testing.T) {
 		pre := map[string]ModuleBaseline{
 			"T": {OleanExportHash: "pub-old", PrivateExportHash: "priv-old", AxiomDigest: "ax-old"},
 		}
-		gotFiles, gotMods, err := NextRippleTargets(plan, pre, wave, &rd, map[string]bool{})
+		gotFiles, gotMods, err := NextRippleTargets(plan, pre, wave, &rd, map[string]bool{}, nil)
 		if err != nil {
 			t.Fatalf("NextRippleTargets error: %v", err)
 		}
@@ -401,7 +402,7 @@ func TestWorkspaceReverseDepsTrickyGraphsEquivalence(t *testing.T) {
 			"A": {Module: "A", IsModule: true, OleanExportHash: "pub1", PrivateExportHash: "priv1", AxiomDigest: "ax1"},
 		}
 		var revPtr *WorkspaceReverseDeps
-		files, mods, err := NextRippleTargets(plan, pre, wave, &revPtr, nil)
+		files, mods, err := NextRippleTargets(plan, pre, wave, &revPtr, nil, nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -451,7 +452,7 @@ func TestWorkspaceReverseDepsTrickyGraphsEquivalence(t *testing.T) {
 			"Base": {Module: "Base", IsModule: true, OleanExportHash: "pub1", PrivateExportHash: "priv1", AxiomDigest: "ax1"},
 		}
 		promoted := map[string]bool{}
-		gotFiles1, gotMods1, err := NextRippleTargets(plan, pre, wave1, &rd, promoted)
+		gotFiles1, gotMods1, err := NextRippleTargets(plan, pre, wave1, &rd, promoted, nil)
 		if err != nil {
 			t.Fatalf("wave1 error: %v", err)
 		}
@@ -471,7 +472,7 @@ func TestWorkspaceReverseDepsTrickyGraphsEquivalence(t *testing.T) {
 		wave2 := map[string]ResolvedModuleArtifact{
 			"PrivMid": {Module: "PrivMid", IsModule: true, OleanExportHash: "pubM-new", PrivateExportHash: "privM-new", AxiomDigest: "axM"},
 		}
-		gotFiles2, gotMods2, err := NextRippleTargets(plan2, pre, wave2, &rd, promoted)
+		gotFiles2, gotMods2, err := NextRippleTargets(plan2, pre, wave2, &rd, promoted, nil)
 		if err != nil {
 			t.Fatalf("wave2 error: %v", err)
 		}
@@ -646,7 +647,7 @@ func TestNextRippleTargetsRandomizedEquivalence(t *testing.T) {
 		}
 
 		plan := &CheckPlan{Levels: levels}
-		gotFiles, gotMods, err := NextRippleTargets(plan, preBaseline, waveResolved, &rd, alreadyPromoted)
+		gotFiles, gotMods, err := NextRippleTargets(plan, preBaseline, waveResolved, &rd, alreadyPromoted, nil)
 		if err != nil {
 			t.Fatalf("trial %d: NextRippleTargets error: %v", trial, err)
 		}
@@ -872,4 +873,126 @@ func mapsCloneResolved(in map[string]ResolvedModuleArtifact) map[string]Resolved
 		out[k] = v
 	}
 	return out
+}
+
+func TestNextRippleTargetsLazyBuilder(t *testing.T) {
+	headers := map[string]ParsedHeader{
+		"Base": {IsModule: true},
+		"User": {IsModule: true, Imports: []leanlex.ImportSpec{{Module: "Base", IsExported: true}}},
+	}
+	built := buildTestRevDepsFromHeaders(headers, nil)
+
+	plan := &CheckPlan{
+		Layout: &ProjectLayout{ProjectRoot: "/unused/root", PackageName: "Pkg"},
+		Levels: [][]PlannedModule{{{Module: "Base", AbsFile: "/ws/Base.lean", IsTarget: true}}},
+	}
+	pre := map[string]ModuleBaseline{
+		"Base": {OleanExportHash: "pub1", PrivateExportHash: "priv1", AxiomDigest: "ax1"},
+		"User": {OleanExportHash: "pubU", UpstreamExportHashes: map[string]string{"Base": "pub1"}},
+	}
+
+	t.Run("skips_builder_and_ignores_builder_error_when_unchanged", func(t *testing.T) {
+		wave := map[string]ResolvedModuleArtifact{
+			"Base": {Module: "Base", IsModule: true, OleanExportHash: "pub1", PrivateExportHash: "priv1", AxiomDigest: "ax1"},
+		}
+		calls := 0
+		var revPtr *WorkspaceReverseDeps
+		files, mods, err := NextRippleTargets(plan, pre, wave, &revPtr, nil, func(*ProjectLayout) (*WorkspaceReverseDeps, error) {
+			calls++
+			return nil, errors.New("should not be called")
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(files) != 0 || len(mods) != 0 || calls != 0 || revPtr != nil {
+			t.Fatalf("expected builder skipped, got files=%v mods=%v calls=%d revPtr=%v", files, mods, calls, revPtr)
+		}
+	})
+
+	t.Run("invokes_builder_once_on_export_change_and_reuses_cache", func(t *testing.T) {
+		wave := map[string]ResolvedModuleArtifact{
+			"Base": {Module: "Base", IsModule: true, OleanExportHash: "pub2", PrivateExportHash: "priv2", AxiomDigest: "ax1"},
+		}
+		calls := 0
+		var revPtr *WorkspaceReverseDeps
+		builder := func(gotLayout *ProjectLayout) (*WorkspaceReverseDeps, error) {
+			calls++
+			if gotLayout != plan.Layout {
+				t.Fatalf("builder received unexpected layout: %+v", gotLayout)
+			}
+			return built, nil
+		}
+		gotFiles, gotMods, err := NextRippleTargets(plan, pre, wave, &revPtr, map[string]bool{}, builder)
+		if err != nil {
+			t.Fatalf("wave1 error: %v", err)
+		}
+		wantFiles, wantMods := refNextRippleTargets(plan, pre, wave, built, map[string]bool{})
+		if !reflect.DeepEqual(gotFiles, wantFiles) || !reflect.DeepEqual(gotMods, wantMods) {
+			t.Fatalf("mismatch: got %v/%v want %v/%v", gotFiles, gotMods, wantFiles, wantMods)
+		}
+		if calls != 1 || revPtr != built {
+			t.Fatalf("expected 1 builder call caching built graph, got calls=%d revPtr=%v", calls, revPtr)
+		}
+		if _, _, err := NextRippleTargets(plan, pre, wave, &revPtr, map[string]bool{"User": true}, builder); err != nil {
+			t.Fatalf("wave2 error: %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("expected cached revPtr reused without second builder call, got calls=%d", calls)
+		}
+	})
+
+	t.Run("propagates_builder_error_when_ripple_needed", func(t *testing.T) {
+		sentinel := errors.New("boom scan failed")
+		wave := map[string]ResolvedModuleArtifact{
+			"Base": {Module: "Base", IsModule: true, OleanExportHash: "pub2", PrivateExportHash: "priv2", AxiomDigest: "ax1"},
+		}
+		var revPtr *WorkspaceReverseDeps
+		_, _, err := NextRippleTargets(plan, pre, wave, &revPtr, nil, func(*ProjectLayout) (*WorkspaceReverseDeps, error) {
+			return nil, sentinel
+		})
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("expected sentinel error, got %v", err)
+		}
+		if revPtr != nil {
+			t.Fatalf("expected revPtr to remain nil on error, got %+v", revPtr)
+		}
+	})
+
+	t.Run("nil_builder_falls_back_to_uncached_scan", func(t *testing.T) {
+		root := t.TempDir()
+		pkgDir := filepath.Join(root, "Pkg")
+		if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		baseFile := filepath.Join(pkgDir, "Base.lean")
+		userFile := filepath.Join(pkgDir, "User.lean")
+		if err := os.WriteFile(baseFile, []byte("def x : Nat := 1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(userFile, []byte("import Pkg.Base\ndef y : Nat := x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		diskPlan := &CheckPlan{
+			Layout: &ProjectLayout{
+				ProjectRoot: root,
+				PackageName: "Pkg",
+				Libs:        []LibTargetSpec{{Name: "Pkg", SrcDir: root, Roots: []string{"Pkg"}}},
+			},
+			Levels: [][]PlannedModule{{{Module: "Pkg.Base", AbsFile: baseFile, IsTarget: true}}},
+		}
+		diskWave := map[string]ResolvedModuleArtifact{
+			"Pkg.Base": {Module: "Pkg.Base", OleanExportHash: "pub2", PrivateExportHash: "pub2", AxiomDigest: "ax1"},
+		}
+		var revPtr *WorkspaceReverseDeps
+		files, mods, err := NextRippleTargets(diskPlan, nil, diskWave, &revPtr, nil, nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !reflect.DeepEqual(mods, []string{"Pkg.User"}) || !reflect.DeepEqual(files, []string{userFile}) {
+			t.Fatalf("expected fallback scan to promote Pkg.User, got mods=%v files=%v", mods, files)
+		}
+		if revPtr == nil {
+			t.Fatal("expected fallback scan to populate revPtr")
+		}
+	})
 }

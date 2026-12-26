@@ -687,19 +687,32 @@ func (rip *rippleState) advance(
 	waveResolved map[string]workspace.ResolvedModuleArtifact,
 	metrics *stampMetrics,
 ) (bool, *abstract.Failure) {
-	if rip.revDeps == nil {
-		rd, rdErr := buildWorkspaceReverseDepsCached(ctx, revStore, plan.Layout, metrics)
-		if rdErr != nil {
-			if f := failureFromContext(ctx); f != nil {
-				return false, f
-			}
-			return false, makeFailure(abstract.ErrOther, false, "scan reverse dependencies: %v", rdErr)
-		}
-		rip.revDeps = rd
+	if f := failureFromContext(ctx); f != nil {
+		return false, f
 	}
-
-	nextTargets, nextMods, nErr := workspace.NextRippleTargets(plan, preBaseline, waveResolved, &rip.revDeps, rip.promoted)
+	var scanErr error
+	nextTargets, nextMods, nErr := workspace.NextRippleTargets(
+		plan,
+		preBaseline,
+		waveResolved,
+		&rip.revDeps,
+		rip.promoted,
+		func(layout *workspace.ProjectLayout) (*workspace.WorkspaceReverseDeps, error) {
+			rd, err := buildWorkspaceReverseDepsCached(ctx, revStore, layout, metrics)
+			if err != nil {
+				scanErr = err
+				return nil, err
+			}
+			return rd, nil
+		},
+	)
 	if nErr != nil {
+		if f := failureFromContext(ctx); f != nil {
+			return false, f
+		}
+		if scanErr != nil {
+			return false, makeFailure(abstract.ErrOther, false, "scan reverse dependencies: %v", scanErr)
+		}
 		return false, makeFailure(abstract.ErrOther, false, "compute reverse-dep ripple targets: %v", nErr)
 	}
 	if len(nextTargets) == 0 {
