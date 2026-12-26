@@ -23,6 +23,7 @@ type SourceAnalysis struct {
 	DefinesMetaprogram   bool
 	DefinesIOMetaprogram bool
 	InspectsAxioms       bool
+	PrintsProofs         bool
 	MentionsMinImports   bool
 }
 
@@ -51,7 +52,7 @@ func (a SourceAnalysis) ExecutesAmbientIO() bool {
 // NeedsDirectNoCache reports whether this module must bypass CAS and ProofCache on its own before
 // considering transitive imports.
 func (a SourceAnalysis) NeedsDirectNoCache() bool {
-	if a.HasEvalOrRunCmd || a.ExecutesAmbientIO() {
+	if a.PrintsProofs || a.HasEvalOrRunCmd || a.ExecutesAmbientIO() {
 		return true
 	}
 	hasTracked := len(a.LiteralGetEnvKeys) > 0 || len(a.LiteralIncludePaths) > 0
@@ -233,9 +234,12 @@ func AnalyzeSource(src []byte) SourceAnalysis {
 		}
 	}
 
-	if containsKeyword(masked, "#print") || containsAnyToken(masked, axiomInspectorTokens) {
+	out.InspectsAxioms = containsAnyToken(masked, axiomInspectorTokens)
+	forEachKeywordPos(masked, "#print", func(_, end int) bool {
 		out.InspectsAxioms = true
-	}
+		out.PrintsProofs = !hasWordAt(masked, skipWS(masked, end), "axioms")
+		return !out.PrintsProofs
+	})
 	for _, tok := range minImportsTokens {
 		if strings.Contains(masked, tok) {
 			out.MentionsMinImports = true

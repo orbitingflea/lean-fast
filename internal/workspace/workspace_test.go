@@ -1547,6 +1547,9 @@ func TestPrintRequiresUnstubbedImports(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !planModuleByName(t, plan, "Demo.Print").NeedsFailClosedNoCache {
+		t.Fatal("proof-only edits must refresh imported #print output")
+	}
 	for _, mod := range []string{"Demo.Base", "Demo.Mid"} {
 		if !planModuleByName(t, plan, mod).RequireUnstubbed {
 			t.Errorf("#print needs unstubbed %s", mod)

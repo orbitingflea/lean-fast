@@ -449,8 +449,11 @@ end Core
 }
 
 func TestPrintRequiresFullProofs(t *testing.T) {
-	if !AnalyzeSource([]byte("import Example\n#guard_msgs in #print Example.thm\n")).InspectsAxioms {
+	if a := AnalyzeSource([]byte("import Example\n#print axioms foo\n#guard_msgs in #print Example.thm\n")); !a.InspectsAxioms || !a.NeedsDirectNoCache() {
 		t.Fatal("#print needs full proofs from imported modules")
+	}
+	if a := AnalyzeSource([]byte("#print /- comment -/ axioms foo\n")); !a.InspectsAxioms || a.NeedsDirectNoCache() {
+		t.Fatal("#print axioms can reuse results keyed by axiom sets")
 	}
 	if AnalyzeSource([]byte("-- #print ignored\ndef s := \"#print ignored\"\n")).InspectsAxioms {
 		t.Fatal("comments and strings must not require full proofs")
