@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -1022,6 +1024,169 @@ func TestNextRippleTargetsLazyBuilder(t *testing.T) {
 		}
 		if revPtr == nil {
 			t.Fatal("expected fallback scan to populate revPtr")
+		}
+	})
+}
+
+func TestBaselineStoreConcurrentUpdate(t *testing.T) {
+	layout := &ProjectLayout{OverlayRoot: OverlayDir(t.TempDir())}
+
+	const initialCount = 20
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range initialCount {
+		wg.Go(func() {
+			name := fmt.Sprintf("Mod.%02d", i)
+			plan := &CheckPlan{Levels: [][]PlannedModule{{{Module: name, HasAnalysis: true}}}}
+			store := NewBaselineStore()
+			<-start
+			store.Update(
+				layout,
+				plan,
+				map[string]bool{name: true},
+				map[string]ResolvedModuleArtifact{name: {OleanExportHash: "v1-" + name}},
+			)
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	loaded := NewBaselineStore().Load(layout)
+	if len(loaded) != initialCount {
+		t.Fatalf("saved %d baseline records out of %d", len(loaded), initialCount)
+	}
+	for i := range initialCount {
+		name := fmt.Sprintf("Mod.%02d", i)
+		if got, want := loaded[name].OleanExportHash, "v1-"+name; got != want {
+			t.Fatalf("%s hash = %q, want %q", name, got, want)
+		}
+	}
+
+	// Second concurrent wave adds new modules while updating existing ones.
+	start2 := make(chan struct{})
+	for i := 15; i < 30; i++ {
+		wg.Go(func() {
+			name := fmt.Sprintf("Mod.%02d", i)
+			plan := &CheckPlan{Levels: [][]PlannedModule{{{Module: name, HasAnalysis: true}}}}
+			store := NewBaselineStore()
+			<-start2
+			store.Update(
+				layout,
+				plan,
+				map[string]bool{name: true},
+				map[string]ResolvedModuleArtifact{name: {OleanExportHash: "v2-" + name}},
+			)
+		})
+	}
+	close(start2)
+	wg.Wait()
+
+	loaded2 := NewBaselineStore().Load(layout)
+	if len(loaded2) != 30 {
+		t.Fatalf("saved %d baseline records out of 30", len(loaded2))
+	}
+	for i := range 15 {
+		name := fmt.Sprintf("Mod.%02d", i)
+		if got, want := loaded2[name].OleanExportHash, "v1-"+name; got != want {
+			t.Fatalf("%s hash = %q, want %q", name, got, want)
+		}
+	}
+	for i := 15; i < 30; i++ {
+		name := fmt.Sprintf("Mod.%02d", i)
+		if got, want := loaded2[name].OleanExportHash, "v2-"+name; got != want {
+			t.Fatalf("%s hash = %q, want %q", name, got, want)
+		}
+	}
+}
+
+func TestBaselineStoreUpdateLockContentionAndTimeout(t *testing.T) {
+	t.Run("waits_for_external_holder_and_merges", func(t *testing.T) {
+		wtDir := t.TempDir()
+		layout := &ProjectLayout{OverlayRoot: OverlayDir(wtDir)}
+		hashesPath := filepath.Join(wtDir, "last_hashes.json")
+
+		unlock, err := fsutil.AcquireFileLock(context.Background(), hashesPath+".lock")
+		if errors.Is(err, fsutil.ErrFlockUnsupported) {
+			t.Skip("flock unsupported on this platform")
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			plan := &CheckPlan{Levels: [][]PlannedModule{{{Module: "Demo.B", HasAnalysis: true}}}}
+			NewBaselineStore().Update(
+				layout,
+				plan,
+				map[string]bool{"Demo.B": true},
+				map[string]ResolvedModuleArtifact{"Demo.B": {OleanExportHash: "pub-b"}},
+			)
+		}()
+
+		// Give Update time to block on the held lock before the holder writes Demo.A.
+		time.Sleep(20 * time.Millisecond)
+		select {
+		case <-done:
+			unlock()
+			t.Fatal("Update returned while baseline lock was still held")
+		default:
+		}
+		if err := fsutil.WriteJSONAtomic(hashesPath, map[string]ModuleBaseline{
+			"Demo.A": {OleanExportHash: "pub-a"},
+		}); err != nil {
+			unlock()
+			t.Fatal(err)
+		}
+		unlock()
+
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Update did not finish after baseline lock release")
+		}
+
+		loaded := NewBaselineStore().Load(layout)
+		if loaded["Demo.A"].OleanExportHash != "pub-a" || loaded["Demo.B"].OleanExportHash != "pub-b" {
+			t.Fatalf("expected merged baseline with Demo.A and Demo.B, got %+v", loaded)
+		}
+	})
+
+	t.Run("timeout_skips_write_without_clobbering", func(t *testing.T) {
+		prevTimeout := baselineLockTimeout
+		baselineLockTimeout = 40 * time.Millisecond
+		t.Cleanup(func() { baselineLockTimeout = prevTimeout })
+
+		wtDir := t.TempDir()
+		layout := &ProjectLayout{OverlayRoot: OverlayDir(wtDir)}
+		hashesPath := filepath.Join(wtDir, "last_hashes.json")
+		if err := fsutil.WriteJSONAtomic(hashesPath, map[string]ModuleBaseline{
+			"Demo.A": {OleanExportHash: "pub-a"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		unlock, err := fsutil.AcquireFileLock(context.Background(), hashesPath+".lock")
+		if errors.Is(err, fsutil.ErrFlockUnsupported) {
+			t.Skip("flock unsupported on this platform")
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unlock()
+
+		plan := &CheckPlan{Levels: [][]PlannedModule{{{Module: "Demo.B", HasAnalysis: true}}}}
+		NewBaselineStore().Update(
+			layout,
+			plan,
+			map[string]bool{"Demo.B": true},
+			map[string]ResolvedModuleArtifact{"Demo.B": {OleanExportHash: "pub-b"}},
+		)
+
+		loaded := NewBaselineStore().Load(layout)
+		if len(loaded) != 1 || loaded["Demo.A"].OleanExportHash != "pub-a" {
+			t.Fatalf("timed-out Update must leave existing baseline intact, got %+v", loaded)
 		}
 	})
 }

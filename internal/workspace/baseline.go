@@ -2,7 +2,9 @@ package workspace
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"maps"
 	"os"
@@ -10,6 +12,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/orbitingflea/lean-fast/internal/fsutil"
 	"github.com/orbitingflea/lean-fast/internal/leanlex"
@@ -93,10 +97,31 @@ type cachedBaselineFile struct {
 	data  map[string]ModuleBaseline
 }
 
-// BaselineStore persists per-worktree `last_hashes.json` baselines. It is not
-// safe for concurrent use; each Check call owns one and uses it serially.
+// BaselineStore persists per-worktree `last_hashes.json` baselines. A single
+// instance is not safe for concurrent use (each Check call owns one and uses it
+// serially); Update serializes concurrent writers to the same baseline file
+// across stores and processes via an advisory file lock.
 type BaselineStore struct {
 	files map[string]cachedBaselineFile
+}
+
+var (
+	baselineLockTimeout = 30 * time.Second
+	baselineFallbackMu  sync.Mutex
+)
+
+func lockBaselinePath(p string) (func(), bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), baselineLockTimeout)
+	defer cancel()
+	unlock, err := fsutil.AcquireFileLock(ctx, p+".lock")
+	if err == nil {
+		return unlock, true
+	}
+	if errors.Is(err, fsutil.ErrFlockUnsupported) {
+		baselineFallbackMu.Lock()
+		return baselineFallbackMu.Unlock, true
+	}
+	return nil, false
 }
 
 // NewBaselineStore initializes a BaselineStore.
@@ -255,12 +280,36 @@ func (b *BaselineStore) Update(
 	if wtRootDir == "" {
 		return
 	}
+	hasCandidate := false
+	for _, lvl := range plan.Levels {
+		for _, pm := range lvl {
+			if !okMods[pm.Module] {
+				continue
+			}
+			if _, ok := resolved[pm.Module]; ok {
+				hasCandidate = true
+				break
+			}
+		}
+		if hasCandidate {
+			break
+		}
+	}
+	if !hasCandidate {
+		return
+	}
+	cleanHead := gitCleanHeadCommit(layout.ProjectRoot)
 	p := filepath.Join(wtRootDir, "last_hashes.json")
+	unlock, ok := lockBaselinePath(p)
+	if !ok {
+		return
+	}
+	defer unlock()
+
 	existing, existed := b.readPath(p)
 	if !existed {
 		existing = make(map[string]ModuleBaseline)
 	}
-	cleanHead := gitCleanHeadCommit(layout.ProjectRoot)
 	dirty := false
 	for _, lvl := range plan.Levels {
 		for _, pm := range lvl {
