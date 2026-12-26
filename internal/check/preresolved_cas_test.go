@@ -1,0 +1,639 @@
+package check
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/orbitingflea/lean-fast/abstract"
+	"github.com/orbitingflea/lean-fast/internal/store"
+	"github.com/orbitingflea/lean-fast/internal/tickets"
+	"github.com/orbitingflea/lean-fast/internal/workspace"
+)
+
+func seedModuleCASBundle(
+	t testing.TB,
+	cacheDir string,
+	layout *workspace.ProjectLayout,
+	pkgName string,
+	pm workspace.PlannedModule,
+	resolved map[string]workspace.ResolvedModuleArtifact,
+	expHash string,
+	unstubbed bool,
+	withIR bool,
+) (casKey string, metaPath string, oleanParts []string, irParts []string) {
+	t.Helper()
+	casKey = workspace.ComputeModuleCASKeyForModule(layout.Toolchain.Digest, pkgName, pm, resolved)
+	ovLib := workspace.ModuleCASOverlayLib(cacheDir, casKey)
+	base := workspace.ModuleArtifactBase(string(ovLib), pm.Module)
+	if err := os.MkdirAll(filepath.Dir(base), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oleanParts = []string{base}
+	if pm.Header.IsModule {
+		oleanParts = append(oleanParts, base+".server", base+".private")
+	}
+	for _, p := range oleanParts {
+		if err := os.WriteFile(p, []byte("cas-olean-"+pm.Module), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if pm.Header.IsModule && (withIR || pm.NeedsRuntimeIR) {
+		sigP := strings.TrimSuffix(base, ".olean") + ".ir.sig"
+		irP := strings.TrimSuffix(base, ".olean") + ".ir"
+		irParts = []string{sigP, irP}
+		for _, p := range irParts {
+			if err := os.WriteFile(p, []byte("cas-ir-"+pm.Module), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	upExp := make(map[string]string, len(pm.TransitiveDeps))
+	for _, td := range pm.TransitiveDeps {
+		upExp[td] = workspace.EffectiveUpstreamExportHash(&pm, td, resolved[td])
+	}
+	var upstreamAxiomDigests map[string]string
+	if pm.InspectsAxioms {
+		upstreamAxiomDigests = workspace.BuildUpstreamAxiomDigests(pm.TransitiveDeps, resolved)
+	}
+	meta := workspace.FastModuleMeta{
+		SchemaVersion:        workspace.FastMetaSchemaVersion,
+		Module:               pm.Module,
+		IsModule:             pm.Header.IsModule,
+		HeaderPrelude:        pm.Header.Prelude,
+		DirectImports:        pm.Header.Imports,
+		HeaderRootStatus:     pm.HeaderRootStatus,
+		HeaderRootHash:       pm.HeaderRootHash,
+		WroteIR:              pm.NeedsRuntimeIR || len(irParts) > 0,
+		SourceHash:           pm.SourceHash.Hex(),
+		SemanticOptsHash:     pm.OptsHash.Hex(),
+		UpstreamExportHashes: upExp,
+		OleanExportHash:      expHash,
+		PrivateExportHash:    expHash,
+		ModuleAutomationHash: "auto-" + expHash,
+		AxiomDigest:          "ax-" + expHash,
+		UpstreamAxiomDigests: upstreamAxiomDigests,
+		Unstubbed:            unstubbed,
+		BackendCompiled:      true,
+		HasStubbedTheorems:   !unstubbed,
+		OleanParts:           oleanParts,
+		IRParts:              irParts,
+	}
+	if err := workspace.SaveFastModuleMeta(ovLib, meta); err != nil {
+		t.Fatal(err)
+	}
+	return casKey, workspace.ModuleMetaPath(ovLib, pm.Module), oleanParts, irParts
+}
+
+func TestPreResolvedCASReuseSkipsFastmetaReloadAndTouchesStore(t *testing.T) {
+	projDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{
+		"Demo/Base.lean": "module\npublic def baseVal : Nat := 1\n",
+		"Demo/Meta.lean": "import Demo.Base\ndef metaVal : Nat := baseVal\n",
+	})
+	clientEnv := buildClientEnv(baseEnv, nil)
+	ctx := context.Background()
+
+	coldPlan, err := workspace.PlanCheck(ctx, cacheDir, workspace.CheckPlanInput{
+		WorktreeDir: projDir,
+		All:         true,
+		ClientEnv:   clientEnv,
+	})
+	if err != nil {
+		t.Fatalf("cold PlanCheck: %v", err)
+	}
+	resolvedSeed := make(map[string]workspace.ResolvedModuleArtifact)
+	metaPaths := make(map[string]string)
+	casKeys := make(map[string]string)
+	for _, lvl := range coldPlan.Levels {
+		for _, pm := range lvl {
+			exp := "exp-" + pm.Module
+			key, mPath, oParts, iParts := seedModuleCASBundle(t, cacheDir, coldPlan.Layout, coldPlan.Layout.PackageName, pm, resolvedSeed, exp, true, pm.NeedsRuntimeIR)
+			casKeys[pm.Module] = key
+			metaPaths[pm.Module] = mPath
+			resolvedSeed[pm.Module] = workspace.ResolvedModuleArtifact{
+				Module:               pm.Module,
+				IsModule:             pm.Header.IsModule,
+				BaseOleanPath:        oParts[0],
+				OleanParts:           oParts,
+				IRParts:              iParts,
+				OleanExportHash:      exp,
+				PrivateExportHash:    exp,
+				ModuleAutomationHash: "auto-" + exp,
+				AxiomDigest:          "ax-" + exp,
+				Unstubbed:            true,
+				BackendCompiled:      true,
+			}
+		}
+	}
+
+	warmPlan, err := workspace.PlanCheck(ctx, cacheDir, workspace.CheckPlanInput{
+		WorktreeDir: projDir,
+		All:         true,
+		ClientEnv:   clientEnv,
+	})
+	if err != nil {
+		t.Fatalf("warm PlanCheck: %v", err)
+	}
+	for _, lvl := range warmPlan.Levels {
+		for _, pm := range lvl {
+			if pm.InitialPlan != workspace.PlanSkipOverlay || pm.PreResolved == nil || pm.PreResolvedCASKey != casKeys[pm.Module] {
+				t.Fatalf("%s: expected PlanSkipOverlay with PreResolvedCASKey=%q, got plan=%s key=%q", pm.Module, casKeys[pm.Module], pm.InitialPlan, pm.PreResolvedCASKey)
+			}
+		}
+	}
+
+	for mod, mPath := range metaPaths {
+		if err := os.Remove(mPath); err != nil {
+			t.Fatalf("remove fastmeta for %s: %v", mod, err)
+		}
+	}
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	st, err := store.Open(cacheDir, store.WithNow(func() time.Time { return now }))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	callLog := filepath.Join(t.TempDir(), "calls")
+	bin := makeFakeWorker(t, fakeWorkerSpec{CallCountPath: callLog})
+	w := &waveExecContext{
+		store:     st,
+		cacheDir:  cacheDir,
+		canonProj: projDir,
+		baseEnv:   baseEnv,
+		clientEnv: clientEnv,
+		opts:      checkOptions{workerBin: bin},
+	}
+
+	mods, okMods, gotRes, allOK, wroteCache, fail := w.executePlan(ctx, warmPlan)
+	if !allOK || fail != nil || len(mods) != 2 || len(okMods) != 2 {
+		t.Fatalf("executePlan failed: allOK=%v fail=%v mods=%+v", allOK, fail, mods)
+	}
+	if !wroteCache {
+		t.Fatalf("expected unregistered CAS bundle to be registered (wroteCache=true)")
+	}
+	if countLines(t, callLog) != 0 {
+		t.Fatalf("expected zero worker spawns on pre-resolved CAS hit, got %d", countLines(t, callLog))
+	}
+	for _, m := range mods {
+		if !m.Passed || !m.ModuleCacheHit {
+			t.Fatalf("expected passed cache hit for %s, got %+v", m.Module, m)
+		}
+	}
+	for mod, key := range casKeys {
+		if gotRes[mod].OleanExportHash != "exp-"+mod {
+			t.Fatalf("%s: got export hash %q, want %q", mod, gotRes[mod].OleanExportHash, "exp-"+mod)
+		}
+		touched, err := st.TouchModule(ctx, key)
+		if err != nil || !touched {
+			t.Fatalf("%s: expected bundle registered in store, touched=%v err=%v", mod, touched, err)
+		}
+	}
+
+	now = now.Add(time.Hour)
+	mods2, _, _, allOK2, wroteCache2, fail2 := w.executePlan(ctx, warmPlan)
+	if !allOK2 || fail2 != nil || len(mods2) != 2 || wroteCache2 {
+		t.Fatalf("second executePlan should touch existing rows without re-registering: allOK=%v fail=%v wroteCache=%v", allOK2, fail2, wroteCache2)
+	}
+}
+
+func TestPreResolvedCASFallbackOnDeletedArtifactsBetweenPlanAndExecute(t *testing.T) {
+	cases := []struct {
+		name           string
+		files          map[string]string
+		deleteMod      string
+		deletePart     string
+		wantCacheHit   bool
+		wantWorkerCall int
+		wantIRParts    int
+	}{
+		{
+			name:           "deleted_olean_non_module",
+			files:          map[string]string{"Demo/A.lean": "def a : Nat := 1\n"},
+			deleteMod:      "Demo.A",
+			deletePart:     "olean",
+			wantCacheHit:   false,
+			wantWorkerCall: 1,
+		},
+		{
+			name:           "deleted_olean_private_module",
+			files:          map[string]string{"Demo/A.lean": "module\npublic def a : Nat := 1\n"},
+			deleteMod:      "Demo.A",
+			deletePart:     "private",
+			wantCacheHit:   false,
+			wantWorkerCall: 1,
+		},
+		{
+			name: "deleted_required_ir_module",
+			files: map[string]string{
+				"Demo/A.lean": "module\npublic def a : Nat := 1\n",
+				"Demo/B.lean": "import Demo.A\ndef b : Nat := a\n",
+			},
+			deleteMod:      "Demo.A",
+			deletePart:     "ir",
+			wantCacheHit:   false,
+			wantWorkerCall: 1,
+		},
+		{
+			name:           "deleted_optional_ir_reloads_without_dangling_ir",
+			files:          map[string]string{"Demo/A.lean": "module\npublic def a : Nat := 1\n"},
+			deleteMod:      "Demo.A",
+			deletePart:     "ir",
+			wantCacheHit:   true,
+			wantWorkerCall: 0,
+			wantIRParts:    0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			projDir, cacheDir, baseEnv := makeFakeProject(t, tc.files)
+			clientEnv := buildClientEnv(baseEnv, nil)
+			ctx := context.Background()
+
+			coldPlan, err := workspace.PlanCheck(ctx, cacheDir, workspace.CheckPlanInput{
+				WorktreeDir: projDir,
+				All:         true,
+				ClientEnv:   clientEnv,
+			})
+			if err != nil {
+				t.Fatalf("cold PlanCheck: %v", err)
+			}
+			resolvedSeed := make(map[string]workspace.ResolvedModuleArtifact)
+			oleanByMod := make(map[string][]string)
+			irByMod := make(map[string][]string)
+			for _, lvl := range coldPlan.Levels {
+				for _, pm := range lvl {
+					exp := "exp-" + pm.Module
+					_, _, oParts, iParts := seedModuleCASBundle(t, cacheDir, coldPlan.Layout, coldPlan.Layout.PackageName, pm, resolvedSeed, exp, true, pm.Header.IsModule)
+					oleanByMod[pm.Module] = oParts
+					irByMod[pm.Module] = iParts
+					resolvedSeed[pm.Module] = workspace.ResolvedModuleArtifact{
+						Module:               pm.Module,
+						IsModule:             pm.Header.IsModule,
+						BaseOleanPath:        oParts[0],
+						OleanParts:           oParts,
+						IRParts:              iParts,
+						OleanExportHash:      exp,
+						PrivateExportHash:    exp,
+						ModuleAutomationHash: "auto-" + exp,
+						AxiomDigest:          "ax-" + exp,
+						Unstubbed:            true,
+						BackendCompiled:      true,
+					}
+				}
+			}
+
+			warmPlan, err := workspace.PlanCheck(ctx, cacheDir, workspace.CheckPlanInput{
+				WorktreeDir: projDir,
+				All:         true,
+				ClientEnv:   clientEnv,
+			})
+			if err != nil {
+				t.Fatalf("warm PlanCheck: %v", err)
+			}
+
+			var victim string
+			switch tc.deletePart {
+			case "olean":
+				victim = oleanByMod[tc.deleteMod][0]
+			case "private":
+				victim = oleanByMod[tc.deleteMod][2]
+			case "ir":
+				victim = irByMod[tc.deleteMod][1]
+			}
+			if err := os.Remove(victim); err != nil {
+				t.Fatalf("remove %s: %v", victim, err)
+			}
+
+			callLog := filepath.Join(t.TempDir(), "calls")
+			bin := makeFakeWorker(t, fakeWorkerSpec{
+				CallCountPath: callLog,
+				ExportHashByMod: map[string]string{
+					tc.deleteMod: "exp-" + tc.deleteMod,
+				},
+			})
+			session, _, acqFail := tickets.AcquireSession(ctx, cacheDir, 0)
+			if acqFail != nil {
+				t.Fatalf("AcquireSession: %+v", acqFail)
+			}
+			defer func() { _ = session.Release() }()
+			st, err := store.Open(cacheDir)
+			if err != nil {
+				t.Fatalf("store.Open: %v", err)
+			}
+			defer func() { _ = st.Close() }()
+
+			temps := runTempDirs{cacheDir: cacheDir}
+			defer temps.cleanup()
+			w := &waveExecContext{
+				store:            st,
+				gate:             &subprocessGate{qBudget: &queueBudget{}, session: session},
+				cacheDir:         cacheDir,
+				canonProj:        projDir,
+				baseEnv:          baseEnv,
+				clientEnv:        clientEnv,
+				ensureScratchLib: temps.ensureScratchLib,
+				addCleanupDir:    temps.addCleanupDir,
+				opts:             checkOptions{workerBin: bin},
+			}
+			mods, _, gotRes, allOK, _, fail := w.executePlan(ctx, warmPlan)
+			if !allOK || fail != nil {
+				t.Fatalf("executePlan failed: allOK=%v fail=%v mods=%+v", allOK, fail, mods)
+			}
+			if gotCalls := countLines(t, callLog); gotCalls != tc.wantWorkerCall {
+				t.Fatalf("worker calls = %d, want %d", gotCalls, tc.wantWorkerCall)
+			}
+			for _, m := range mods {
+				if string(m.Module) != tc.deleteMod {
+					continue
+				}
+				if m.ModuleCacheHit != tc.wantCacheHit {
+					t.Fatalf("%s: ModuleCacheHit = %v, want %v", tc.deleteMod, m.ModuleCacheHit, tc.wantCacheHit)
+				}
+			}
+			if tc.wantCacheHit && len(gotRes[tc.deleteMod].IRParts) != tc.wantIRParts {
+				t.Fatalf("%s: IRParts = %v, want len %d", tc.deleteMod, gotRes[tc.deleteMod].IRParts, tc.wantIRParts)
+			}
+		})
+	}
+}
+
+func TestPreResolvedCASFallbackOnKeyMismatchAndNeedUnstubbed(t *testing.T) {
+	t.Run("package_name_key_mismatch_falls_back_to_recomputed_key", func(t *testing.T) {
+		projDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{
+			"Demo/A.lean": "def a : Nat := 1\n",
+		})
+		clientEnv := buildClientEnv(baseEnv, nil)
+		ctx := context.Background()
+
+		plan, err := workspace.PlanCheck(ctx, cacheDir, workspace.CheckPlanInput{
+			WorktreeDir: projDir,
+			All:         true,
+			ClientEnv:   clientEnv,
+		})
+		if err != nil {
+			t.Fatalf("PlanCheck: %v", err)
+		}
+		pm := &plan.Levels[0][0]
+		planKey, _, planOlean, _ := seedModuleCASBundle(t, cacheDir, plan.Layout, "pkg-plan", *pm, nil, "exp-plan", true, false)
+		execKey, _, _, _ := seedModuleCASBundle(t, cacheDir, plan.Layout, plan.Layout.PackageName, *pm, nil, "exp-exec", true, false)
+		if planKey == execKey {
+			t.Fatalf("expected distinct CAS keys for distinct package names")
+		}
+		pm.InitialPlan = workspace.PlanSkipOverlay
+		pm.PreResolvedCASKey = planKey
+		pm.PreResolved = &workspace.ResolvedModuleArtifact{
+			Module:          pm.Module,
+			BaseOleanPath:   planOlean[0],
+			OleanParts:      planOlean,
+			OleanExportHash: "exp-plan",
+			AxiomDigest:     "ax-exp-plan",
+			Unstubbed:       true,
+			BackendCompiled: true,
+		}
+
+		w := &waveExecContext{
+			cacheDir:  cacheDir,
+			canonProj: projDir,
+			baseEnv:   baseEnv,
+			clientEnv: clientEnv,
+		}
+		mods, _, gotRes, allOK, _, fail := w.executePlan(ctx, plan)
+		if !allOK || fail != nil || len(mods) != 1 || !mods[0].ModuleCacheHit {
+			t.Fatalf("executePlan failed: allOK=%v fail=%v mods=%+v", allOK, fail, mods)
+		}
+		if got := gotRes["Demo.A"].OleanExportHash; got != "exp-exec" {
+			t.Fatalf("expected fallback to recomputed CAS key (exp-exec), got %q", got)
+		}
+	})
+
+	t.Run("need_unstubbed_rejects_stubbed_preresolved_hit", func(t *testing.T) {
+		projDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{
+			"Demo/A.lean": "def a : Nat := 1\n",
+		})
+		clientEnv := buildClientEnv(baseEnv, nil)
+		ctx := context.Background()
+
+		coldPlan, err := workspace.PlanCheck(ctx, cacheDir, workspace.CheckPlanInput{
+			WorktreeDir: projDir,
+			All:         true,
+			ClientEnv:   clientEnv,
+		})
+		if err != nil {
+			t.Fatalf("cold PlanCheck: %v", err)
+		}
+		pm := coldPlan.Levels[0][0]
+		seedModuleCASBundle(t, cacheDir, coldPlan.Layout, coldPlan.Layout.PackageName, pm, nil, "exp-stubbed", false, false)
+
+		warmPlan, err := workspace.PlanCheck(ctx, cacheDir, workspace.CheckPlanInput{
+			WorktreeDir: projDir,
+			All:         true,
+			ClientEnv:   clientEnv,
+		})
+		if err != nil {
+			t.Fatalf("warm PlanCheck: %v", err)
+		}
+		if warmPlan.Levels[0][0].InitialPlan != workspace.PlanSkipOverlay || warmPlan.Levels[0][0].PreResolved == nil {
+			t.Fatalf("expected PlanSkipOverlay for stubbed CAS entry, got %+v", warmPlan.Levels[0][0])
+		}
+
+		callLog := filepath.Join(t.TempDir(), "calls")
+		bin := makeFakeWorker(t, fakeWorkerSpec{CallCountPath: callLog, ExportHash: "exp-unstubbed"})
+		session, _, acqFail := tickets.AcquireSession(ctx, cacheDir, 0)
+		if acqFail != nil {
+			t.Fatalf("AcquireSession: %+v", acqFail)
+		}
+		defer func() { _ = session.Release() }()
+		st, err := store.Open(cacheDir)
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		temps := runTempDirs{cacheDir: cacheDir}
+		defer temps.cleanup()
+		w := &waveExecContext{
+			store:            st,
+			gate:             &subprocessGate{qBudget: &queueBudget{}, session: session},
+			cacheDir:         cacheDir,
+			canonProj:        projDir,
+			baseEnv:          baseEnv,
+			clientEnv:        clientEnv,
+			req:              abstract.CheckRequest{ExportOleanDir: abstract.DirPath(t.TempDir())},
+			ensureScratchLib: temps.ensureScratchLib,
+			addCleanupDir:    temps.addCleanupDir,
+			opts:             checkOptions{workerBin: bin},
+		}
+		mods, _, gotRes, allOK, _, fail := w.executePlan(ctx, warmPlan)
+		if !allOK || fail != nil || len(mods) != 1 {
+			t.Fatalf("executePlan failed: allOK=%v fail=%v mods=%+v", allOK, fail, mods)
+		}
+		if mods[0].ModuleCacheHit || countLines(t, callLog) != 1 {
+			t.Fatalf("expected unstubbed worker fallback, hit=%v calls=%d", mods[0].ModuleCacheHit, countLines(t, callLog))
+		}
+		if !gotRes["Demo.A"].Unstubbed || gotRes["Demo.A"].HasStubbedTheorems {
+			t.Fatalf("expected unstubbed resolved artifact, got %+v", gotRes["Demo.A"])
+		}
+	})
+
+	t.Run("donor_hit_unchanged_and_does_not_touch_store", func(t *testing.T) {
+		projDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{
+			"Demo/A.lean": "def a : Nat := 1\n",
+		})
+		clientEnv := buildClientEnv(baseEnv, nil)
+		ctx := context.Background()
+
+		donorLib := filepath.Join(t.TempDir(), "donor", "lib", "lean")
+		donorBase := workspace.ModuleArtifactBase(donorLib, "Demo.A")
+		if err := os.MkdirAll(filepath.Dir(donorBase), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(donorBase, []byte("donor-olean"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		plan, err := workspace.PlanCheck(ctx, cacheDir, workspace.CheckPlanInput{
+			WorktreeDir: projDir,
+			All:         true,
+			ClientEnv:   clientEnv,
+		})
+		if err != nil {
+			t.Fatalf("PlanCheck: %v", err)
+		}
+		plan.Layout.DonorLocalBuildDir = workspace.ReadOnlySearchDir(donorLib)
+		pm := &plan.Levels[0][0]
+		pm.InitialPlan = workspace.PlanLinkDonor
+		pm.PreResolvedCASKey = ""
+		pm.PreResolved = &workspace.ResolvedModuleArtifact{
+			Module:           "Demo.A",
+			BaseOleanPath:    donorBase,
+			OleanParts:       []string{donorBase},
+			OleanExportHash:  "exp-donor",
+			AxiomDigest:      "ax-donor",
+			Unstubbed:        true,
+			BackendCompiled:  true,
+			DonorTraceLoaded: true,
+		}
+
+		st, err := store.Open(cacheDir)
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		w := &waveExecContext{
+			store:     st,
+			cacheDir:  cacheDir,
+			canonProj: projDir,
+			baseEnv:   baseEnv,
+			clientEnv: clientEnv,
+		}
+		mods, _, gotRes, allOK, wroteCache, fail := w.executePlan(ctx, plan)
+		if !allOK || fail != nil || len(mods) != 1 || !mods[0].ModuleCacheHit || wroteCache {
+			t.Fatalf("expected donor hit without store writes: allOK=%v fail=%v wroteCache=%v mods=%+v", allOK, fail, wroteCache, mods)
+		}
+		if got := gotRes["Demo.A"].OleanExportHash; got != "exp-donor" {
+			t.Fatalf("expected donor export hash, got %q", got)
+		}
+	})
+}
+
+func BenchmarkCheckWarmAll1000Modules(b *testing.B) {
+	runShape := func(b *testing.B, layers, perLayer int) {
+		total := layers * perLayer
+		files := make(map[string]string, total)
+		for lv := 0; lv < layers; lv++ {
+			for i := 0; i < perLayer; i++ {
+				var sb strings.Builder
+				if lv > 0 {
+					fmt.Fprintf(&sb, "import Demo.L%02d.M%03d\n", lv-1, i)
+					fmt.Fprintf(&sb, "import Demo.L%02d.M%03d\n", lv-1, (i+1)%perLayer)
+				}
+				fmt.Fprintf(&sb, "def v_%d_%d : Nat := %d\n", lv, i, lv*perLayer+i)
+				files[fmt.Sprintf("Demo/L%02d/M%03d.lean", lv, i)] = sb.String()
+			}
+		}
+		projDir, cacheDir, baseEnv := makeFakeProject(b, files)
+		clientEnv := buildClientEnv(baseEnv, nil)
+		ctx := context.Background()
+		coldPlan, err := workspace.PlanCheck(ctx, cacheDir, workspace.CheckPlanInput{
+			WorktreeDir: projDir,
+			All:         true,
+			ClientEnv:   clientEnv,
+		})
+		if err != nil {
+			b.Fatalf("cold PlanCheck: %v", err)
+		}
+		resolvedSeed := make(map[string]workspace.ResolvedModuleArtifact, total)
+		for _, lvl := range coldPlan.Levels {
+			for _, pm := range lvl {
+				sum := sha256.Sum256([]byte(pm.Module + ":" + string(pm.Source)))
+				exp := hex.EncodeToString(sum[:])
+				_, _, oParts, iParts := seedModuleCASBundle(b, cacheDir, coldPlan.Layout, coldPlan.Layout.PackageName, pm, resolvedSeed, exp, true, pm.NeedsRuntimeIR)
+				resolvedSeed[pm.Module] = workspace.ResolvedModuleArtifact{
+					Module:               pm.Module,
+					IsModule:             pm.Header.IsModule,
+					BaseOleanPath:        oParts[0],
+					OleanParts:           oParts,
+					IRParts:              iParts,
+					OleanExportHash:      exp,
+					PrivateExportHash:    exp,
+					ModuleAutomationHash: "auto-" + exp,
+					AxiomDigest:          "ax-" + exp,
+					Unstubbed:            true,
+					BackendCompiled:      true,
+				}
+			}
+		}
+
+		callLog := filepath.Join(b.TempDir(), "calls")
+		bin := makeFakeWorker(b, fakeWorkerSpec{CallCountPath: callLog})
+		cfg := abstract.Config{
+			ProjectDir: abstract.DirPath(projDir),
+			CacheDir:   abstract.DirPath(cacheDir),
+		}
+		req := abstract.CheckRequest{CheckAll: true}
+		warmRes := Check(ctx, cfg, req, WithBaseEnv(baseEnv), withWorkerBinary(bin))
+		if !warmRes.Passed || warmRes.Failure != nil || len(warmRes.Modules) != total {
+			b.Fatalf("warmup Check failed: passed=%v mods=%d failure=%+v", warmRes.Passed, len(warmRes.Modules), warmRes.Failure)
+		}
+		for _, m := range warmRes.Modules {
+			if !m.ModuleCacheHit {
+				b.Fatalf("expected warmup cache hit for %s", m.Module)
+			}
+		}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res := Check(ctx, cfg, req, WithBaseEnv(baseEnv), withWorkerBinary(bin))
+			if !res.Passed || res.Failure != nil || len(res.Modules) != total {
+				b.Fatalf("warm Check failed: passed=%v mods=%d failure=%+v", res.Passed, len(res.Modules), res.Failure)
+			}
+			for _, m := range res.Modules {
+				if !m.ModuleCacheHit {
+					b.Fatalf("expected cache hit for %s", m.Module)
+				}
+			}
+		}
+		b.StopTimer()
+		if _, err := os.Stat(callLog); !os.IsNotExist(err) {
+			b.Fatalf("expected zero worker spawns during warm benchmark, stat err=%v", err)
+		}
+	}
+
+	b.Run("Layered10x100", func(b *testing.B) {
+		runShape(b, 10, 100)
+	})
+	b.Run("Deep25x40", func(b *testing.B) {
+		runShape(b, 25, 40)
+	})
+}

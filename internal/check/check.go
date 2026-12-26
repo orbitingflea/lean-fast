@@ -1086,7 +1086,7 @@ func (w *waveExecContext) executeModule(
 	m.setupSpec = layout.SetupSpecForFile(pm.AbsFile)
 	if m.canPersistCAS {
 		m.casKey = workspace.ComputeModuleCASKeyForModule(layout.Toolchain.Digest, m.setupSpec.PackageName, *pm, resolved)
-		if art, registered, ok := m.matchCAS(ctx); ok {
+		if art, registered, ok := m.matchCAS(ctx, true); ok {
 			return m.cacheHit(art, registered)
 		}
 	}
@@ -1151,8 +1151,13 @@ func (m *moduleJob) failed(f *abstract.Failure, peakMiB abstract.MiB, elapsed ti
 
 // matchCAS finds a CAS entry valid for this module, touching it in the store
 // or registering it when the store has no row for it.
-func (m *moduleJob) matchCAS(ctx context.Context) (art workspace.ResolvedModuleArtifact, registered, ok bool) {
-	art, ok = workspace.MatchCASArtifactWithKey(m.w.cacheDir, m.casKey, *m.pm, m.resolved)
+func (m *moduleJob) matchCAS(ctx context.Context, allowPreResolved bool) (art workspace.ResolvedModuleArtifact, registered, ok bool) {
+	if allowPreResolved {
+		art, ok = m.preResolvedCASArtifact()
+	}
+	if !ok {
+		art, ok = workspace.MatchCASArtifactWithKey(m.w.cacheDir, m.casKey, *m.pm, m.resolved)
+	}
 	if !ok || (m.needUnstubbed && (!art.Unstubbed || art.HasStubbedTheorems)) {
 		return workspace.ResolvedModuleArtifact{}, false, false
 	}
@@ -1162,6 +1167,58 @@ func (m *moduleJob) matchCAS(ctx context.Context) (art workspace.ResolvedModuleA
 		}
 	}
 	return art, registered, true
+}
+
+func (m *moduleJob) preResolvedCASArtifact() (workspace.ResolvedModuleArtifact, bool) {
+	pm := m.pm
+	if pm.InitialPlan != workspace.PlanSkipOverlay || pm.PreResolved == nil || pm.PreResolvedCASKey == "" || pm.PreResolvedCASKey != m.casKey {
+		return workspace.ResolvedModuleArtifact{}, false
+	}
+	if m.layout == nil || m.w.cacheDir == "" || len(m.casKey) < 2 {
+		return workspace.ResolvedModuleArtifact{}, false
+	}
+	if m.layout.CacheRoot == "" || (m.layout.CacheRoot != m.w.cacheDir && filepath.Clean(m.layout.CacheRoot) != filepath.Clean(m.w.cacheDir)) {
+		return workspace.ResolvedModuleArtifact{}, false
+	}
+	art := *pm.PreResolved
+	if m.needUnstubbed && (!art.Unstubbed || art.HasStubbedTheorems) {
+		return workspace.ResolvedModuleArtifact{}, false
+	}
+	if !preResolvedPartsExist(pm, &art) {
+		return workspace.ResolvedModuleArtifact{}, false
+	}
+	return art, true
+}
+
+func preResolvedPartsExist(pm *workspace.PlannedModule, art *workspace.ResolvedModuleArtifact) bool {
+	if len(art.OleanParts) == 0 {
+		return false
+	}
+	if pm.Header.IsModule && len(art.OleanParts) < 3 {
+		return false
+	}
+	if pm.Header.IsModule && pm.NeedsRuntimeIR && len(art.IRParts) < 2 {
+		return false
+	}
+	for _, p := range art.OleanParts {
+		if !regularFileExists(p) {
+			return false
+		}
+	}
+	for _, p := range art.IRParts {
+		if !regularFileExists(p) {
+			return false
+		}
+	}
+	return true
+}
+
+func regularFileExists(p string) bool {
+	if p == "" {
+		return false
+	}
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir()
 }
 
 // workerSpec prepares the artifact emit location and the worker inputs.
@@ -1515,7 +1572,7 @@ func (m *moduleJob) publishStagedCAS(
 	// Destination already exists (concurrent check race or upgrade of a stale,
 	// incomplete, stubbed, or non-IR entry). Reuse a valid concurrent winner
 	// before merging our staged artifacts into place.
-	if existing, reg, ok := m.matchCAS(ctx); ok {
+	if existing, reg, ok := m.matchCAS(ctx, false); ok {
 		return existing, true, reg, false
 	}
 
