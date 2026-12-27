@@ -18,13 +18,14 @@ import (
 )
 
 type workerCheckResp struct {
-	Op            string `json:"op"`
-	ReqID         int    `json:"req_id"`
-	OK            bool   `json:"ok"`
-	Cancelled     bool   `json:"cancelled"`
-	TheoremsTotal int    `json:"theorems_total"`
-	TheoremHits   int    `json:"theorem_hits"`
-	AxiomDigest   string `json:"axiom_digest"`
+	Op            string   `json:"op"`
+	ReqID         int      `json:"req_id"`
+	OK            bool     `json:"ok"`
+	Cancelled     bool     `json:"cancelled"`
+	TheoremsTotal int      `json:"theorems_total"`
+	TheoremHits   int      `json:"theorem_hits"`
+	AxiomDigest   string   `json:"axiom_digest"`
+	OleanParts    []string `json:"olean_parts"`
 	StoredProofs  []struct {
 		Key     string `json:"key"`
 		Payload string `json:"payload"`
@@ -77,6 +78,7 @@ func runWorkerCheckFrames(
 	proofs map[string]string,
 	initFrame map[string]any,
 	checkFrame map[string]any,
+	extraEnv ...string,
 ) workerCheckResp {
 	t.Helper()
 	outR, outW, err := os.Pipe()
@@ -86,7 +88,7 @@ func runWorkerCheckFrames(
 	defer outR.Close()
 
 	cmd := exec.CommandContext(ctx, binPath, "--sysroot", tc.Sysroot.String(), "--out-fd", "3", "--proof-cache-rpc")
-	cmd.Env = toolchain.StripUnsafeToolchainEnv(os.Environ(), nil)
+	cmd.Env = append(toolchain.StripUnsafeToolchainEnv(os.Environ(), nil), extraEnv...)
 	cmd.ExtraFiles = []*os.File{outW}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

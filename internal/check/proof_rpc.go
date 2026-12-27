@@ -3,8 +3,11 @@ package check
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"os"
 	"strings"
 
+	"github.com/orbitingflea/lean-fast/internal/leanlex"
 	"github.com/orbitingflea/lean-fast/internal/workspace"
 )
 
@@ -176,4 +179,49 @@ func validateLFPCv5Payload(raw []byte) bool {
 		}
 	}
 	return true
+}
+
+func moduleInspectsAxioms(pm *workspace.PlannedModule) bool {
+	return pm.InspectsAxioms || (!pm.HasAnalysis && leanlex.AnalyzeSource(pm.Source).InspectsAxioms)
+}
+
+func buildAxiomArts(pm *workspace.PlannedModule, resolved map[string]workspace.ResolvedModuleArtifact) []workspace.LocalArtSpec {
+	if !pm.Header.IsModule || !moduleInspectsAxioms(pm) {
+		return nil
+	}
+	out := make([]workspace.LocalArtSpec, 0, len(pm.TransitiveDeps))
+	for _, dep := range pm.TransitiveDeps {
+		art, ok := resolved[dep]
+		if !ok {
+			continue
+		}
+		out = append(out, workspace.LocalArtSpec{
+			Module:     dep,
+			OleanParts: append([]string{}, art.OleanParts...),
+			IRParts:    []string{},
+		})
+	}
+	return out
+}
+
+func writeAxiomArtsFile(arts []workspace.LocalArtSpec) (string, error) {
+	raw, err := json.Marshal(arts)
+	if err != nil {
+		return "", fmt.Errorf("marshal axiom artifacts: %w", err)
+	}
+	f, err := os.CreateTemp("", "lean-fast-axiom-arts-*.json")
+	if err != nil {
+		return "", fmt.Errorf("create axiom artifacts file: %w", err)
+	}
+	path := f.Name()
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", fmt.Errorf("write axiom artifacts file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", fmt.Errorf("close axiom artifacts file: %w", err)
+	}
+	return path, nil
 }

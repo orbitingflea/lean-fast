@@ -25,7 +25,6 @@ import (
 	"github.com/orbitingflea/lean-fast/abstract"
 	"github.com/orbitingflea/lean-fast/internal/fsutil"
 	"github.com/orbitingflea/lean-fast/internal/lakefile"
-	"github.com/orbitingflea/lean-fast/internal/leanlex"
 	"github.com/orbitingflea/lean-fast/internal/memgate"
 	"github.com/orbitingflea/lean-fast/internal/store"
 	"github.com/orbitingflea/lean-fast/internal/tickets"
@@ -950,7 +949,7 @@ func (w *waveExecContext) executePlan(
 		lvl := plan.Levels[li]
 		for i := range lvl {
 			pm := &lvl[i]
-			if requireUnstubbed[pm.Module] || pm.InspectsAxioms || (!pm.HasAnalysis && leanlex.AnalyzeSource(pm.Source).InspectsAxioms) {
+			if requireUnstubbed[pm.Module] || moduleInspectsAxioms(pm) {
 				deps := pm.LocalDeps
 				if len(deps) == 0 && len(pm.TransitiveDeps) > 0 {
 					deps = pm.TransitiveDeps
@@ -1316,6 +1315,7 @@ func (m *moduleJob) workerSpec() (workerRunSpec, *abstract.Failure) {
 		Header:                  pm.Header,
 		HeaderRootStatus:        pm.HeaderRootStatus,
 		LocalArts:               localArts,
+		AxiomArts:               buildAxiomArts(pm, m.resolved),
 		SemanticOpts:            pm.SemanticOpts,
 		Dynlibs:                 m.setupSpec.Dynlibs,
 		Plugins:                 m.setupSpec.Plugins,

@@ -16,7 +16,7 @@ import (
 	"github.com/orbitingflea/lean-fast/internal/workspace"
 )
 
-const leanStampVersion = 1
+const leanStampVersion = 5
 
 type leanStampPayload struct {
 	V              int                    `json:"v"`

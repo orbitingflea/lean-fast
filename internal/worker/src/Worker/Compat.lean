@@ -44,18 +44,48 @@ run_cmd do
   let env ← getEnv
   let fn := mkIdent `collectImportedAxioms
   if env.contains `Lean.collectAxiomsCore then
-    let coreFn := mkIdent `Lean.collectAxiomsCore
     elabCommand (← `(
-      def $fn (envPriv : Environment) (c : Name) : Array Name :=
-        let r := @$coreFn (ReaderT Environment Id) _ ⟨read, fun _ => pure ()⟩ c false envPriv
-        let tag := Name.mkStr (Name.mkNum .anonymous 0) "leanfast_unresolved"
-        r.axioms ++ r.unresolved.map (fun u => tag ++ u)
+      def $fn (_envPriv : Environment) (c : Name) : Array Name :=
+        #[Name.mkStr (Name.mkNum .anonymous 0) "leanfast_imported" ++ c]
     ))
   else
     let legacyFn := mkIdent `Lean.collectAxioms
     elabCommand (← `(
       def $fn (envPriv : Environment) (c : Name) : Array Name :=
         @$legacyFn (ReaderT Environment Id) _ ⟨read, fun _ => pure ()⟩ c envPriv
+    ))
+
+run_cmd do
+  let env ← getEnv
+  let fn := mkIdent `applyRestrictMeta
+  if env.contains `Lean.restrictMetaIfRequested then
+    let restrictFn := mkIdent `Lean.restrictMetaIfRequested
+    elabCommand (← `(
+      def $fn (opts : Options) : BaseIO Unit :=
+        $restrictFn opts
+    ))
+  else
+    elabCommand (← `(
+      def $fn (_opts : Options) : BaseIO Unit :=
+        pure ()
+    ))
+
+run_cmd do
+  let env ← getEnv
+  let fn := mkIdent `handleCollectAxiomsJson
+  if env.contains `Lean.CollectAxioms.handleRequest then
+    let reqTy := mkIdent `Lean.CollectAxioms.Request
+    let handleFn := mkIdent `Lean.CollectAxioms.handleRequest
+    elabCommand (← `(
+      def $fn (reqLine : String) (importArts : NameMap ImportArtifacts) : IO String := do
+        let req : $reqTy ← IO.ofExcept (Json.parse reqLine >>= fromJson?)
+        let res ← ($handleFn:ident req importArts)
+        return (toJson res).compress
+    ))
+  else
+    elabCommand (← `(
+      def $fn (_reqLine : String) (_importArts : NameMap ImportArtifacts) : IO String :=
+        throw <| IO.userError "collect-axioms is not supported by this Lean toolchain"
     ))
 
 end LeanFastWorker

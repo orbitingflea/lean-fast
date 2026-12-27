@@ -41,6 +41,8 @@ type workerRunSpec struct {
 	Header                  workspace.ParsedHeader
 	HeaderRootStatus        workspace.HeaderRootStatus
 	LocalArts               []workspace.LocalArtSpec
+	AxiomArts               []workspace.LocalArtSpec
+	axiomArtsPath           string
 	SemanticOpts            []workspace.LeanOption
 	Dynlibs                 []string
 	Plugins                 []string
@@ -115,6 +117,15 @@ func runOneShotWorker(ctx context.Context, spec workerRunSpec) workerRunOutcome 
 		var cancelTimeout context.CancelFunc
 		runCtx, cancelTimeout = timeoutCtx(ctx, spec.Timeout)
 		defer cancelTimeout()
+	}
+
+	if spec.AxiomArts != nil {
+		artsPath, err := writeAxiomArtsFile(spec.AxiomArts)
+		if err != nil {
+			return workerRunOutcome{Elapsed: time.Since(start), Err: err}
+		}
+		defer os.Remove(artsPath)
+		spec.axiomArtsPath = artsPath
 	}
 
 	p, err := startWorkerProc(ctx, runCtx, spec, binPath, start)
@@ -247,6 +258,9 @@ func workerCommand(spec workerRunSpec, binPath string, proofRPC bool, stderr io.
 	}
 
 	cmdBin, cmdEnv := binPath, buildWorkerEnv(spec.BaseEnv, spec.ClientEnv)
+	if spec.axiomArtsPath != "" {
+		cmdEnv = append(cmdEnv, "LAKE="+binPath, "LEAN_FAST_AXIOM_ARTS="+spec.axiomArtsPath)
+	}
 	if spec.WrapCommand != nil {
 		cmdBin, args, cmdEnv = spec.WrapCommand(cmdBin, args, cmdEnv)
 	}

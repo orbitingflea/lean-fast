@@ -3195,8 +3195,15 @@ func TestDigestStampJSONAndLeanV1CollisionSafety(t *testing.T) {
 		t.Fatal("v:2 payload erroneously decoded as v:1 lean stamp")
 	}
 	v1JSON := `{"v":1,"imports":[{"module":"Init"}]}`
+	if _, ok := decodeLeanStampJSON(v1JSON); ok {
+		t.Fatal("stale v:1 payload erroneously decoded as current lean stamp")
+	}
 	if _, ok := decodeDigestStampJSON(v1JSON); ok {
 		t.Fatal("v:1 payload erroneously decoded as v:2 digest stamp")
+	}
+	leanJSON := fmt.Sprintf(`{"v":%d,"imports":[{"module":"Init"}]}`, leanStampVersion)
+	if _, ok := decodeDigestStampJSON(leanJSON); ok {
+		t.Fatal("lean stamp payload erroneously decoded as v:2 digest stamp")
 	}
 
 	invalidCases := []string{
@@ -3237,7 +3244,7 @@ func TestDigestStampJSONAndLeanV1CollisionSafety(t *testing.T) {
 		MtimeNS:     stampMtimeUnixNano(stamp),
 		Ino:         stamp.Ino(),
 		SHA256:      leanHash[:],
-		ImportsJSON: v1JSON,
+		ImportsJSON: leanJSON,
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -3261,8 +3268,8 @@ func TestDigestStampJSONAndLeanV1CollisionSafety(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded[leanPath].ImportsJSON != v1JSON {
-		t.Fatalf("v:1 .lean row was overwritten: got %q want %q", loaded[leanPath].ImportsJSON, v1JSON)
+	if loaded[leanPath].ImportsJSON != leanJSON {
+		t.Fatalf(".lean row was overwritten: got %q want %q", loaded[leanPath].ImportsJSON, leanJSON)
 	}
 
 	// Fresh cache reads back BOTH sha256 and decoded olean imports from SQLite.
@@ -3318,8 +3325,8 @@ func TestDigestStampJSONAndLeanV1CollisionSafety(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if recheck[leanPath].ImportsJSON != v1JSON {
-		t.Fatalf("direct StoreDigest overwrote v:1 row: %q", recheck[leanPath].ImportsJSON)
+	if recheck[leanPath].ImportsJSON != leanJSON {
+		t.Fatalf("direct StoreDigest overwrote .lean row: %q", recheck[leanPath].ImportsJSON)
 	}
 	if dec, ok := decodeDigestStampJSON(recheck[oleanPath].ImportsJSON); !ok || !dec.HasOlean || !dec.IsV2 {
 		t.Fatalf("direct StoreDigest dropped olean imports: %q", recheck[oleanPath].ImportsJSON)
@@ -3887,7 +3894,7 @@ func TestLazyReverseDepGraphSkipsScanWhenUnchangedAndUsesCacheOnRipple(t *testin
 		t.Fatalf("LoadFileStamps(User.lean): len=%d err=%v", len(rows), err)
 	}
 	poisoned := rows[userPath]
-	poisoned.ImportsJSON = `{"v":1}`
+	poisoned.ImportsJSON = fmt.Sprintf(`{"v":%d}`, leanStampVersion)
 	if err := st.UpsertFileStamps(context.Background(), []store.FileStamp{poisoned}); err != nil {
 		_ = st.Close()
 		t.Fatal(err)

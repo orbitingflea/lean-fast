@@ -98,4 +98,5 @@ jobs:
           go test -count=1 ./internal/workspace -run 'TestReadOleanImportsRealToolchainAndErrors|TestReadOleanImportsV4LayoutAndGuardrails'
         env:
           LEAN_FAST_TEST_LEAN438_TOOLCHAIN: ${{ env.LEAN_438_TOOLCHAIN }}
+          LEAN_FAST_REQUIRE_LEAN_TESTS: "1"
           LEAN_FAST_REQUIRE_LEAN438_TESTS: "1"

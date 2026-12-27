@@ -1,5 +1,6 @@
 import Lean
 import Worker.Crypto
+import Worker.Compat
 import Worker.LinterAudit
 import Worker.Elab
 import Worker.ProofCache
@@ -86,6 +87,38 @@ private def checkResultToJson (r : CheckResult) : Json :=
 private def mkCheckErrorResp (reqId : Nat) (cancelled : Bool) (fileName msg : String) : Json :=
   checkResultToJson { reqId, cancelled, diags := #[mkFileErrorDiagJson fileName msg] }
 
+private def parseLocalArts (artsJson : Array Json) : IO (NameMap ImportArtifacts) := do
+  let mut artsMap : NameMap ImportArtifacts := {}
+  for aj in artsJson do
+    let mStr ← IO.ofExcept ((aj.getObjVal? "module") >>= (·.getStr?))
+    let oParts ← IO.ofExcept <| match aj.getObjVal? "olean_parts" with
+      | .ok (.arr a) => a.mapM (fun x => System.FilePath.mk <$> x.getStr?)
+      | _ => .ok #[]
+    let iParts ← IO.ofExcept <| match aj.getObjVal? "ir_parts" with
+      | .ok (.arr a) => a.mapM (fun x => System.FilePath.mk <$> x.getStr?)
+      | _ => .ok #[]
+    artsMap := artsMap.insert (parseLeanName mStr) (.ofArrays #[oParts, iParts])
+  return artsMap
+
+private def runCollectAxioms : IO UInt32 := do
+  try
+    let artsMap ← match ← IO.getEnv "LEAN_FAST_AXIOM_ARTS" with
+      | none | some "" => pure {}
+      | some path =>
+        let raw ← IO.FS.readFile path
+        let artsJson ← IO.ofExcept <| match Json.parse raw with
+          | .ok (.arr a) => .ok a
+          | .ok _ => .error "LEAN_FAST_AXIOM_ARTS must be a JSON array"
+          | .error e => .error e
+        parseLocalArts artsJson
+    let reqLine ← (← IO.getStdin).readToEnd
+    let out ← handleCollectAxiomsJson reqLine artsMap
+    IO.println out
+    return 0
+  catch e =>
+    IO.eprintln s!"lean-fast-worker collect-axioms: {e}"
+    return 1
+
 private def runInit (j : Json) : IO (Option WarmState × Json) := do
   try
     let tcDigest := getOptStr j "toolchain_digest" ""
@@ -115,16 +148,7 @@ private def runInit (j : Json) : IO (Option WarmState × Json) := do
       | .ok (.arr a) => .ok a
       | .ok .null | .error _ => .ok #[]
       | _ => .error "local_arts must be array"
-    let mut artsMap : NameMap ImportArtifacts := {}
-    for aj in artsJson do
-      let mStr ← IO.ofExcept ((aj.getObjVal? "module") >>= (·.getStr?))
-      let oParts ← IO.ofExcept <| match aj.getObjVal? "olean_parts" with
-        | .ok (.arr a) => a.mapM (fun x => System.FilePath.mk <$> x.getStr?)
-        | _ => .ok #[]
-      let iParts ← IO.ofExcept <| match aj.getObjVal? "ir_parts" with
-        | .ok (.arr a) => a.mapM (fun x => System.FilePath.mk <$> x.getStr?)
-        | _ => .ok #[]
-      artsMap := artsMap.insert (parseLeanName mStr) (.ofArrays #[oParts, iParts])
+    let artsMap ← parseLocalArts artsJson
 
     let rawSemOpts ← IO.ofExcept <| match j.getObjVal? "semantic_opts" with
       | .ok (.arr a) => a.mapM parseRawSemOptJson
@@ -143,6 +167,9 @@ private def runInit (j : Json) : IO (Option WarmState × Json) := do
       match pj with
       | .str s => .ok (Plugin.ofFilePath s)
       | _ => Plugin.fromJson? pj)
+    let preOptDecls ← getOptionDecls
+    let (preOpts, _) := resolveSemanticOpts preOptDecls true Options.empty rawSemOpts
+    applyRestrictMeta preOpts
     for dl in dynlibs do
       Lean.loadDynlib dl
 
@@ -151,9 +178,8 @@ private def runInit (j : Json) : IO (Option WarmState × Json) := do
     -- `checkDeprecatedImports` against the real `HeaderSyntax` and resolved `exploreOpts`.
     let coreCmdLinters : NameSet :=
       (← Command.lintersRef.get).foldl (fun s l => s.insert (canonicalLinterName l.name)) {}
-    let preOptDecls ← getOptionDecls
-    let (preOpts, _) := resolveSemanticOpts preOptDecls true Options.empty rawSemOpts
-    let initOpts := preOpts.setBool `linter.deprecated.module false
+    let initOpts :=
+      Compiler.compiler.postponeCompile.set (preOpts.setBool `linter.deprecated.module false) false
     let ictx := Parser.mkInputContext "" "<lean-fast-header>"
     let (baseEnv, hdrMsgs) ← Elab.processHeaderCore
       0 parsedImps isModule initOpts .empty ictx
@@ -218,6 +244,8 @@ private def openOutStream (cfg : CliConfig) : IO IO.FS.Stream := do
   throw <| IO.userError "missing --out-fd or --out-file"
 
 unsafe def main (args : List String) : IO UInt32 := do
+  if args.head? == some "collect-axioms" then
+    return ← runCollectAxioms
   let cfg ← match parseCliArgs args {} with
     | .ok c => pure c
     | .error e =>
