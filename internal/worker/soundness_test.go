@@ -24,6 +24,7 @@ type workerCheckResp struct {
 	Cancelled     bool   `json:"cancelled"`
 	TheoremsTotal int    `json:"theorems_total"`
 	TheoremHits   int    `json:"theorem_hits"`
+	AxiomDigest   string `json:"axiom_digest"`
 	StoredProofs  []struct {
 		Key     string `json:"key"`
 		Payload string `json:"payload"`
@@ -47,6 +48,37 @@ func runWorkerCheckWithProofCache(
 	if semOpts == nil {
 		semOpts = []map[string]any{}
 	}
+	initFrame := map[string]any{
+		"op":                  "init",
+		"toolchain_digest":    tc.Digest.Hex(),
+		"external_env_digest": "test-ext",
+		"is_module":           false,
+		"prelude":             false,
+		"imports":             []any{},
+		"local_arts":          []any{},
+		"semantic_opts":       semOpts,
+	}
+	checkFrame := map[string]any{
+		"op":            "check",
+		"req_id":        1,
+		"module":        "TestMod",
+		"file_name":     "TestMod.lean",
+		"content":       content,
+		"local_modules": []string{},
+	}
+	return runWorkerCheckFrames(t, ctx, binPath, tc, proofs, initFrame, checkFrame)
+}
+
+func runWorkerCheckFrames(
+	t *testing.T,
+	ctx context.Context,
+	binPath string,
+	tc toolchain.Toolchain,
+	proofs map[string]string,
+	initFrame map[string]any,
+	checkFrame map[string]any,
+) workerCheckResp {
+	t.Helper()
 	outR, outW, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -82,16 +114,7 @@ func runWorkerCheckWithProofCache(
 		}
 	}
 
-	sendJSON(map[string]any{
-		"op":                  "init",
-		"toolchain_digest":    tc.Digest.Hex(),
-		"external_env_digest": "test-ext",
-		"is_module":           false,
-		"prelude":             false,
-		"imports":             []any{},
-		"local_arts":          []any{},
-		"semantic_opts":       semOpts,
-	})
+	sendJSON(initFrame)
 
 	scanner := bufio.NewScanner(outR)
 	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
@@ -115,14 +138,7 @@ func runWorkerCheckWithProofCache(
 			if !hdr.OK {
 				t.Fatalf("worker init failed: %s (stderr: %s)", hdr.Fatal, stderr.String())
 			}
-			sendJSON(map[string]any{
-				"op":            "check",
-				"req_id":        1,
-				"module":        "TestMod",
-				"file_name":     "TestMod.lean",
-				"content":       content,
-				"local_modules": []string{},
-			})
+			sendJSON(checkFrame)
 		case "proof_get":
 			payload, found := proofs[hdr.Key]
 			sendJSON(map[string]any{
@@ -429,7 +445,7 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		if err := os.MkdirAll(pkgDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		for _, mod := range []string{"Crypto", "EnvHash", "Elab", "ProofCache"} {
+		for _, mod := range []string{"Crypto", "Compat", "EnvHash", "Elab", "ProofCache"} {
 			src, rErr := embeddedWorkerFS.ReadFile("src/Worker/" + mod + ".lean")
 			if rErr != nil {
 				t.Fatal(rErr)
@@ -537,6 +553,7 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		cFiles = append(cFiles, cSupportFile)
 		for _, spec := range []struct{ src, olean, c string }{
 			{filepath.Join(pkgDir, "Crypto.lean"), filepath.Join(pkgDir, "Crypto.olean"), filepath.Join(pkgDir, "Crypto.c")},
+			{filepath.Join(pkgDir, "Compat.lean"), filepath.Join(pkgDir, "Compat.olean"), filepath.Join(pkgDir, "Compat.c")},
 			{filepath.Join(pkgDir, "EnvHash.lean"), filepath.Join(pkgDir, "EnvHash.olean"), filepath.Join(pkgDir, "EnvHash.c")},
 			{filepath.Join(pkgDir, "Elab.lean"), filepath.Join(pkgDir, "Elab.olean"), filepath.Join(pkgDir, "Elab.c")},
 			{filepath.Join(pkgDir, "ProofCache.lean"), filepath.Join(pkgDir, "ProofCache.olean"), filepath.Join(pkgDir, "ProofCache.c")},

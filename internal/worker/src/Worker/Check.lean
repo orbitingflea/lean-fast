@@ -95,9 +95,9 @@ private structure PendingCmdOutcome where
   payload   : CmdPayload
 
 private def stubSkipTokens : Array String := #[
-  "#print", "#reduce", "collectAxioms", "CollectAxioms", "ExportedAxiomsState",
-  "exportedAxiomsExt", "elabPrintAxioms", "printAxiomsOf", "backward.dsimp.useDefEqAttr",
-  "#min_imports", "logAllMinImports", "minImportsRequests"
+  "#print", "#reduce", "collectAxioms", "CollectAxioms", "CollectedAxioms",
+  "ExportedAxiomsState", "exportedAxiomsExt", "elabPrintAxioms", "printAxiomsOf",
+  "backward.dsimp.useDefEqAttr", "#min_imports", "logAllMinImports", "minImportsRequests"
 ]
 
 private def filterVisibleMsgs (msgs : Array Message) : Array Message :=

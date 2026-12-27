@@ -61,3 +61,41 @@ jobs:
         run: |
           GOOS=darwin GOARCH=arm64 go build ./...
           GOOS=freebsd GOARCH=amd64 go build ./...
+
+  lean-438:
+    runs-on: ubuntu-latest
+    env:
+      LEAN_438_TOOLCHAIN: leanprover/lean4:v4.38.0-rc2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Cache elan toolchain
+        id: cache-elan
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-${{ runner.os }}-${{ runner.arch }}-${{ env.ELAN_VERSION }}-${{ env.LEAN_438_TOOLCHAIN }}
+      - if: steps.cache-elan.outputs.cache-hit != 'true'
+        name: Install elan and Lean 4.38 toolchain
+        run: |
+          target=x86_64-unknown-linux-gnu
+          sha256=0e8250aa2be86c7af929ade68db617af9edc8b9ccf6eaf5ece228250d0d032e2
+          archive="elan-$target.tar.gz"
+          tmp="$(mktemp -d)"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$tmp/$archive" \
+            "https://github.com/leanprover/elan/releases/download/$ELAN_VERSION/$archive"
+          (cd "$tmp" && echo "$sha256  $archive" | shasum -a 256 -c -)
+          tar -xzf "$tmp/$archive" -C "$tmp" elan-init
+          "$tmp/elan-init" -y --no-modify-path --default-toolchain "$LEAN_438_TOOLCHAIN"
+      - name: Add elan to PATH and verify Lean
+        run: |
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/lean" --version
+      - run: |
+          go test -count=1 ./internal/worker -run TestWorkerLean438Compat
+          go test -count=1 ./internal/workspace -run 'TestReadOleanImportsRealToolchainAndErrors|TestReadOleanImportsV4LayoutAndGuardrails'
+        env:
+          LEAN_FAST_TEST_LEAN438_TOOLCHAIN: ${{ env.LEAN_438_TOOLCHAIN }}
+          LEAN_FAST_REQUIRE_LEAN438_TESTS: "1"

@@ -169,6 +169,18 @@ func TestReadOleanImportsRealToolchainAndErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("real_v5_toolchain_explicit", func(t *testing.T) {
+		tcName, v5LibDir := installedToolchainLibDirByOleanVersion(t, oleanVersion5)
+		if v5LibDir == "" {
+			if os.Getenv("LEAN_FAST_REQUIRE_LEAN438_TESTS") == "1" {
+				t.Fatal("expected installed Lean toolchain emitting .olean v5")
+			}
+			t.Skip("no installed Lean toolchain emitting .olean v5")
+		}
+		t.Logf("testing real .olean v5 toolchain %s", tcName)
+		assertRealToolchainOleanImports(t, v5LibDir, oleanVersion5)
+	})
+
 	t.Run("synthetic_stub_returns_not_ok_no_err", func(t *testing.T) {
 		p := filepath.Join(t.TempDir(), "Stub.olean")
 		mustWriteFile(t, p, "not-an-olean-binary")
@@ -1217,6 +1229,44 @@ func TestReadOleanImportsV4LayoutAndGuardrails(t *testing.T) {
 		"Mathlib.Algebra.42",
 		"«Foo.Bar».«Baz Qux»",
 	}
+
+	t.Run("valid_v5_and_guardrails", func(t *testing.T) {
+		dir := t.TempDir()
+		data := makeValidV4(0)
+		data[5] = oleanVersion5
+		data[6] = 0
+		p := filepath.Join(dir, "valid_v5.olean")
+		if err := os.WriteFile(p, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		imps, ok, postSt, err := readOleanImportsWithStat(p)
+		if err != nil || !ok || postSt == nil {
+			t.Fatalf("v5 readOleanImportsWithStat = (%v, %v, %v, %v)", imps, ok, postSt, err)
+		}
+		if !slices.Equal(imps, wantImports) {
+			t.Fatalf("v5 got %q, want %q", imps, wantImports)
+		}
+
+		badTrailer := append([]byte(nil), data...)
+		binary.LittleEndian.PutUint32(badTrailer[len(badTrailer)-8:], 1)
+		badTrailerPath := filepath.Join(dir, "bad_trailer_v5.olean")
+		if err := os.WriteFile(badTrailerPath, badTrailer, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, err := readOleanImports(badTrailerPath); !errors.Is(err, errUnsupportedOlean) || ok {
+			t.Fatalf("expected errUnsupportedOlean for non-empty v5 trailer, got ok=%v err=%v", ok, err)
+		}
+
+		badVer := append([]byte(nil), data...)
+		badVer[5] = 6
+		badVerPath := filepath.Join(dir, "bad_v6.olean")
+		if err := os.WriteFile(badVerPath, badVer, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, err := readOleanImports(badVerPath); !errors.Is(err, errUnsupportedOlean) || ok {
+			t.Fatalf("expected errUnsupportedOlean for v6, got ok=%v err=%v", ok, err)
+		}
+	})
 
 	t.Run("valid_v4_small_large_and_page_straddling_trailer", func(t *testing.T) {
 		dir := t.TempDir()

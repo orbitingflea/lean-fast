@@ -1,5 +1,6 @@
 import Lean
 import Worker.Crypto
+import Worker.Compat
 
 namespace LeanFastWorker
 
@@ -67,10 +68,8 @@ private partial def exprStructDigestM (e : Expr) : StateM (ExprStructMap ByteArr
       b := HashBuf.putName b dn.eraseMacroScopes
       b := HashBuf.putRaw32 (HashBuf.putRaw32 (HashBuf.putRaw32 b dt) dv) db
       pure <| sha256 b
-    | .lit (.natVal n) =>
-      pure <| sha256 (HashBuf.putNat (HashBuf.empty.push 9) n)
-    | .lit (.strVal s) =>
-      pure <| sha256 (HashBuf.putStr (HashBuf.empty.push 10) s)
+    | .lit l =>
+      pure <| literalStructDigest l
     | .mdata md inner => do
       let di ← exprStructDigestM inner
       let entries := md.entries.toArray.qsort (fun a b => Name.lt a.1 b.1)
@@ -175,7 +174,7 @@ private def putNonThmConstantInfo (buf : ByteArray) : ConstantInfo → ByteArray
     let b := HashBuf.putNat b v.numIndices
     let b := HashBuf.putBool b v.isRec
     let b := HashBuf.putBool b v.isUnsafe
-    let b := HashBuf.putBool b v.isReflexive
+    let b := putInductiveFlags b v
     let b := HashBuf.putBool b v.isNested
     HashBuf.putListName (HashBuf.putListName b v.all) v.ctors
   | .ctorInfo v =>
@@ -364,7 +363,7 @@ private partial def collectDeclAxiomsMemoCore
     return (dedupSortNames acc, openCycles)
   let (res, openCycles) ←
     if (envPriv.getModuleIdxFor? c).isSome then
-      pure (dedupSortNames (@Lean.collectAxioms (ReaderT Environment Id) _ ⟨read, fun _ => pure ()⟩ c envPriv), {})
+      pure (dedupSortNames (collectImportedAxioms envPriv c), {})
     else
       match envPriv.checked.get.find? c with
       | some (.axiomInfo v) =>

@@ -35,6 +35,7 @@ const maxParallelCJobs = 4
 
 var workerModuleOrder = []string{
 	"Crypto",
+	"Compat",
 	"SyntaxHash",
 	"EnvHash",
 	"LinterAudit",

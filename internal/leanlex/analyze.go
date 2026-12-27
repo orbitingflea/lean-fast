@@ -107,8 +107,8 @@ var metaprogramTypeTokens = []string{
 }
 
 var axiomInspectorTokens = []string{
-	"collectAxioms", "CollectAxioms", "ExportedAxiomsState",
-	"exportedAxiomsExt", "elabPrintAxioms", "printAxiomsOf",
+	"collectAxioms", "collectAxiomsCore", "CollectAxioms", "CollectedAxioms",
+	"ExportedAxiomsState", "exportedAxiomsExt", "elabPrintAxioms", "printAxiomsOf",
 }
 
 var (

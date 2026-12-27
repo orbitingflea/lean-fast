@@ -458,4 +458,16 @@ func TestPrintRequiresFullProofs(t *testing.T) {
 	if AnalyzeSource([]byte("-- #print ignored\ndef s := \"#print ignored\"\n")).InspectsAxioms {
 		t.Fatal("comments and strings must not require full proofs")
 	}
+	for _, src := range []string{
+		"def f := Lean.collectAxiomsCore `foo\n",
+		"def f := collectAxiomsCore `foo\n",
+		"def f (x : Lean.CollectedAxioms) := x.axioms\n",
+	} {
+		if !AnalyzeSource([]byte(src)).InspectsAxioms {
+			t.Fatalf("expected InspectsAxioms for %q", src)
+		}
+	}
+	if AnalyzeSource([]byte("-- collectAxiomsCore\ndef s := \"CollectedAxioms\"\n")).InspectsAxioms {
+		t.Fatal("commented or quoted Lean 4.38 axiom tokens must not trigger InspectsAxioms")
+	}
 }
