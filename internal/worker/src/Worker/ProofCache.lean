@@ -196,7 +196,7 @@ def computeProofCacheKeyHex
     (toolchainDigest externalEnvDigest localModAutoDigest trackedInputsDigest : String)
     (isModule : Bool) (modName : Name) (pkgName : String)
     (scopeFp fileAutoDigest identHash spanDigest : ByteArray) : String := Id.run do
-  let mut b := HashBuf.putStr HashBuf.empty "LFPCv6_KEY1"
+  let mut b := HashBuf.putStr HashBuf.empty "LFPCv6_KEY2"
   b := HashBuf.putStr b toolchainDigest
   b := HashBuf.putStr b externalEnvDigest
   b := HashBuf.putStr b localModAutoDigest

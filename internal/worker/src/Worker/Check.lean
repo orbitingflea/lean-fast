@@ -386,6 +386,8 @@ def runCheck
           phase2Memo.set {}
 
   outcomes := #[]
+  if !cancelled && (← cancelTk.isSet) then
+    cancelled := true
   if cancelled then
     cancelTk.trigger
 
@@ -394,7 +396,6 @@ def runCheck
 
   peakSelfAnon ← sampleSelfPeak peakSelfAnon
   let mut exceededLimit := isOverLimit peakSelfAnon
-  let ok := !cancelled && !hasErrors
   let mut oleanParts : Array String := #[]
   let mut irParts : Array String := #[]
   let mut exportHash := ""
@@ -406,7 +407,7 @@ def runCheck
     HashBuf.putStr (HashBuf.putRaw32 (HashBuf.putStr HashBuf.empty "LFMODAUTOv1") fileAutoDigest) req.localModAutoDigest
 
   let mut emitErrMsg : Option String := none
-  if ok && !exceededLimit then
+  if !cancelled && !hasErrors && !exceededLimit then
     exportHash ← computeOleanExportHash
       cstate.env env0.constGen warm.isModule warm.isPrelude req.moduleStr req.packageName
       warm.externalEnvDigest modAutoHash req.upstreamExportHashes
@@ -417,8 +418,11 @@ def runCheck
           warm.externalEnvDigest privModAutoHash req.allUpstreamExportHashes
       else
         pure exportHash
-    axiomDigest ← computeModuleAxiomDigest cstate.env env0.constGen localAxiomOverlay axMemoRef
-    if !req.emitOleanBase.isEmpty then
+    cancelled ← cancelTk.isSet
+    if !cancelled then
+      axiomDigest ← computeModuleAxiomDigest cstate.env env0.constGen localAxiomOverlay axMemoRef
+      cancelled ← cancelTk.isSet
+    if !cancelled && !req.emitOleanBase.isEmpty then
       try
         let mut emitEnv := cstate.env
         for task in cqTasks do
@@ -426,17 +430,18 @@ def runCheck
           if !entries.isEmpty then
             emitEnv := Linter.codeQualityLogExt.modifyState emitEnv (· ++ entries)
         cqTasks := #[]
-        emitEnv ← Linter.recordLints ictx.fileMap emitEnv cmdLintBatches
-        cmdLintBatches := #[]
-        let (op, ip) ← emitModuleAtomically emitEnv req.emitOleanBase req.writeIr req.reqId
-        peakSelfAnon ← sampleSelfPeak peakSelfAnon
-        if isOverLimit peakSelfAnon then
-          exceededLimit := true
-          for p in op ++ ip do
-            removeFileQuiet p
-        else
+        cancelled ← cancelTk.isSet
+        if !cancelled then
+          emitEnv ← Linter.recordLints ictx.fileMap emitEnv cmdLintBatches
+          cmdLintBatches := #[]
+          cancelled ← cancelTk.isSet
+        if !cancelled then
+          let (op, ip) ← emitModuleAtomically emitEnv req.emitOleanBase req.writeIr req.reqId
           oleanParts := op
           irParts := ip
+          peakSelfAnon ← sampleSelfPeak peakSelfAnon
+          if isOverLimit peakSelfAnon then
+            exceededLimit := true
       catch e =>
         emitErrMsg := some (toString e)
 
@@ -455,19 +460,25 @@ def runCheck
         stagedOrder := stagedOrder.push keyHex
       stagedMap := stagedMap.insert keyHex payload
       peakSelfAnon ← sampleSelfPeak peakSelfAnon
-    if cancelled || isOverLimit peakSelfAnon then
-      if isOverLimit peakSelfAnon then
-        exceededLimit := true
-      for p in oleanParts ++ irParts do
-        removeFileQuiet p
-      oleanParts := #[]
-      irParts := #[]
-      stagedOrder := #[]
-      stagedMap := {}
+
+  peakSelfAnon ← sampleSelfPeak peakSelfAnon
+  if !cancelled && (← cancelTk.isSet) then
+    cancelled := true
+  if isOverLimit peakSelfAnon then
+    exceededLimit := true
+  if cancelled || exceededLimit then
+    for p in oleanParts ++ irParts do
+      removeFileQuiet p
+    oleanParts := #[]
+    irParts := #[]
+    stagedOrder := #[]
+    stagedMap := {}
+    exportHash := ""
+    privExportHash := ""
+    axiomDigest := ""
   let storedProofs : Array (String × String) :=
     stagedOrder.filterMap fun k => stagedMap[k]?.map fun p => (k, p)
 
-  peakSelfAnon ← sampleSelfPeak peakSelfAnon
   let mut diagJsons ← allMsgs.mapM (fun m => (msgToJson m : IO Json))
   if let some em := emitErrMsg then
     diagJsons := diagJsons.push (mkFileErrorDiagJson req.fileName s!"failed to write exploration .olean: {em}")

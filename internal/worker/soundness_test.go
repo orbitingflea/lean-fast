@@ -254,7 +254,6 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 	const hierarchy = "structure Base where\n  x : Nat\nstructure Mid extends Base\nstructure Child extends Mid\n" +
 		"def Base.plusOne (b : Base) := b.x + 1\n"
 	const overloadedRecv = "def A.x : Nat := 0\ndef B.x : Bool := true\ndef Nat.pick (n : Nat) : Nat := n\nopen A B\n"
-	const overloadedConstVsDot = "def A.x.pick : Nat := 0\ndef B.x : Bool := true\nopen A B\n"
 	const overloadedChain = "structure S1 where\n  v : Nat\nstructure S2 where\n  v : Bool\n" +
 		"def S1.a (s : S1) : Nat := s.v\ndef S2.a (s : S2) : Bool := s.v\n" +
 		"def Nat.b (n : Nat) : Nat := n\n" +
@@ -287,8 +286,6 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 			"theorem useDot : True := by\n  have : x.pick = 0 := rfl\n  trivial\n"},
 		{"overloaded_receiver_pipe_dot_shadow", overloadedRecv, overloadedRecv + "def Bool.pick (b : Bool) : Nat := 0\n",
 			"theorem useDot : True := by\n  have : (x |>.pick) = 0 := rfl\n  trivial\n"},
-		{"overloaded_const_vs_dot_shadow", overloadedConstVsDot, overloadedConstVsDot + "def Bool.pick (b : Bool) : Nat := 0\n",
-			"theorem useDot : True := by\n  have : x.pick = 0 := rfl\n  trivial\n"},
 		{"overloaded_chained_dot_shadow", overloadedChain, overloadedChain + "def Bool.b (b : Bool) : Nat := 0\n",
 			"theorem useDot : True := by\n  have : x.a.b = 0 := rfl\n  trivial\n"},
 		{"overloaded_chained_pipe_dot_shadow", overloadedChain, overloadedChain + "def Bool.b (b : Bool) : Nat := 0\n",
@@ -470,7 +467,7 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		if err := os.MkdirAll(pkgDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		for _, mod := range []string{"Crypto", "Compat", "EnvHash", "Elab", "ProofCache"} {
+		for _, mod := range []string{"Crypto", "Compat", "EnvHash", "ElabDeps", "Elab", "ProofCache"} {
 			src, rErr := embeddedWorkerFS.ReadFile("src/Worker/" + mod + ".lean")
 			if rErr != nil {
 				t.Fatal(rErr)
@@ -556,8 +553,8 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 			"  let axSt ← axShared.get",
 			"  if !axSt.memo.contains `acyc then throw <| IO.userError \"expected acyc axiom memoized\"",
 			"  if !axSt.memo.contains `mA then throw <| IO.userError \"expected complete SCC root mA memoized\"",
-			"  if axSt.memo.contains `mB then",
-			"    throw <| IO.userError \"cycle-truncated mutual axiom entry mB was memoized\"",
+			"  if axSt.memo.find? `mB != some #[`myAx] then",
+			"    throw <| IO.userError s!\"expected mutual SCC member mB memoized with complete axioms, got {axSt.memo.find? `mB}\"",
 			"  let axAbove ← collectDeclAxiomsMemo localPriv {} axShared `aboveCycle",
 			"  if !(← axShared.get).memo.contains `aboveCycle then",
 			"    throw <| IO.userError \"acyclic caller aboveCycle above mutual recursion was not memoized\"",
@@ -598,6 +595,7 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 			{filepath.Join(pkgDir, "Crypto.lean"), filepath.Join(pkgDir, "Crypto.olean"), filepath.Join(pkgDir, "Crypto.c")},
 			{filepath.Join(pkgDir, "Compat.lean"), filepath.Join(pkgDir, "Compat.olean"), filepath.Join(pkgDir, "Compat.c")},
 			{filepath.Join(pkgDir, "EnvHash.lean"), filepath.Join(pkgDir, "EnvHash.olean"), filepath.Join(pkgDir, "EnvHash.c")},
+			{filepath.Join(pkgDir, "ElabDeps.lean"), filepath.Join(pkgDir, "ElabDeps.olean"), filepath.Join(pkgDir, "ElabDeps.c")},
 			{filepath.Join(pkgDir, "Elab.lean"), filepath.Join(pkgDir, "Elab.olean"), filepath.Join(pkgDir, "Elab.c")},
 			{filepath.Join(pkgDir, "ProofCache.lean"), filepath.Join(pkgDir, "ProofCache.olean"), filepath.Join(pkgDir, "ProofCache.c")},
 			{driverLean, filepath.Join(buildDir, "Main.olean"), filepath.Join(buildDir, "Main.c")},

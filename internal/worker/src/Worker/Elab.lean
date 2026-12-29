@@ -1,7 +1,7 @@
 import Lean
-import Lean.Server.Completion.CompletionUtils
 import Worker.Crypto
 import Worker.EnvHash
+import Worker.ElabDeps
 
 namespace LeanFastWorker
 
@@ -56,75 +56,6 @@ def RequestCancelState.trigger (cs : RequestCancelState) : BaseIO Unit := do
   for batch in batches do
     for t in batch do
       t.cancelRec
-
-structure ElabDeps where
-  constants : NameSet := {}
-  fields    : NameSet := {}
-
-private def ElabDeps.addFields (deps : ElabDeps) (constTypes fieldPrefixes : Array Name) (field : Name)
-    (opens : List OpenDecl) : ElabDeps := Id.run do
-  let mut fields := deps.fields
-  for pfx in fieldPrefixes do
-    let name := privateToUserName pfx ++ field
-    fields := fields.insert name
-    for op in opens do
-      match op with
-      | .simple ns except =>
-        unless except.contains name do fields := fields.insert (ns ++ name)
-      | .explicit alias target =>
-        if alias.isPrefixOf name then fields := fields.insert (name.replacePrefix alias target)
-  return { constants := deps.constants ++ NameSet.ofArray constTypes, fields }
-
--- Mirrors Lean's `resolveLValLoop` (`Lean/Elab/App.lean`): alternates `whnfCore`, implicit and
--- `optParam` binder consumption, `.const` + parent structure collection, and guarded unfolding.
--- Keeps namespace-only `Function` prefixes out of `constTypes` so they are never treated as
--- missing constant dependencies when resolving `depSigs`.
-private partial def collectDotReceiverTypes (type : Expr) : MetaM (Array Name × Array Name) :=
-  return (← visit type |>.run (#[], #[])).2
-where
-  pushConst (n : Name) : StateRefT (Array Name × Array Name) MetaM Unit :=
-    modify fun (cs, ps) => (cs.push n, ps.push n)
-  pushNamespace (n : Name) : StateRefT (Array Name × Array Name) MetaM Unit :=
-    modify fun (cs, ps) => (cs, ps.push n)
-  visit (type : Expr) : StateRefT (Array Name × Array Name) MetaM Unit := do
-    let type ← Meta.whnfCore (← instantiateMVars type)
-    match type with
-    | .forallE _ d b bi =>
-      if bi.isImplicit || bi.isStrictImplicit || bi.isInstImplicit then
-        if bi.isStrictImplicit then
-          pushNamespace `Function
-        let mvar ← Meta.mkFreshExprMVar d
-        visit (b.instantiate1 mvar)
-      else if let some defVal := d.getOptParamDefault? then
-        visit (b.instantiate1 defVal)
-      else
-        pushNamespace `Function
-    | _ =>
-      let .const typeName _ := type.getAppFn | return ()
-      pushConst typeName
-      if isStructure (← getEnv) typeName then
-        for parentName in (← getAllParentStructures typeName) do
-          pushConst parentName
-      if let some unfolded ← Lean.Server.Completion.unfoldDefinitionGuarded? type then
-        visit unfolded
-
-open Lean.Server.Completion in
-def collectElabDeps (state : InfoState) : IO ElabDeps := do
-  state.trees.foldlM (init := {}) fun deps tree => tree.foldInfoM (init := deps) fun ctx info d => do
-    match info with
-    | .ofTermInfo t =>
-      if let some n := t.expr.getAppFn.constName? then
-        return { d with constants := d.constants.insert n }
-      return d
-    | .ofFieldInfo f => return { d with constants := d.constants.insert f.projName }
-    | .ofCompletionInfo (.dot t _) =>
-      let (constTypes, fieldPrefixes) ← ctx.runMetaM t.lctx do
-        collectDotReceiverTypes (← Meta.inferType t.expr)
-      return d.addFields constTypes fieldPrefixes t.stx.getId.eraseMacroScopes ctx.openDecls
-    | .ofCompletionInfo (.dotId _ id lctx (some expected)) =>
-      let types ← ctx.runMetaM lctx (getDotIdCompletionTypeNames expected)
-      return d.addFields types types id ctx.openDecls
-    | _ => return d
 
 structure RawCmdRun where
   elabDeps  : Task (Except IO.Error ElabDeps)

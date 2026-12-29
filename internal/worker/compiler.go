@@ -39,6 +39,7 @@ var workerModuleOrder = []string{
 	"SyntaxHash",
 	"EnvHash",
 	"LinterAudit",
+	"ElabDeps",
 	"Elab",
 	"ProofCache",
 	"Check",
