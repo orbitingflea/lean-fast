@@ -373,7 +373,7 @@ func moduleBaselineEqual(a, b ModuleBaseline) bool {
 		maps.Equal(a.UpstreamSourceHashes, b.UpstreamSourceHashes)
 }
 
-func baselineMatches(prev ModuleBaseline, pm *PlannedModule, res ResolvedModuleArtifact, planByMod map[string]*PlannedModule, resolved map[string]ResolvedModuleArtifact, inspectsAxioms, printsProofs bool, cleanHead string) bool {
+func baselineMatches(prev ModuleBaseline, pm *PlannedModule, res ResolvedModuleArtifact, resolved map[string]ResolvedModuleArtifact, inspectsAxioms, printsProofs bool, cleanHead string) bool {
 	if prev.OleanExportHash != res.OleanExportHash || prev.PrivateExportHash != res.effectivePrivateExportHash() || prev.AxiomDigest != res.AxiomDigest || prev.SourceHash != effectiveSourceHash(pm, res) || prev.CleanGitHead != cleanHead {
 		return false
 	}
@@ -435,13 +435,11 @@ func baselineMatches(prev ModuleBaseline, pm *PlannedModule, res ResolvedModuleA
 		if i > 0 && td <= pm.TransitiveDeps[i-1] {
 			return false
 		}
-		if r, ok := resolved[td]; ok {
-			if h := effectiveSourceHash(planByMod[td], r); h != "" {
-				if prev.UpstreamSourceHashes[td] != h {
-					return false
-				}
-				srcCount++
+		if r, ok := resolved[td]; ok && r.SourceHash != "" {
+			if prev.UpstreamSourceHashes[td] != r.SourceHash {
+				return false
 			}
+			srcCount++
 		}
 	}
 	return len(prev.UpstreamSourceHashes) == srcCount
@@ -487,19 +485,6 @@ func (b *BaselineStore) Update(
 	}
 	defer unlock()
 
-	var planByMod map[string]*PlannedModule
-	getPlanByMod := func() map[string]*PlannedModule {
-		if planByMod == nil {
-			planByMod = make(map[string]*PlannedModule)
-			for li := range plan.Levels {
-				for pi := range plan.Levels[li] {
-					pm := &plan.Levels[li][pi]
-					planByMod[pm.Module] = pm
-				}
-			}
-		}
-		return planByMod
-	}
 	existing, existed := b.readPath(p)
 	if !existed {
 		existing = make(map[string]ModuleBaseline)
@@ -525,12 +510,8 @@ func (b *BaselineStore) Update(
 			}
 			inspectsAxioms := pm.InspectsAxioms || (!pm.HasAnalysis && getFallbackAn().InspectsAxioms)
 			printsProofs := pm.PrintsProofs || (!pm.HasAnalysis && getFallbackAn().PrintsProofs)
-			var pbm map[string]*PlannedModule
-			if printsProofs {
-				pbm = getPlanByMod()
-			}
 			prev, hasPrev := existing[pm.Module]
-			if existed && hasPrev && baselineMatches(prev, &pm, res, pbm, resolved, inspectsAxioms, printsProofs, cleanHead) {
+			if existed && hasPrev && baselineMatches(prev, &pm, res, resolved, inspectsAxioms, printsProofs, cleanHead) {
 				continue
 			}
 			var upExp map[string]string
@@ -565,7 +546,7 @@ func (b *BaselineStore) Update(
 			}
 			var upSrc map[string]string
 			if printsProofs {
-				upSrc = buildUpstreamSourceHashes(pm.TransitiveDeps, pbm, resolved)
+				upSrc = buildUpstreamSourceHashes(pm.TransitiveDeps, resolved)
 			}
 			next := ModuleBaseline{
 				OleanExportHash:      res.OleanExportHash,
@@ -618,16 +599,14 @@ func BuildUpstreamAxiomDigests(transDeps []string, resolved map[string]ResolvedM
 	return out
 }
 
-func buildUpstreamSourceHashes(transDeps []string, planByMod map[string]*PlannedModule, resolved map[string]ResolvedModuleArtifact) map[string]string {
+func buildUpstreamSourceHashes(transDeps []string, resolved map[string]ResolvedModuleArtifact) map[string]string {
 	if len(transDeps) == 0 {
 		return nil
 	}
 	out := make(map[string]string, len(transDeps))
 	for _, td := range transDeps {
-		if r, ok := resolved[td]; ok {
-			if h := effectiveSourceHash(planByMod[td], r); h != "" {
-				out[td] = h
-			}
+		if r, ok := resolved[td]; ok && r.SourceHash != "" {
+			out[td] = r.SourceHash
 		}
 	}
 	if len(out) == 0 {

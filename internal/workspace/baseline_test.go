@@ -1379,3 +1379,61 @@ func TestBaselineCleanCommitMatchesTrackedAssets(t *testing.T) {
 		}
 	})
 }
+
+func TestBaselineStorePrintsProofsUsesResolvedSourceHash(t *testing.T) {
+	wtDir := t.TempDir()
+	layout := &ProjectLayout{OverlayRoot: OverlayDir(wtDir)}
+	hashesPath := filepath.Join(wtDir, "last_hashes.json")
+
+	plan := &CheckPlan{
+		Layout: layout,
+		Levels: [][]PlannedModule{
+			{
+				{Module: "Demo.A", HasAnalysis: true},
+				{
+					Module:         "Demo.B",
+					HasAnalysis:    true,
+					PrintsProofs:   true,
+					LocalDeps:      []string{"Demo.A"},
+					TransitiveDeps: []string{"Demo.A"},
+				},
+			},
+		},
+	}
+	resolved := map[string]ResolvedModuleArtifact{
+		"Demo.A": {Module: "Demo.A", OleanExportHash: "pub-a1", PrivateExportHash: "priv-a1", SourceHash: "src-a1"},
+		"Demo.B": {Module: "Demo.B", OleanExportHash: "pub-b1", PrivateExportHash: "priv-b1", SourceHash: "src-b1"},
+	}
+	okAll := map[string]bool{"Demo.A": true, "Demo.B": true}
+
+	store := NewBaselineStore()
+	store.Update(layout, plan, okAll, resolved)
+	loaded := store.Load(layout)
+	if got := loaded["Demo.B"].UpstreamSourceHashes["Demo.A"]; got != "src-a1" {
+		t.Fatalf("UpstreamSourceHashes[Demo.A] = %q, want src-a1", got)
+	}
+
+	// No-op Update with identical resolved SourceHash must skip rewriting last_hashes.json.
+	past := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(hashesPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Load(layout)
+	store.Update(layout, plan, okAll, resolved)
+	if st, err := os.Stat(hashesPath); err != nil || !st.ModTime().Equal(past) {
+		t.Fatalf("no-op Update rewrote last_hashes.json (err=%v)", err)
+	}
+
+	// Changing resolved SourceHash must trigger a rewrite and update UpstreamSourceHashes.
+	resolved2 := mapsCloneResolved(resolved)
+	a := resolved2["Demo.A"]
+	a.SourceHash = "src-a2"
+	resolved2["Demo.A"] = a
+	store.Update(layout, plan, okAll, resolved2)
+	if st, err := os.Stat(hashesPath); err != nil || st.ModTime().Equal(past) {
+		t.Fatalf("SourceHash change did not rewrite last_hashes.json (err=%v)", err)
+	}
+	if got := store.Load(layout)["Demo.B"].UpstreamSourceHashes["Demo.A"]; got != "src-a2" {
+		t.Fatalf("updated UpstreamSourceHashes[Demo.A] = %q, want src-a2", got)
+	}
+}
