@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -252,6 +253,16 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 	const overloadBase = "def A.Nat.pick : Nat := 1\nopen A B\n"
 	const hierarchy = "structure Base where\n  x : Nat\nstructure Mid extends Base\nstructure Child extends Mid\n" +
 		"def Base.plusOne (b : Base) := b.x + 1\n"
+	const overloadedRecv = "def A.x : Nat := 0\ndef B.x : Bool := true\ndef Nat.pick (n : Nat) : Nat := n\nopen A B\n"
+	const overloadedConstVsDot = "def A.x.pick : Nat := 0\ndef B.x : Bool := true\nopen A B\n"
+	const overloadedChain = "structure S1 where\n  v : Nat\nstructure S2 where\n  v : Bool\n" +
+		"def S1.a (s : S1) : Nat := s.v\ndef S2.a (s : S2) : Bool := s.v\n" +
+		"def Nat.b (n : Nat) : Nat := n\n" +
+		"def A.x : S1 := ⟨0⟩\ndef B.x : S2 := ⟨true⟩\nopen A B\n"
+	const outParamRecv = hierarchy +
+		"class HasVal (β : outParam Type) where\n  val : β\n" +
+		"instance : HasVal Child where\n  val := { x := 1 }\n" +
+		"def getVal {β : Type} [HasVal β] : β := HasVal.val\n"
 	for _, test := range []struct {
 		name, before, after, proof string
 	}{
@@ -272,6 +283,18 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 			"theorem useDot (b : Child) : b.x + 1 > b.x := by\n  change b.plusOne > b.x\n  exact Nat.lt_succ_self b.x\n"},
 		{"expected_type_shadow", alias, alias + "def Count.zero : Count := 2\n",
 			"theorem useDot : True := by\n  have : (.zero : Count) = 0 := rfl\n  trivial\n"},
+		{"overloaded_receiver_dot_shadow", overloadedRecv, overloadedRecv + "def Bool.pick (b : Bool) : Nat := 0\n",
+			"theorem useDot : True := by\n  have : x.pick = 0 := rfl\n  trivial\n"},
+		{"overloaded_receiver_pipe_dot_shadow", overloadedRecv, overloadedRecv + "def Bool.pick (b : Bool) : Nat := 0\n",
+			"theorem useDot : True := by\n  have : (x |>.pick) = 0 := rfl\n  trivial\n"},
+		{"overloaded_const_vs_dot_shadow", overloadedConstVsDot, overloadedConstVsDot + "def Bool.pick (b : Bool) : Nat := 0\n",
+			"theorem useDot : True := by\n  have : x.pick = 0 := rfl\n  trivial\n"},
+		{"overloaded_chained_dot_shadow", overloadedChain, overloadedChain + "def Bool.b (b : Bool) : Nat := 0\n",
+			"theorem useDot : True := by\n  have : x.a.b = 0 := rfl\n  trivial\n"},
+		{"overloaded_chained_pipe_dot_shadow", overloadedChain, overloadedChain + "def Bool.b (b : Bool) : Nat := 0\n",
+			"theorem useDot : True := by\n  have : (x |>.a |>.b) = 0 := rfl\n  trivial\n"},
+		{"outparam_instance_receiver_dot_shadow", outParamRecv, outParamRecv + "def Mid.plusOne (b : Mid) := b.x + 2\n",
+			"theorem useDot : getVal.x + 1 > getVal.x := by\n  change getVal.plusOne > getVal.x\n  exact Nat.lt_succ_self getVal.x\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			proofs := make(map[string]string)
@@ -473,6 +496,19 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 			"    | n + 1 => mA n",
 			"end",
 			"unsafe def aboveCycle (n : Nat) : Nat := mA n + mA (n + 1)",
+			"mutual",
+			"  unsafe def c0 : Nat → Nat | 0 => myAx | n + 1 => c1 n + c2 n + c3 n + c4 n + c5 n + c6 n + c7 n + c8 n + c9 n + c10 n",
+			"  unsafe def c1 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c2 n + c3 n + c4 n + c5 n + c6 n + c7 n + c8 n + c9 n + c10 n",
+			"  unsafe def c2 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c3 n + c4 n + c5 n + c6 n + c7 n + c8 n + c9 n + c10 n",
+			"  unsafe def c3 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c2 n + c4 n + c5 n + c6 n + c7 n + c8 n + c9 n + c10 n",
+			"  unsafe def c4 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c2 n + c3 n + c5 n + c6 n + c7 n + c8 n + c9 n + c10 n",
+			"  unsafe def c5 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c2 n + c3 n + c4 n + c6 n + c7 n + c8 n + c9 n + c10 n",
+			"  unsafe def c6 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c2 n + c3 n + c4 n + c5 n + c7 n + c8 n + c9 n + c10 n",
+			"  unsafe def c7 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c2 n + c3 n + c4 n + c5 n + c6 n + c8 n + c9 n + c10 n",
+			"  unsafe def c8 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c2 n + c3 n + c4 n + c5 n + c6 n + c7 n + c9 n + c10 n",
+			"  unsafe def c9 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c2 n + c3 n + c4 n + c5 n + c6 n + c7 n + c8 n + c10 n",
+			"  unsafe def c10 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c2 n + c3 n + c4 n + c5 n + c6 n + c7 n + c8 n + c9 n",
+			"end",
 			"",
 		}, "\n")
 		fixtureLean := filepath.Join(buildDir, "CycleFixture.lean")
@@ -529,6 +565,11 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 			"  let axBFresh ← collectDeclAxiomsMemo localPriv {} axFresh `mB",
 			"  if axA != #[`myAx] || axAbove != #[`myAx] || axBShared != #[`myAx] || axBShared != axBFresh then",
 			"    throw <| IO.userError s!\"axiom mismatch: A={axA} above={axAbove} BShared={axBShared} BFresh={axBFresh}\"",
+			"  let axClique ← IO.mkRef ({} : AxiomCollectorState)",
+			"  for cn in #[`c0, `c1, `c2, `c3, `c4, `c5, `c6, `c7, `c8, `c9, `c10] do",
+			"    let axs ← collectDeclAxiomsMemo localPriv {} axClique cn",
+			"    if axs != #[`myAx] then",
+			"      throw <| IO.userError s!\"clique axiom mismatch for {cn}: {axs}\"",
 			"  -- Verify privateDeclModule? parses from root downward even when the private name ends in .0.",
 			"  let localPrivDotZero := Name.num (Lean.mkPrivateNameCore `MyMod `foo) 0",
 			"  let foreignPrivDotZero := Name.num (Lean.mkPrivateNameCore `OtherMod `foo) 0",
@@ -590,7 +631,9 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		if out, err := linkCmd.CombinedOutput(); err != nil {
 			t.Fatalf("link cycle-driver: %v\n%s", err, string(out))
 		}
-		runCmd := exec.CommandContext(ctx, driverBin, tc.Sysroot.String(), buildDir)
+		runCtx, runCancel := context.WithTimeout(ctx, 10*time.Second)
+		defer runCancel()
+		runCmd := exec.CommandContext(runCtx, driverBin, tc.Sysroot.String(), buildDir)
 		runCmd.Env = cleanEnv
 		if out, err := runCmd.CombinedOutput(); err != nil {
 			t.Fatalf("cycle-driver failed: %v\n%s", err, string(out))
@@ -782,6 +825,134 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		case <-time.After(15 * time.Second):
 			_ = cmd.Process.Kill()
 			t.Fatal("worker did not cancel in-flight check on stdin EOF")
+		}
+	})
+
+	t.Run("cancel_during_post_drain_emit_with_no_cache_cleans_up_artifacts", func(t *testing.T) {
+		outR, outW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer outR.Close()
+
+		emitDir := t.TempDir()
+		emitBase := filepath.Join(emitDir, "CancelEmit.olean")
+		cmdDoneMarker := filepath.Join(emitDir, "cmd-done")
+		cancelSentMarker := filepath.Join(emitDir, "cancel-sent")
+
+		cmd := exec.CommandContext(ctx, binPath, "--sysroot", tc.Sysroot.String(), "--out-fd", "3")
+		cmd.Env = toolchain.StripUnsafeToolchainEnv(os.Environ(), nil)
+		cmd.ExtraFiles = []*os.File{outW}
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			outW.Close()
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			outW.Close()
+			t.Fatalf("start worker: %v", err)
+		}
+		_ = outW.Close()
+
+		initMsg := `{"op":"init","is_module":false,"prelude":false,"imports":[{"module":"Lean"}],"local_arts":[],"semantic_opts":[]}` + "\n"
+		if _, err := io.WriteString(stdin, initMsg); err != nil {
+			t.Fatal(err)
+		}
+		scanner := bufio.NewScanner(outR)
+		if !scanner.Scan() {
+			t.Fatal("missing init_ack")
+		}
+
+		src := strings.Join([]string{
+			"import Lean",
+			"open Lean Elab Command in",
+			"run_cmd do",
+			"  let cancelSent : System.FilePath := " + strconv.Quote(cancelSentMarker),
+			"  let t ← IO.asTask (prio := .dedicated) do",
+			"    for _ in [0:1000] do",
+			"      if (← cancelSent.pathExists) then",
+			"        break",
+			"      IO.sleep 10",
+			"    return (#[] : Array Linter.CodeQualityLogEntry)",
+			"  modify fun st => { st with codeQualityEntryTasks := st.codeQualityEntryTasks.push (t.map (·.toOption.getD #[])) }",
+			"  IO.FS.writeFile " + strconv.Quote(cmdDoneMarker) + " \"done\"",
+			"",
+		}, "\n")
+		checkPayload, err := json.Marshal(map[string]any{
+			"op":              "check",
+			"req_id":          9,
+			"module":          "CancelEmit",
+			"file_name":       "CancelEmit.lean",
+			"content":         src,
+			"local_modules":   []string{},
+			"no_cache":        true,
+			"emit_olean_base": emitBase,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stdin.Write(append(checkPayload, '\n')); err != nil {
+			t.Fatal(err)
+		}
+
+		waitDeadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(waitDeadline) {
+			if _, statErr := os.Stat(cmdDoneMarker); statErr == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if _, statErr := os.Stat(cmdDoneMarker); statErr != nil {
+			_ = cmd.Process.Kill()
+			t.Fatalf("cmd-done marker never appeared: %v", statErr)
+		}
+		time.Sleep(300 * time.Millisecond)
+		if _, err := io.WriteString(stdin, `{"op":"cancel","req_id":9}`+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(100 * time.Millisecond)
+		if err := os.WriteFile(cancelSentMarker, []byte("sent"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		type emitCancelRes struct {
+			resp workerCheckResp
+			err  error
+		}
+		got := make(chan emitCancelRes, 1)
+		go func() {
+			for scanner.Scan() {
+				var frame workerCheckResp
+				if jErr := json.Unmarshal(scanner.Bytes(), &frame); jErr == nil && frame.Op == "check_resp" {
+					got <- emitCancelRes{resp: frame}
+					return
+				}
+			}
+			got <- emitCancelRes{err: io.EOF}
+		}()
+
+		select {
+		case res := <-got:
+			if res.err != nil {
+				t.Fatalf("expected check_resp, got err=%v", res.err)
+			}
+			if !res.resp.Cancelled || res.resp.OK {
+				t.Fatalf("expected cancelled non-ok check_resp, got %+v", res.resp)
+			}
+			if len(res.resp.OleanParts) != 0 {
+				t.Fatalf("expected no emitted olean parts on cancel, got %v", res.resp.OleanParts)
+			}
+			if _, statErr := os.Stat(emitBase); !os.IsNotExist(statErr) {
+				t.Fatalf("expected %s to not remain on disk after cancel, statErr=%v", emitBase, statErr)
+			}
+		case <-time.After(15 * time.Second):
+			_ = cmd.Process.Kill()
+			t.Fatal("timed out waiting for check_resp after post-drain cancel")
+		}
+		_, _ = io.WriteString(stdin, `{"op":"shutdown"}`+"\n")
+		_ = stdin.Close()
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("worker wait: %v", err)
 		}
 	})
 }
