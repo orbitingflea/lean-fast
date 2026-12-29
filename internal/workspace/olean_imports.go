@@ -911,8 +911,12 @@ func (c *externalImportCache) nativeLibHashes(searchDir string) ([]externalPartH
 		if st.IsDir() {
 			continue
 		}
-		if st.ModTime().After(maxMTime) {
-			maxMTime = st.ModTime()
+		mt := st.ModTime()
+		if !c.skipPartMTime {
+			mt = donorPartFreshMTime(p, st)
+		}
+		if mt.After(maxMTime) {
+			maxMTime = mt
 		}
 		libs = append(libs, natFile{name: name, path: p, info: st})
 	}

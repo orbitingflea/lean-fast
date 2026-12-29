@@ -151,7 +151,7 @@ func resolveDonorAndPackages(
 		addCand(projRoot, false)
 	}
 
-	chosenDonor, donorManifest, err := chooseDonor(ctx, cacheRoot, canonicalWT, projRoot, tc, cands)
+	chosenDonor, donorManifest, err := chooseDonor(ctx, cacheRoot, canonicalWT, projRoot, tc, wtManifest, cands)
 	if err != nil {
 		return "", nil, "", "", nil, err
 	}
@@ -186,12 +186,14 @@ func chooseDonor(
 	ctx context.Context,
 	cacheRoot, canonicalWT, projRoot string,
 	tc Toolchain,
+	wtManifest *manifestInfo,
 	cands []donorCandidate,
 ) (string, *manifestInfo, error) {
 	type fallback struct {
-		root     string
-		overlay  OverlayDir
-		manifest *manifestInfo
+		root       string
+		overlay    OverlayDir
+		manifest   *manifestInfo
+		manifestOK bool
 	}
 	var fallbacks []fallback
 	seenCand := make(map[string]bool)
@@ -227,7 +229,8 @@ func chooseDonor(
 			}
 			continue
 		}
-		dm, _ := lakefile.ReadManifest(realD)
+		dm, dmErr := lakefile.ReadManifest(realD)
+		manifestOK := dmErr == nil || errors.Is(dmErr, os.ErrNotExist)
 		pkgsDir := resolvePackagesDirPath(realD, dm)
 		localBuild := filepath.Join(realD, ".lake", "build", "lib", "lean")
 		if isDir(pkgsDir) || isDir(localBuild) || c.strict {
@@ -235,19 +238,47 @@ func chooseDonor(
 		}
 		candOvDir, _, _, ovErr := overlayPaths(cacheRoot, realD)
 		if ovErr == nil && realD != canonicalWT && hasDonorBaseline(candOvDir) {
-			fallbacks = append(fallbacks, fallback{realD, candOvDir, dm})
+			fallbacks = append(fallbacks, fallback{realD, candOvDir, dm, manifestOK})
 		}
 	}
 	if len(fallbacks) != 0 {
+		if projRoot == "" {
+			return fallbacks[0].root, fallbacks[0].manifest, nil
+		}
 		head := gitHeadCommit(ctx, projRoot)
 		store := NewBaselineStoreWithContext(ctx)
 		for _, f := range fallbacks {
-			if len(store.donorBaseline(string(f.overlay), head)) != 0 {
+			if f.manifestOK &&
+				donorManifestMatchesWorktree(projRoot, f.root, wtManifest, f.manifest) &&
+				len(store.donorBaseline(string(f.overlay), head)) != 0 {
 				return f.root, f.manifest, nil
 			}
 		}
 	}
 	return "", nil, nil
+}
+
+func donorManifestMatchesWorktree(projRoot, donorRoot string, wtManifest, donorManifest *manifestInfo) bool {
+	if projRoot == "" || donorRoot == "" || donorRoot == projRoot {
+		return true
+	}
+	if wtManifest == nil || len(wtManifest.Packages) == 0 {
+		return donorManifest == nil || len(donorManifest.Packages) == 0
+	}
+	if donorManifest == nil || len(donorManifest.Packages) != len(wtManifest.Packages) {
+		return false
+	}
+	donorPkgs := make(map[string]manifestPackage, len(donorManifest.Packages))
+	for _, dp := range donorManifest.Packages {
+		donorPkgs[dp.Name] = dp
+	}
+	for _, wp := range wtManifest.Packages {
+		dp, hasDP := donorPkgs[wp.Name]
+		if !hasDP || !manifestPkgMatchesDonor(projRoot, donorRoot, wp, dp) {
+			return false
+		}
+	}
+	return true
 }
 
 // donorPackageSources names the worktree and chosen donor whose Lake packages feed the
@@ -510,8 +541,8 @@ func hashNativeLibsInDir(h io.Writer, dir string, hashOpts fsutil.HashOptions) (
 		if st.IsDir() {
 			continue
 		}
-		if st.ModTime().After(maxMTime) {
-			maxMTime = st.ModTime()
+		if mt := donorPartFreshMTime(fullPath, st); mt.After(maxMTime) {
+			maxMTime = mt
 		}
 		libs = append(libs, natFile{name: name, path: fullPath, info: st})
 	}

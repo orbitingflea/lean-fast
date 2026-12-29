@@ -1,9 +1,11 @@
 package workspace
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -95,30 +98,129 @@ func gitCleanHeadCommit(ctx context.Context, dir string, plan *CheckPlan) string
 	return head
 }
 
+type plannedCommitBlob struct {
+	size   int64
+	sha256 [32]byte
+}
+
+func decodeTrackedAssetSHA256(st TrackedAssetStamp) ([32]byte, bool) {
+	var out [32]byte
+	if st.Size < 0 || len(st.SHA256) != 64 {
+		return out, false
+	}
+	n, err := hex.Decode(out[:], []byte(st.SHA256))
+	return out, err == nil && n == len(out)
+}
+
 func plannedSourcesMatchCommit(ctx context.Context, dir, head string, plan *CheckPlan) bool {
 	var requests strings.Builder
-	planned, committed := sha256.New(), sha256.New()
-	for _, level := range plan.Levels {
-		for _, pm := range level {
-			if pm.AbsFile == "" && pm.Source == nil {
-				continue
-			}
-			rel, err := filepath.Rel(dir, pm.AbsFile)
-			if err != nil || ctx.Err() != nil || strings.ContainsAny(rel, "\r\n") {
-				return false
-			}
-			fmt.Fprintf(&requests, "%s:./%s\n", head, filepath.ToSlash(rel))
-			fmt.Fprintf(planned, "blob %d\n", len(pm.Source))
-			planned.Write(pm.Source)
-			planned.Write([]byte{'\n'})
+	var blobs []plannedCommitBlob
+	addBlob := func(absPath string, size int64, sum [32]byte) bool {
+		if ctx.Err() != nil || absPath == "" || size < 0 {
+			return false
 		}
-	}
-	if requests.Len() == 0 {
+		rel, err := filepath.Rel(dir, absPath)
+		if err != nil || strings.ContainsAny(rel, "\r\n") {
+			return false
+		}
+		fmt.Fprintf(&requests, "%s:./%s\n", head, filepath.ToSlash(rel))
+		blobs = append(blobs, plannedCommitBlob{size: size, sha256: sum})
 		return true
 	}
-	cmd := baselineGit(ctx, dir, "cat-file", "--batch=%(objecttype) %(objectsize)")
-	cmd.Stdin, cmd.Stdout = strings.NewReader(requests.String()), committed
-	return cmd.Run() == nil && bytes.Equal(planned.Sum(nil), committed.Sum(nil))
+	for _, level := range plan.Levels {
+		for _, pm := range level {
+			if pm.AbsFile != "" || pm.Source != nil {
+				if !addBlob(pm.AbsFile, int64(len(pm.Source)), sha256.Sum256(pm.Source)) {
+					return false
+				}
+			}
+			an := pm.Analysis
+			if !pm.HasAnalysis && pm.Source != nil {
+				an = leanlex.AnalyzeSource(pm.Source)
+			}
+			if an.NonLiteralInclude {
+				return false
+			}
+			var checkedKeys map[string]struct{}
+			if len(an.LiteralIncludePaths) > 0 {
+				checkedKeys = make(map[string]struct{}, len(an.LiteralIncludePaths))
+				for _, rawRel := range an.LiteralIncludePaths {
+					absAsset := resolveTrackedAssetPath(dir, pm.AbsFile, rawRel)
+					key := trackedAssetKey(dir, absAsset, rawRel)
+					checkedKeys[key] = struct{}{}
+					st, ok := pm.TrackedAssets[key]
+					if !ok {
+						return false
+					}
+					sum, ok := decodeTrackedAssetSHA256(st)
+					if !ok || !addBlob(absAsset, st.Size, sum) {
+						return false
+					}
+				}
+			}
+			for _, k := range slices.Sorted(maps.Keys(pm.TrackedAssets)) {
+				if _, done := checkedKeys[k]; done {
+					continue
+				}
+				st := pm.TrackedAssets[k]
+				sum, ok := decodeTrackedAssetSHA256(st)
+				if !ok || !addBlob(ResolveProjectBinaryPath(dir, filepath.FromSlash(k)), st.Size, sum) {
+					return false
+				}
+			}
+		}
+	}
+	if len(blobs) == 0 {
+		return true
+	}
+	cmdCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := baselineGit(cmdCtx, dir, "cat-file", "--batch=%(objecttype) %(objectsize)")
+	cmd.Stdin = strings.NewReader(requests.String())
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return false
+	}
+	if err := cmd.Start(); err != nil {
+		return false
+	}
+	br := bufio.NewReader(stdout)
+	h := sha256.New()
+	var sum [32]byte
+	matched := true
+	for _, want := range blobs {
+		header, err := br.ReadString('\n')
+		if err != nil || header != fmt.Sprintf("blob %d\n", want.size) {
+			matched = false
+			break
+		}
+		h.Reset()
+		if n, err := io.CopyN(h, br, want.size); err != nil || n != want.size {
+			matched = false
+			break
+		}
+		if nl, err := br.ReadByte(); err != nil || nl != '\n' {
+			matched = false
+			break
+		}
+		h.Sum(sum[:0])
+		if sum != want.sha256 {
+			matched = false
+			break
+		}
+	}
+	if matched {
+		if _, err := br.ReadByte(); !errors.Is(err, io.EOF) {
+			matched = false
+		}
+	}
+	if !matched {
+		cancel()
+	}
+	if err := cmd.Wait(); err != nil {
+		return false
+	}
+	return matched
 }
 
 // effectivePrivateExportHash returns the private export hash when present, falling back to OleanExportHash.
