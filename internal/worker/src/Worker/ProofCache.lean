@@ -389,7 +389,7 @@ def ProofCache.new (fetchFn : Option (String → IO (Option String)) := none) : 
 private def parseProofPayload? (raw : String) : Option (Array ProofCacheRecord) := do
   let j ← (Json.parse raw).toOption
   let schema ← ((j.getObjVal? "schema") >>= (·.getStr?)).toOption
-  if schema != "LFPCv7" then none
+  if schema != "LFPCv8" then none
   let rArr ← ((j.getObjVal? "records") >>= (·.getArr?)).toOption
   (rArr.mapM recordFromJson?).toOption
 
@@ -421,7 +421,7 @@ def ProofCache.stageRecord (pc : ProofCache) (keyHex : String) (rec : ProofCache
     if m.size > 16384 then set ({} : Std.HashMap String (Array ProofCacheRecord))
     modify (·.insert keyHex updated)
   return (Json.mkObj [
-    ("schema", Json.str "LFPCv7"),
+    ("schema", Json.str "LFPCv8"),
     ("records", Json.arr (updated.map recordToJson))
   ]).compress
 
@@ -429,7 +429,7 @@ def computeProofCacheKeyHex
     (toolchainDigest externalEnvDigest localModAutoDigest trackedInputsDigest : String)
     (isModule : Bool) (modName : Name) (pkgName : String)
     (scopeFp fileAutoDigest identHash spanDigest : ByteArray) : String := Id.run do
-  let mut b := HashBuf.putStr HashBuf.empty "LFPCv7_KEY1"
+  let mut b := HashBuf.putStr HashBuf.empty "LFPCv8_KEY1"
   b := HashBuf.putStr b toolchainDigest
   b := HashBuf.putStr b externalEnvDigest
   b := HashBuf.putStr b localModAutoDigest

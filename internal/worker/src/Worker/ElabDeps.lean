@@ -253,19 +253,66 @@ private def addOverloadGroup (m : NameMap (Array Name)) (names : Array Name) : N
 private def runMetaMWithLocalInsts (ctx : ContextInfo) (lctx : LocalContext) (x : MetaM α) : IO α :=
   ctx.runMetaM lctx <| Meta.withLocalInstances (lctx.decls.toList.filterMap id) x
 
+private partial def collectExprConsts
+    (e : Expr) (consts : NameSet) (visited : Std.HashSet Expr) : NameSet × Std.HashSet Expr :=
+  match e with
+  | .const n _ => (consts.insert n, visited)
+  | .bvar _ | .fvar _ | .mvar _ | .sort _ | .lit _ => (consts, visited)
+  | _ =>
+    if visited.contains e then
+      (consts, visited)
+    else
+      let visited := visited.insert e
+      match e with
+      | .app f a =>
+        let (consts, visited) := collectExprConsts f consts visited
+        collectExprConsts a consts visited
+      | .lam _ ty body _ | .forallE _ ty body _ =>
+        let (consts, visited) := collectExprConsts ty consts visited
+        collectExprConsts body consts visited
+      | .letE _ ty val body _ =>
+        let (consts, visited) := collectExprConsts ty consts visited
+        let (consts, visited) := collectExprConsts val consts visited
+        collectExprConsts body consts visited
+      | .mdata _ inner =>
+        collectExprConsts inner consts visited
+      | .proj typeName _ struct =>
+        collectExprConsts struct (consts.insert typeName) visited
+      | _ => (consts, visited)
+
 open Lean.Server.Completion in
 def collectElabDeps (state : InfoState) : IO ElabDeps := do
-  let (deps, overloads) ← state.trees.foldlM (init := ({}, ({} : NameMap (Array Name)))) fun acc tree =>
-    tree.foldInfoM (init := acc) fun ctx info (d, ov) => do
+  let (deps, overloads, _) ← state.trees.foldlM
+    (init := ({}, ({} : NameMap (Array Name)), ({} : Std.HashSet Expr))) fun acc tree =>
+    tree.foldInfoM (init := acc) fun ctx info (d, ov, visited) => do
       match info with
       | .ofTermInfo t =>
-        if let some n := t.expr.getAppFn.constName? then
-          return ({ d with constants := d.constants.insert n }, ov)
-        return (d, ov)
+        let etyHasMVar := match t.expectedType? with
+          | some ety => ety.hasExprMVar
+          | none => false
+        let (expr, ety?) ←
+          if t.expr.hasExprMVar || etyHasMVar then
+            try
+              ctx.runMetaM t.lctx do
+                let e ← if t.expr.hasExprMVar then instantiateMVars t.expr else pure t.expr
+                let et ← match t.expectedType? with
+                  | some ety =>
+                    if ety.hasExprMVar then some <$> instantiateMVars ety else pure (some ety)
+                  | none => pure none
+                return (e, et)
+            catch _ =>
+              pure (t.expr, t.expectedType?)
+          else
+            pure (t.expr, t.expectedType?)
+        let (consts, visited) := collectExprConsts expr d.constants visited
+        let (consts, visited) := match ety? with
+          | some ety => collectExprConsts ety consts visited
+          | none => (consts, visited)
+        return ({ d with constants := consts }, ov, visited)
       | .ofFieldInfo f =>
-        return ({ d with constants := d.constants.insert f.projName }, ov)
+        return ({ d with constants := d.constants.insert f.projName }, ov, visited)
       | .ofCompletionInfo (.id stx id false lctx _) =>
-        runMetaMWithLocalInsts ctx lctx do
+        let (d, ov) ← runMetaMWithLocalInsts ctx lctx do
           let cands ← resolveIdCandidates ctx stx id
           if cands.length <= 1 then
             return (d, ov)
@@ -284,10 +331,11 @@ def collectElabDeps (state : InfoState) : IO ElabDeps := do
           bare := dedupSortNames bare
           let ov := if bare.size > 1 then addOverloadGroup ov bare else ov
           return (d, ov)
+        return (d, ov, visited)
       | .ofCompletionInfo (.dotId _ id lctx (some expected)) =>
         let types ← ctx.runMetaM lctx (getDotIdCompletionTypeNames expected)
-        return (d.addFields types types id ctx.openDecls, ov)
-      | _ => return (d, ov)
+        return (d.addFields types types id ctx.openDecls, ov, visited)
+      | _ => return (d, ov, visited)
   let (deps, _) ← state.trees.foldlM (init := (deps, ({} : NameMap (Array Expr)))) fun acc tree =>
     tree.foldInfoM (init := acc) fun ctx info (d, chainedTys) => do
       match info with

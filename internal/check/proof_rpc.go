@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	proofCacheSchemaVersion = "LFPCv7"
+	proofCacheSchemaVersion = "LFPCv8"
 	maxProofPayloadBytes    = 64 << 20
 )
 
@@ -152,7 +152,7 @@ func isValidProofKey(s string) bool {
 	return true
 }
 
-// validateLFPCv5Payload verifies that raw is a well-formed LFPCv7 proof record
+// validateLFPCv5Payload verifies that raw is a well-formed LFPCv8 proof record
 // bundle matching internal/worker/src/Worker/ProofCache.lean and rejects any
 // record containing an error-severity cached diagnostic.
 func validateLFPCv5Payload(raw []byte) bool {

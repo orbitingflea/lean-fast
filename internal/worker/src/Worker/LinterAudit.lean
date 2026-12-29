@@ -128,6 +128,8 @@ private def auditedPureCommandLinters : NameSet :=
     `Mathlib.Linter.UnusedTactic.unusedTacticLinter,
     `Mathlib.Linter.DoubleImports.upstreamableDeclLinter,
     `Mathlib.Linter.Style.Whitespace.whitespaceLinter,
+    `Mathlib.Linter.syntaxBasedLinter,
+    `Mathlib.Linter.LongDeclaration.checkLongDeclarations,
     `Mathlib.TacticAnalysis.tacticAnalysis,
     `Mathlib.Linter.CountHeartbeats.countHeartbeatsLinter
   ].foldl (fun s n => s.insert n) {}
