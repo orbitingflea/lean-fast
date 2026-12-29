@@ -42,7 +42,7 @@ var (
 	killPIDFn         = syscall.Kill
 	devNullPathNul    = [...]byte{'/', 'd', 'e', 'v', '/', 'n', 'u', 'l', 'l', 0}
 	emergencyFDMu     sync.RWMutex
-	emergencyFDs      = [4]int{-1, -1, -1, -1}
+	emergencyFDs      = [2]int{-1, -1}
 )
 
 func init() {
@@ -90,8 +90,10 @@ func killProcessTree(rootPID int) error {
 	if rootPID <= 0 || rootPID == selfPID {
 		return nil
 	}
+	emergencyFDMu.RLock()
 	rootFD, err := pidfdOpenFn(rootPID)
 	if err != nil {
+		emergencyFDMu.RUnlock()
 		if isPidfdFallbackErr(err) {
 			return killProcessTreeProc(rootPID, selfPID, -1, false, isFDErr(err))
 		}
@@ -99,12 +101,12 @@ func killProcessTree(rootPID int) error {
 	}
 	defer func() { _ = pidfdCloseFn(rootFD) }()
 	if err := pidfdSendSignalFn(rootFD, 0); err != nil {
+		emergencyFDMu.RUnlock()
 		if errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EPERM) {
 			return killProcessTreeProc(rootPID, selfPID, rootFD, false, false)
 		}
 		return err
 	}
-	emergencyFDMu.RLock()
 	visited := map[int]struct{}{rootPID: {}}
 	err, fallback, fdFallback := killSubtreePidfd(rootPID, rootFD, 0, selfPID, visited)
 	emergencyFDMu.RUnlock()
@@ -275,6 +277,9 @@ func killProcessTreeProcOnce(rootPID, selfPID, rootFD int, canSignalRootFD, useE
 
 	_, rootStart, ok, statErr := readProcStatPPIDAndStart(rootPID)
 	if statErr != nil {
+		if !useEmergency && isFDErr(statErr) {
+			return statErr
+		}
 		if rootFD >= 0 && canSignalRootFD {
 			if kErr := pidfdSendSignalFn(rootFD, syscall.SIGKILL); kErr != nil && !errors.Is(kErr, syscall.ESRCH) {
 				return kErr
@@ -288,6 +293,9 @@ func killProcessTreeProcOnce(rootPID, selfPID, rootFD int, canSignalRootFD, useE
 	if rootFD >= 0 {
 		alive, aliveErr := pidfdMatchesPID(rootFD, rootPID, canSignalRootFD)
 		if aliveErr != nil {
+			if !useEmergency && isFDErr(aliveErr) {
+				return aliveErr
+			}
 			if canSignalRootFD {
 				_ = pidfdSendSignalFn(rootFD, syscall.SIGKILL)
 			}
@@ -300,6 +308,9 @@ func killProcessTreeProcOnce(rootPID, selfPID, rootFD int, canSignalRootFD, useE
 
 	visited := map[int]struct{}{rootPID: {}}
 	childErr := killChildrenProc(rootPID, rootStart, selfPID, visited)
+	if !useEmergency && isFDErr(childErr) {
+		return childErr
+	}
 
 	if rootFD >= 0 && canSignalRootFD {
 		kErr := pidfdSendSignalFn(rootFD, syscall.SIGKILL)

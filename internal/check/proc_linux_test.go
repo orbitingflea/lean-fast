@@ -995,70 +995,141 @@ func TestKillProcessTreeUnderRealFDExhaustion(t *testing.T) {
 	}
 }
 
-func TestKillProcessTreeOpensRootPidfdWithoutWaitingForEmergencyFDLock(t *testing.T) {
-	shortCmd := exec.Command("sleep", "30")
-	procutil.ConfigureChildProc(shortCmd)
-	if err := shortCmd.Start(); err != nil {
-		t.Fatal(err)
+func TestKillProcessTreeProcDoesNotKillRootBeforeEmergencyRetry(t *testing.T) {
+	_, leaderPID, childGuard, grandGuard, done := spawnSeparateGroupTree(t)
+
+	origOpen, origKill := pidfdOpenFn, killPIDFn
+	pidfdOpenFn = func(int) (int, error) { return -1, syscall.ENOSYS }
+	var rootKillCount atomic.Int32
+	killPIDFn = func(pid int, sig syscall.Signal) error {
+		if pid == leaderPID {
+			rootKillCount.Add(1)
+		}
+		return origKill(pid, sig)
 	}
-	targetPID := shortCmd.Process.Pid
-	waitDone := make(chan struct{})
-	go func() {
-		_ = shortCmd.Wait()
-		close(waitDone)
-	}()
 	t.Cleanup(func() {
-		_ = syscall.Kill(targetPID, syscall.SIGKILL)
-		<-waitDone
+		pidfdOpenFn, killPIDFn = origOpen, origKill
 	})
 
-	// Hold emergencyFDMu.Lock() to simulate another killProcessTreeProc using
-	// emergency FDs concurrently.
-	emergencyFDMu.Lock()
-	locked := true
-	unlock := func() {
-		if locked {
-			locked = false
-			emergencyFDMu.Unlock()
-		}
-	}
-	defer unlock()
-
-	origOpen := pidfdOpenFn
-	opened := make(chan struct{}, 1)
-	pidfdOpenFn = func(pid int) (int, error) {
-		fd, err := origOpen(pid)
-		if pid == targetPID && err == nil {
-			select {
-			case opened <- struct{}{}:
-			default:
-			}
-		}
-		return fd, err
-	}
-	t.Cleanup(func() { pidfdOpenFn = origOpen })
-
+	// Simulate ENOSYS fallback running while another goroutine holds emergencyFDMu.RLock():
+	// non-EMFILE fallback must complete without acquiring emergencyFDMu.Lock().
+	emergencyFDMu.RLock()
 	killDone := make(chan error, 1)
 	go func() {
-		killDone <- killProcessTree(targetPID)
+		killDone <- killProcessTree(leaderPID)
 	}()
-
-	// Root pidfd MUST open immediately without waiting for emergencyFDMu.Unlock().
 	select {
-	case <-opened:
-	case <-time.After(2 * time.Second):
-		unlock()
+	case err := <-killDone:
+		emergencyFDMu.RUnlock()
+		if err != nil {
+			t.Fatalf("ENOSYS fallback killProcessTree(%d) error: %v", leaderPID, err)
+		}
+	case <-time.After(3 * time.Second):
+		emergencyFDMu.RUnlock()
 		<-killDone
-		t.Fatal("killProcessTree blocked on emergencyFDMu before opening root pidfd")
+		t.Fatal("ENOSYS fallback blocked on emergencyFDMu.Lock()")
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("leader %d did not exit", leaderPID)
+	}
+	grandGuard.assertDead(t)
+	childGuard.assertDead(t)
+	if got := rootKillCount.Load(); got != 1 {
+		t.Fatalf("root killed %d times, want 1", got)
+	}
+}
+
+func TestKillProcessTreeProcDefersRootKillOnChildEMFILE(t *testing.T) {
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid not available")
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestKillProcessTreeProcDefersRootKillOnChildEMFILEHelper$", "-test.v")
+	cmd.Env = append(os.Environ(), "LEAN_FAST_CHILD_EMFILE_HELPER=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("child EMFILE helper failed: %v\n%s", err, out)
+	}
+}
+
+func TestKillProcessTreeProcDefersRootKillOnChildEMFILEHelper(t *testing.T) {
+	if os.Getenv("LEAN_FAST_CHILD_EMFILE_HELPER") != "1" {
+		return
+	}
+	_, leaderPID, childGuard, grandGuard, done := spawnSeparateGroupTree(t)
+	childPID, ok := readPIDFile(childGuard.pidFile)
+	if !ok {
+		t.Fatal("missing child pid")
+	}
+	grandPID, ok := readPIDFile(grandGuard.pidFile)
+	if !ok {
+		t.Fatal("missing grand pid")
 	}
 
-	// Kill and reap the original process while emergencyFDMu is still held.
-	_ = shortCmd.Process.Kill()
-	<-waitDone
-	unlock()
-
-	err := <-killDone
-	if !errors.Is(err, syscall.ESRCH) {
-		t.Fatalf("killProcessTree after target exited during lock wait = %v, want ESRCH", err)
+	var lim syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim); err != nil {
+		t.Fatalf("getrlimit: %v", err)
 	}
+	if lim.Cur > 64 {
+		lim.Cur = 64
+		if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &lim); err != nil {
+			t.Fatalf("setrlimit: %v", err)
+		}
+	}
+	// Fill FDs until exactly 1 free slot remains so readProcStatPPIDAndStart(rootPID)
+	// succeeds (needs 1 FD), while killChildrenProc (/proc/<pid>/task + children, 2 FDs)
+	// hits EMFILE on the non-emergency pass and must retry with emergency FDs BEFORE
+	// signaling rootPID.
+	var fillers []int
+	for {
+		fd, err := syscall.Open("/dev/null", syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			if errors.Is(err, syscall.EMFILE) {
+				break
+			}
+			t.Fatalf("fill fds: %v", err)
+		}
+		fillers = append(fillers, fd)
+	}
+	if len(fillers) > 0 {
+		_ = syscall.Close(fillers[len(fillers)-1])
+		fillers = fillers[:len(fillers)-1]
+	}
+
+	var childSignaled, grandSignaled, rootKilledBeforeChildren atomic.Bool
+	origKill := killPIDFn
+	killPIDFn = func(pid int, sig syscall.Signal) error {
+		switch pid {
+		case childPID:
+			childSignaled.Store(true)
+		case grandPID:
+			grandSignaled.Store(true)
+		case leaderPID:
+			if !childSignaled.Load() || !grandSignaled.Load() {
+				rootKilledBeforeChildren.Store(true)
+			}
+		}
+		return origKill(pid, sig)
+	}
+	defer func() { killPIDFn = origKill }()
+
+	killErr := killProcessTreeProc(leaderPID, os.Getpid(), -1, false, false)
+
+	for _, fd := range fillers {
+		_ = syscall.Close(fd)
+	}
+	if killErr != nil {
+		t.Fatalf("killProcessTreeProc returned error: %v", killErr)
+	}
+	if rootKilledBeforeChildren.Load() {
+		t.Fatal("root was killed before emergency retry enumerated and killed children")
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("leader %d did not exit", leaderPID)
+	}
+	grandGuard.assertDead(t)
+	childGuard.assertDead(t)
 }

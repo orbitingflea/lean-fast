@@ -487,12 +487,18 @@ func (b *BaselineStore) Update(
 	}
 	defer unlock()
 
-	planByMod := make(map[string]*PlannedModule)
-	for li := range plan.Levels {
-		for pi := range plan.Levels[li] {
-			pm := &plan.Levels[li][pi]
-			planByMod[pm.Module] = pm
+	var planByMod map[string]*PlannedModule
+	getPlanByMod := func() map[string]*PlannedModule {
+		if planByMod == nil {
+			planByMod = make(map[string]*PlannedModule)
+			for li := range plan.Levels {
+				for pi := range plan.Levels[li] {
+					pm := &plan.Levels[li][pi]
+					planByMod[pm.Module] = pm
+				}
+			}
 		}
+		return planByMod
 	}
 	existing, existed := b.readPath(p)
 	if !existed {
@@ -519,8 +525,12 @@ func (b *BaselineStore) Update(
 			}
 			inspectsAxioms := pm.InspectsAxioms || (!pm.HasAnalysis && getFallbackAn().InspectsAxioms)
 			printsProofs := pm.PrintsProofs || (!pm.HasAnalysis && getFallbackAn().PrintsProofs)
+			var pbm map[string]*PlannedModule
+			if printsProofs {
+				pbm = getPlanByMod()
+			}
 			prev, hasPrev := existing[pm.Module]
-			if existed && hasPrev && baselineMatches(prev, &pm, res, planByMod, resolved, inspectsAxioms, printsProofs, cleanHead) {
+			if existed && hasPrev && baselineMatches(prev, &pm, res, pbm, resolved, inspectsAxioms, printsProofs, cleanHead) {
 				continue
 			}
 			var upExp map[string]string
@@ -555,7 +565,7 @@ func (b *BaselineStore) Update(
 			}
 			var upSrc map[string]string
 			if printsProofs {
-				upSrc = buildUpstreamSourceHashes(pm.TransitiveDeps, planByMod, resolved)
+				upSrc = buildUpstreamSourceHashes(pm.TransitiveDeps, pbm, resolved)
 			}
 			next := ModuleBaseline{
 				OleanExportHash:      res.OleanExportHash,

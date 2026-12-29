@@ -335,13 +335,15 @@ func (p *workerProc) closeResp() {
 	}
 }
 
+var workerKillPGID = killPGID
+
 func (p *workerProc) killTree() {
 	p.reapMu.Lock()
 	defer p.reapMu.Unlock()
 	if p.reaping {
 		return
 	}
-	_ = killPGID(p.pgid, p.pid)
+	_ = workerKillPGID(p.pgid, p.pid)
 }
 
 // watchCancel asks the worker to cancel when runCtx ends, kills its group if
