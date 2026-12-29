@@ -36,13 +36,14 @@ func killPGID(pgid, pid int) error {
 const maxPidfdDepth = 16
 
 var (
-	pidfdOpenFn       = pidfdOpen
-	pidfdSendSignalFn = pidfdSendSignal
-	pidfdCloseFn      = syscall.Close
-	killPIDFn         = syscall.Kill
-	devNullPathNul    = [...]byte{'/', 'd', 'e', 'v', '/', 'n', 'u', 'l', 'l', 0}
-	emergencyFDMu     sync.RWMutex
-	emergencyFDs      = [2]int{-1, -1}
+	pidfdOpenFn        = pidfdOpen
+	pidfdSendSignalFn  = pidfdSendSignal
+	pidfdCloseFn       = syscall.Close
+	killPIDFn          = syscall.Kill
+	readProcChildrenFn = readProcChildrenChecked
+	devNullPathNul     = [...]byte{'/', 'd', 'e', 'v', '/', 'n', 'u', 'l', 'l', 0}
+	emergencyFDMu      sync.RWMutex
+	emergencyFDs       = [2]int{-1, -1}
 )
 
 func init() {
@@ -123,7 +124,7 @@ func killSubtreePidfd(curPID, curFD, depth, selfPID int, visited map[int]struct{
 		}
 		return err, false, false
 	}
-	children, rErr := readProcChildrenChecked(curPID)
+	children, rErr := readProcChildrenFn(curPID)
 	if rErr != nil {
 		return nil, true, isFDErr(rErr)
 	}
@@ -142,7 +143,7 @@ func killSubtreePidfd(curPID, curFD, depth, selfPID int, visited map[int]struct{
 				}
 				break
 			}
-			if sErr := killSubtreeProcVerified(child, curPID, selfPID, visited); sErr != nil {
+			if sErr := killSubtreeProcVerified(child, curPID, selfPID, visited, true); sErr != nil {
 				if isFDErr(sErr) {
 					return firstErr, true, true
 				}
@@ -273,6 +274,9 @@ func killProcessTreeProcOnce(rootPID, selfPID, rootFD int, canSignalRootFD, useE
 	if useEmergency {
 		release := acquireEmergencyFDs()
 		defer release()
+	} else {
+		emergencyFDMu.RLock()
+		defer emergencyFDMu.RUnlock()
 	}
 
 	_, rootStart, ok, statErr := readProcStatPPIDAndStart(rootPID)
@@ -307,7 +311,7 @@ func killProcessTreeProcOnce(rootPID, selfPID, rootFD int, canSignalRootFD, useE
 	}
 
 	visited := map[int]struct{}{rootPID: {}}
-	childErr := killChildrenProc(rootPID, rootStart, selfPID, visited)
+	childErr := killChildrenProc(rootPID, rootStart, selfPID, visited, !useEmergency)
 	if !useEmergency && isFDErr(childErr) {
 		return childErr
 	}
@@ -326,6 +330,9 @@ func killProcessTreeProcOnce(rootPID, selfPID, rootFD int, canSignalRootFD, useE
 	}
 
 	if _, curStart, ok, sErr := readProcStatPPIDAndStart(rootPID); sErr != nil {
+		if !useEmergency && isFDErr(sErr) {
+			return sErr
+		}
 		return preferErr(childErr, sErr)
 	} else if !ok || curStart != rootStart {
 		return preferErr(childErr, syscall.ESRCH)
@@ -333,6 +340,9 @@ func killProcessTreeProcOnce(rootPID, selfPID, rootFD int, canSignalRootFD, useE
 	if rootFD >= 0 {
 		alive, aliveErr := pidfdMatchesPID(rootFD, rootPID, false)
 		if aliveErr != nil {
+			if !useEmergency && isFDErr(aliveErr) {
+				return aliveErr
+			}
 			return preferErr(childErr, aliveErr)
 		}
 		if !alive {
@@ -348,8 +358,11 @@ func killProcessTreeProcOnce(rootPID, selfPID, rootFD int, canSignalRootFD, useE
 	return childErr
 }
 
-func killChildrenProc(parentPID int, parentStart uint64, selfPID int, visited map[int]struct{}) error {
-	children, firstErr := readProcChildrenChecked(parentPID)
+func killChildrenProc(parentPID int, parentStart uint64, selfPID int, visited map[int]struct{}, deferOnFDErr bool) error {
+	children, firstErr := readProcChildrenFn(parentPID)
+	if deferOnFDErr && isFDErr(firstErr) {
+		return firstErr
+	}
 	for _, child := range children {
 		if child <= 0 || child == selfPID {
 			continue
@@ -358,20 +371,30 @@ func killChildrenProc(parentPID int, parentStart uint64, selfPID int, visited ma
 			continue
 		}
 		_, curStart, ok, statErr := readProcStatPPIDAndStart(parentPID)
-		if statErr != nil && firstErr == nil {
-			firstErr = statErr
+		if statErr != nil {
+			if deferOnFDErr && isFDErr(statErr) {
+				return statErr
+			}
+			if firstErr == nil {
+				firstErr = statErr
+			}
 		}
 		if !ok || curStart != parentStart {
 			return firstErr
 		}
-		if err := killSubtreeProcVerified(child, parentPID, selfPID, visited); err != nil && firstErr == nil {
-			firstErr = err
+		if err := killSubtreeProcVerified(child, parentPID, selfPID, visited, deferOnFDErr); err != nil {
+			if deferOnFDErr && isFDErr(err) {
+				return err
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
 	return firstErr
 }
 
-func killSubtreeProcVerified(pid, expectedPPID, selfPID int, visited map[int]struct{}) error {
+func killSubtreeProcVerified(pid, expectedPPID, selfPID int, visited map[int]struct{}, deferOnFDErr bool) error {
 	ppid, startTime, ok, statErr := readProcStatPPIDAndStart(pid)
 	if statErr != nil {
 		return statErr
@@ -380,10 +403,18 @@ func killSubtreeProcVerified(pid, expectedPPID, selfPID int, visited map[int]str
 		return nil
 	}
 	visited[pid] = struct{}{}
-	firstErr := killChildrenProc(pid, startTime, selfPID, visited)
+	firstErr := killChildrenProc(pid, startTime, selfPID, visited, deferOnFDErr)
+	if deferOnFDErr && isFDErr(firstErr) {
+		return firstErr
+	}
 	curPPID, curStart, ok, sErr := readProcStatPPIDAndStart(pid)
-	if sErr != nil && firstErr == nil {
-		firstErr = sErr
+	if sErr != nil {
+		if deferOnFDErr && isFDErr(sErr) {
+			return sErr
+		}
+		if firstErr == nil {
+			firstErr = sErr
+		}
 	}
 	if !ok || curPPID != expectedPPID || curStart != startTime {
 		return firstErr
@@ -440,15 +471,16 @@ type procScratch struct {
 	dirBuf   [8192]byte
 	readBuf  [4096]byte
 	children []int
+	tids     []int
 	queue    []int
 	visited  map[int]struct{}
 }
 
 func putProcScratch(sc *procScratch) {
-	if cap(sc.children) > 256 || cap(sc.queue) > 256 || len(sc.visited) > 256 {
+	if cap(sc.children) > 256 || cap(sc.tids) > 256 || cap(sc.queue) > 256 || len(sc.visited) > 256 {
 		return
 	}
-	sc.children, sc.queue = sc.children[:0], sc.queue[:0]
+	sc.children, sc.tids, sc.queue = sc.children[:0], sc.tids[:0], sc.queue[:0]
 	clear(sc.visited)
 	procScratchPool.Put(sc)
 }
@@ -515,8 +547,7 @@ func nextASCIIField(s string, i int) (string, int) {
 	return s[start:i], i
 }
 
-func forEachProcNumericFile(dirFD int, dirBuf []byte, suffix string, fn func(pid, fd int)) error {
-	var relBuf [64]byte
+func forEachNumericDirEntry(dirFD int, dirBuf []byte, fn func(id int, raw []byte) error) error {
 	for {
 		n, err := syscall.ReadDirent(dirFD, dirBuf)
 		if err == syscall.EINTR {
@@ -538,20 +569,33 @@ func forEachProcNumericFile(dirFD int, dirBuf []byte, suffix string, fn func(pid
 			if nul := bytes.IndexByte(raw, 0); nul >= 0 {
 				raw = raw[:nul]
 			}
-			if len(raw) == 0 || raw[0] < '0' || raw[0] > '9' || len(raw)+len(suffix)+1 > len(relBuf) {
+			if len(raw) == 0 || raw[0] < '0' || raw[0] > '9' {
 				continue
 			}
-			if pid, err := strconv.Atoi(unsafe.String(unsafe.SliceData(raw), len(raw))); err == nil && pid > 0 {
-				fd, oErr := openAtNul(dirFD, append(append(append(relBuf[:0], raw...), suffix...), 0), syscall.O_RDONLY)
-				if oErr == nil {
-					fn(pid, fd)
-					_ = syscall.Close(fd)
-				} else if errors.Is(oErr, syscall.EMFILE) || errors.Is(oErr, syscall.ENFILE) {
-					return oErr
+			if id, err := strconv.Atoi(unsafe.String(unsafe.SliceData(raw), len(raw))); err == nil && id > 0 {
+				if err := fn(id, raw); err != nil {
+					return err
 				}
 			}
 		}
 	}
+}
+
+func forEachProcNumericFile(dirFD int, dirBuf []byte, suffix string, fn func(pid, fd int)) error {
+	var relBuf [64]byte
+	return forEachNumericDirEntry(dirFD, dirBuf, func(pid int, raw []byte) error {
+		if len(raw)+len(suffix)+1 > len(relBuf) {
+			return nil
+		}
+		fd, oErr := openAtNul(dirFD, append(append(append(relBuf[:0], raw...), suffix...), 0), syscall.O_RDONLY)
+		if oErr == nil {
+			fn(pid, fd)
+			_ = syscall.Close(fd)
+		} else if isFDErr(oErr) {
+			return oErr
+		}
+		return nil
+	})
 }
 
 // readProcessTreeAnonBytesWithGroup returns the summed private anonymous RSS
@@ -562,6 +606,8 @@ func readProcessTreeAnonBytesWithGroup(rootPID, pgid int, scanGroup bool) int64 
 	if rootPID <= 0 {
 		return 0
 	}
+	emergencyFDMu.RLock()
+	defer emergencyFDMu.RUnlock()
 	sc := procScratchPool.Get().(*procScratch)
 	defer putProcScratch(sc)
 
@@ -668,13 +714,30 @@ func readProcChildrenChecked(pid int) ([]int, error) {
 func (sc *procScratch) appendChildren(dst []int, pid int) ([]int, error) {
 	taskFD, err := openProcPID(pid, "/task", syscall.O_RDONLY|syscall.O_DIRECTORY)
 	if err != nil {
-		if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
+		if isFDErr(err) {
 			return dst, err
 		}
 		return dst, nil
 	}
-	defer syscall.Close(taskFD)
-	fErr := forEachProcNumericFile(taskFD, sc.dirBuf[:], "/children", func(_ int, fd int) {
+	sc.tids = sc.tids[:0]
+	_ = forEachNumericDirEntry(taskFD, sc.dirBuf[:], func(tid int, _ []byte) error {
+		sc.tids = append(sc.tids, tid)
+		return nil
+	})
+	_ = syscall.Close(taskFD)
+
+	var pathBuf [80]byte
+	prefix := strconv.AppendInt(append(pathBuf[:0], "/proc/"...), int64(pid), 10)
+	prefix = append(prefix, "/task/"...)
+	for _, tid := range sc.tids {
+		b := strconv.AppendInt(prefix, int64(tid), 10)
+		fd, oErr := openAtNul(linuxATFDCWD, append(append(b, "/children"...), 0), syscall.O_RDONLY)
+		if oErr != nil {
+			if isFDErr(oErr) {
+				return dst, oErr
+			}
+			continue
+		}
 		if data, ok := readProcFD(fd, sc.readBuf[:], 0, false); ok && len(data) > 0 {
 			s := unsafe.String(unsafe.SliceData(data), len(data))
 			for pos := 0; pos < len(s); {
@@ -687,8 +750,9 @@ func (sc *procScratch) appendChildren(dst []int, pid int) ([]int, error) {
 				}
 			}
 		}
-	})
-	return dst, fErr
+		_ = syscall.Close(fd)
+	}
+	return dst, nil
 }
 
 func (sc *procScratch) appendGroupPIDs(dst []int, pgid int) []int {

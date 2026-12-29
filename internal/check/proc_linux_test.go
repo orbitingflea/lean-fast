@@ -1077,10 +1077,9 @@ func TestKillProcessTreeProcDefersRootKillOnChildEMFILEHelper(t *testing.T) {
 			t.Fatalf("setrlimit: %v", err)
 		}
 	}
-	// Fill FDs until exactly 1 free slot remains so readProcStatPPIDAndStart(rootPID)
-	// succeeds (needs 1 FD), while killChildrenProc (/proc/<pid>/task + children, 2 FDs)
-	// hits EMFILE on the non-emergency pass and must retry with emergency FDs BEFORE
-	// signaling rootPID.
+	// Fill FDs until 0 free slots remain so the non-emergency pass hits EMFILE
+	// before rootPID is signaled and must retry with emergency FDs to enumerate
+	// and kill child and grandchild before killing rootPID.
 	var fillers []int
 	for {
 		fd, err := syscall.Open("/dev/null", syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
@@ -1091,10 +1090,6 @@ func TestKillProcessTreeProcDefersRootKillOnChildEMFILEHelper(t *testing.T) {
 			t.Fatalf("fill fds: %v", err)
 		}
 		fillers = append(fillers, fd)
-	}
-	if len(fillers) > 0 {
-		_ = syscall.Close(fillers[len(fillers)-1])
-		fillers = fillers[:len(fillers)-1]
 	}
 
 	var childSignaled, grandSignaled, rootKilledBeforeChildren atomic.Bool
@@ -1124,6 +1119,222 @@ func TestKillProcessTreeProcDefersRootKillOnChildEMFILEHelper(t *testing.T) {
 	}
 	if rootKilledBeforeChildren.Load() {
 		t.Fatal("root was killed before emergency retry enumerated and killed children")
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("leader %d did not exit", leaderPID)
+	}
+	grandGuard.assertDead(t)
+	childGuard.assertDead(t)
+}
+
+func TestKillProcessTreeProcOrdinaryFallbackBlocksDuringEmergencyFDHold(t *testing.T) {
+	_, leaderPID, childGuard, grandGuard, done := spawnSeparateGroupTree(t)
+
+	origOpen, origKill := pidfdOpenFn, killPIDFn
+	pidfdOpenFn = func(int) (int, error) { return -1, syscall.ENOSYS }
+	var killCalled atomic.Bool
+	killPIDFn = func(pid int, sig syscall.Signal) error {
+		killCalled.Store(true)
+		return origKill(pid, sig)
+	}
+	t.Cleanup(func() {
+		pidfdOpenFn, killPIDFn = origOpen, origKill
+	})
+
+	// Hold emergencyFDMu.Lock() to simulate an active emergency FD holder.
+	// Call killProcessTreeProcOnce directly (skipping killProcessTree's own
+	// RLock) so this test directly exercises the fallback RLock.
+	emergencyFDMu.Lock()
+	killDone := make(chan error, 1)
+	go func() {
+		killDone <- killProcessTreeProcOnce(leaderPID, os.Getpid(), -1, false, false)
+	}()
+
+	select {
+	case err := <-killDone:
+		emergencyFDMu.Unlock()
+		t.Fatalf("ordinary /proc fallback completed while emergencyFDMu.Lock() was held (err=%v)", err)
+	case <-time.After(60 * time.Millisecond):
+		if killCalled.Load() {
+			emergencyFDMu.Unlock()
+			t.Fatal("ordinary /proc fallback signaled a process while emergencyFDMu.Lock() was held")
+		}
+	}
+
+	emergencyFDMu.Unlock()
+	select {
+	case err := <-killDone:
+		if err != nil {
+			t.Fatalf("ordinary /proc fallback error after unlock: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("ordinary /proc fallback did not complete after emergencyFDMu.Unlock()")
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("leader %d did not exit", leaderPID)
+	}
+	grandGuard.assertDead(t)
+	childGuard.assertDead(t)
+}
+
+func TestReadProcessTreeAnonBytesBlocksDuringEmergencyFDHold(t *testing.T) {
+	emergencyFDMu.Lock()
+	resCh := make(chan int64, 1)
+	go func() {
+		resCh <- readProcessTreeAnonBytesWithGroup(os.Getpid(), 0, false)
+	}()
+
+	select {
+	case v := <-resCh:
+		emergencyFDMu.Unlock()
+		t.Fatalf("readProcessTreeAnonBytesWithGroup returned %d while emergencyFDMu.Lock() was held", v)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	emergencyFDMu.Unlock()
+	select {
+	case v := <-resCh:
+		if v <= 0 {
+			t.Fatalf("readProcessTreeAnonBytesWithGroup = %d, want > 0", v)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("readProcessTreeAnonBytesWithGroup did not complete after emergencyFDMu.Unlock()")
+	}
+}
+
+func TestReadProcChildrenCheckedSingleFDPeak(t *testing.T) {
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid not available")
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestReadProcChildrenCheckedSingleFDPeakHelper$", "-test.v")
+	cmd.Env = append(os.Environ(), "LEAN_FAST_SINGLE_FD_CHILDREN_HELPER=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("single-FD children helper failed: %v\n%s", err, out)
+	}
+}
+
+func TestReadProcChildrenCheckedSingleFDPeakHelper(t *testing.T) {
+	if os.Getenv("LEAN_FAST_SINGLE_FD_CHILDREN_HELPER") != "1" {
+		return
+	}
+	_, leaderPID, childGuard, grandGuard, done := spawnSeparateGroupTree(t)
+	childPID, ok := readPIDFile(childGuard.pidFile)
+	if !ok {
+		t.Fatal("missing child pid")
+	}
+	defer func() {
+		_ = killPGID(0, leaderPID)
+		<-done
+		grandGuard.assertDead(t)
+		childGuard.assertDead(t)
+	}()
+
+	var lim syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim); err != nil {
+		t.Fatalf("getrlimit: %v", err)
+	}
+	if lim.Cur > 64 {
+		lim.Cur = 64
+		if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &lim); err != nil {
+			t.Fatalf("setrlimit: %v", err)
+		}
+	}
+	var fillers []int
+	for {
+		fd, err := syscall.Open("/dev/null", syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			if errors.Is(err, syscall.EMFILE) {
+				break
+			}
+			t.Fatalf("fill fds: %v", err)
+		}
+		fillers = append(fillers, fd)
+	}
+	// Leave exactly 1 free FD slot. appendChildren must close /proc/<pid>/task
+	// before opening /proc/<pid>/task/<tid>/children so 1 FD suffices.
+	if len(fillers) == 0 {
+		t.Fatal("expected at least one filler fd")
+	}
+	_ = syscall.Close(fillers[len(fillers)-1])
+	fillers = fillers[:len(fillers)-1]
+
+	children, err := readProcChildrenChecked(leaderPID)
+
+	for _, fd := range fillers {
+		_ = syscall.Close(fd)
+	}
+	if err != nil {
+		t.Fatalf("readProcChildrenChecked with 1 free FD failed: %v", err)
+	}
+	found := false
+	for _, c := range children {
+		if c == childPID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("readProcChildrenChecked(%d) = %v, missing child %d", leaderPID, children, childPID)
+	}
+}
+
+func TestKillProcessTreeProcDefersIntermediateParentKillOnGrandchildEMFILE(t *testing.T) {
+	_, leaderPID, childGuard, grandGuard, done := spawnSeparateGroupTree(t)
+	childPID, ok := readPIDFile(childGuard.pidFile)
+	if !ok {
+		t.Fatal("missing child pid")
+	}
+	grandPID, ok := readPIDFile(grandGuard.pidFile)
+	if !ok {
+		t.Fatal("missing grand pid")
+	}
+
+	origOpen, origKill, origChildren := pidfdOpenFn, killPIDFn, readProcChildrenFn
+	pidfdOpenFn = func(int) (int, error) { return -1, syscall.ENOSYS }
+	var injected atomic.Bool
+	readProcChildrenFn = func(pid int) ([]int, error) {
+		if pid == childPID && injected.CompareAndSwap(false, true) {
+			return nil, syscall.EMFILE
+		}
+		return readProcChildrenChecked(pid)
+	}
+	var grandSignaled, childSignaled, childKilledBeforeGrand, rootKilledBeforeChild atomic.Bool
+	killPIDFn = func(pid int, sig syscall.Signal) error {
+		switch pid {
+		case grandPID:
+			grandSignaled.Store(true)
+		case childPID:
+			if !grandSignaled.Load() {
+				childKilledBeforeGrand.Store(true)
+			}
+			childSignaled.Store(true)
+		case leaderPID:
+			if !childSignaled.Load() || !grandSignaled.Load() {
+				rootKilledBeforeChild.Store(true)
+			}
+		}
+		return origKill(pid, sig)
+	}
+	t.Cleanup(func() {
+		pidfdOpenFn, killPIDFn, readProcChildrenFn = origOpen, origKill, origChildren
+	})
+
+	if err := killProcessTree(leaderPID); err != nil {
+		t.Fatalf("killProcessTree(%d) error: %v", leaderPID, err)
+	}
+	if !injected.Load() {
+		t.Fatal("expected EMFILE injection on childPID")
+	}
+	if childKilledBeforeGrand.Load() {
+		t.Fatal("intermediate parent childPID was killed before grandchild was enumerated and killed")
+	}
+	if rootKilledBeforeChild.Load() {
+		t.Fatal("root leaderPID was killed before child and grandchild were killed")
 	}
 	select {
 	case <-done:
