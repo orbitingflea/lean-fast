@@ -250,6 +250,9 @@ private def addOverloadGroup (m : NameMap (Array Name)) (names : Array Name) : N
     let prev := acc.find? n |>.getD #[]
     acc.insert n (dedupSortNames (prev ++ others))
 
+private def runMetaMWithLocalInsts (ctx : ContextInfo) (lctx : LocalContext) (x : MetaM α) : IO α :=
+  ctx.runMetaM lctx <| Meta.withLocalInstances (lctx.decls.toList.filterMap id) x
+
 open Lean.Server.Completion in
 def collectElabDeps (state : InfoState) : IO ElabDeps := do
   let (deps, overloads) ← state.trees.foldlM (init := ({}, ({} : NameMap (Array Name)))) fun acc tree =>
@@ -262,7 +265,7 @@ def collectElabDeps (state : InfoState) : IO ElabDeps := do
       | .ofFieldInfo f =>
         return ({ d with constants := d.constants.insert f.projName }, ov)
       | .ofCompletionInfo (.id stx id false lctx _) =>
-        ctx.runMetaM lctx do
+        runMetaMWithLocalInsts ctx lctx do
           let cands ← resolveIdCandidates ctx stx id
           if cands.length <= 1 then
             return (d, ov)
@@ -289,7 +292,7 @@ def collectElabDeps (state : InfoState) : IO ElabDeps := do
     tree.foldInfoM (init := acc) fun ctx info (d, chainedTys) => do
       match info with
       | .ofCompletionInfo (.dot t _) =>
-        ctx.runMetaM t.lctx do
+        runMetaMWithLocalInsts ctx t.lctx do
           let field := t.stx.getId.eraseMacroScopes
           let (constTypes, fieldPrefixes) ← collectDotReceiverTypes (← Meta.inferType t.expr)
           let mut d := d.addFields constTypes fieldPrefixes field ctx.openDecls

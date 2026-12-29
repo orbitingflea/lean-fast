@@ -265,6 +265,9 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		"class HasVal (β : outParam Type) where\n  val : β\n" +
 		"instance : HasVal Child where\n  val := { x := 1 }\n" +
 		"def getVal {β : Type} [HasVal β] : β := HasVal.val\n"
+	const localOutParamRecv = hierarchy +
+		"class HasVal (β : outParam Type) where\n  val : β\n" +
+		"def getVal {β : Type} [HasVal β] : β := HasVal.val\n"
 	for _, test := range []struct {
 		name, before, after, proof string
 	}{
@@ -299,6 +302,8 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 			"theorem useDot : True := by\n  have : (x |>.val |>.pick) = 0 := rfl\n  trivial\n"},
 		{"outparam_instance_receiver_dot_shadow", outParamRecv, outParamRecv + "def Mid.plusOne (b : Mid) := b.x + 2\n",
 			"theorem useDot : getVal.x + 1 > getVal.x := by\n  change getVal.plusOne > getVal.x\n  exact Nat.lt_succ_self getVal.x\n"},
+		{"local_outparam_instance_receiver_dot_shadow", localOutParamRecv, localOutParamRecv + "def Mid.plusOne (b : Mid) := b.x + 2\n",
+			"theorem useDot [HasVal Child] : getVal.x + 1 > getVal.x := by\n  change getVal.plusOne > getVal.x\n  exact Nat.lt_succ_self getVal.x\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			proofs := make(map[string]string)
