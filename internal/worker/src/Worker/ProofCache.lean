@@ -310,6 +310,7 @@ structure AuxThmStub where
   type        : Expr
   typeJson    : Json
   isExported  : Bool
+  deriving Inhabited
 
 private def auxStubToJson (d : AuxThmStub) : Json :=
   Json.mkObj [
@@ -553,7 +554,8 @@ def tryReplayCachedTheorem
     let stubState := withTopScopeOpts preState (applyStubReplayOpts stubSuppress)
     let origScopeOpts := preState.scopes.head!.opts
     let (stAfter, hasErr) ← elabStubCmdSync ictx stubState beginPos stx cancelTk
-    if hasErr || (← cancelTk.isSet) then continue
+    if (← cancelTk.isSet) then return none
+    if hasErr then continue
 
     let envAfterPriv := stAfter.env.setExporting false
     let postGen := stAfter.env.constGen
@@ -593,6 +595,8 @@ def tryReplayCachedTheorem
     let origExp := envWithAux.isExporting
     let mut auxOk := true
     for aux in rec.auxDecls do
+      if (← cancelTk.isSet) then
+        return none
       if seenExp.contains aux.name || (findTopOwner? seenExp aux.name).isNone ||
          aux.type.hasSorry || Lean.isReservedName envAfterPriv aux.name ||
          isForeignPrivateDecl mainMod aux.name then
@@ -617,10 +621,12 @@ def tryReplayCachedTheorem
         value := val
       }
       let targetEnv := if envWithAux.header.isModule then envWithAux.setExporting aux.isExported else envWithAux
-      match targetEnv.addDeclCore 0 0 decl none with
+      match targetEnv.addDeclCore 0 0 decl (some cancelTk.token) with
       | .ok envNext =>
         envWithAux := if envNext.header.isModule then envNext.setExporting origExp else envNext
       | .error _ =>
+        if (← cancelTk.isSet) then
+          return none
         auxOk := false
         break
     unless auxOk do continue
@@ -629,6 +635,41 @@ def tryReplayCachedTheorem
     let finalMsgs := rec.diags.map (rehydrateCachedDiag ictx anchorByte)
     return some (restoredState, rec, finalMsgs)
   return none
+
+partial def sortAuxStubsTopo (postEnv : Environment) (auxDecls : Array AuxThmStub) :
+    Array AuxThmStub :=
+  if auxDecls.size <= 1 then
+    auxDecls
+  else Id.run do
+    let sorted := auxDecls.qsort fun a b =>
+      let ga := postEnv.constAddedGen a.name
+      let gb := postEnv.constAddedGen b.name
+      if ga != gb then ga < gb else Name.lt a.name b.name
+    let mut idxByName : NameMap Nat := {}
+    for i in *...sorted.size do
+      idxByName := idxByName.insert sorted[i]!.name i
+    let mut state : Array UInt8 := Array.replicate sorted.size 0
+    let mut out : Array AuxThmStub := Array.mkEmpty sorted.size
+    let rec visit (i : Nat) (state : Array UInt8) (out : Array AuxThmStub) :
+        Array UInt8 × Array AuxThmStub := Id.run do
+      if state[i]! != 0 then
+        return (state, out)
+      let aux := sorted[i]!
+      let mut st := state.set! i 1
+      let mut acc := out
+      let deps := ((dedupSortNames aux.type.getUsedConstants).filterMap idxByName.find?).qsort (· < ·)
+      for d in deps do
+        if st[d]! == 0 then
+          let (st', acc') := visit d st acc
+          st := st'
+          acc := acc'
+      return (st.set! i 2, acc.push aux)
+    for i in *...sorted.size do
+      if state[i]! == 0 then
+        let (st', out') := visit i state out
+        state := st'
+        out := out'
+    return out
 
 def buildTheoremCacheRecord?
     (ictx : Parser.InputContext)
@@ -691,12 +732,10 @@ def buildTheoremCacheRecord?
   let postPriv := postEnv.setExporting false
   let postPub := postEnv.setExporting true
   let mut auxDecls : Array AuxThmStub := #[]
-  let mut auxSeen : NameSet := {}
   for ci in addedFull do
-    if !topNames.contains ci.name && !auxSeen.contains ci.name &&
+    if !topNames.contains ci.name &&
        !Lean.isReservedName postPriv ci.name &&
        (findTopOwner? topNames ci.name).isSome then
-      auxSeen := auxSeen.insert ci.name
       match ci with
       | .thmInfo ti =>
         if ti.type.hasSorry || Lean.isMarkedMeta postPriv ti.name || Lean.isProtected postPriv ti.name then
@@ -712,10 +751,7 @@ def buildTheoremCacheRecord?
         }
       | _ =>
         return none
-  auxDecls := auxDecls.qsort fun a b =>
-    let ga := postEnv.constAddedGen a.name
-    let gb := postEnv.constAddedGen b.name
-    if ga != gb then ga < gb else Name.lt a.name b.name
+  auxDecls := sortAuxStubsTopo postEnv auxDecls
 
   let mut declAxioms : Array (Name × Array Name) := #[]
   for a in addedTop do
