@@ -571,9 +571,9 @@ func TestEnforceBudgetSkipModulesPreservesModulesAndEvictsProofsAndStamps(t *tes
 	}
 }
 
-// Issue #76: OpenReadOnly snapshot copy cleans up its private temp directory on
-// Close and also succeeds on 0555 read-only dirs containing uncheckpointed WAL.
-func TestOpenReadOnlySnapshotTempCleanupAndReadOnlyWALDir(t *testing.T) {
+// Issue #76: OpenReadOnly reads uncheckpointed WAL on 0555 read-only dirs
+// without creating sidecars or copying the DB, and unregisters its VFS on Close.
+func TestOpenReadOnlyVFSOnReadOnlyWALDir(t *testing.T) {
 	ctx := context.Background()
 	srcDir := t.TempDir()
 	s, err := Open(srcDir)
@@ -631,10 +631,9 @@ func TestOpenReadOnlySnapshotTempCleanupAndReadOnlyWALDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenReadOnly on 0555 WAL-only dir: %v", err)
 	}
-	tmpDir := ro.roTempDir
-	if tmpDir == "" {
+	if ro.roVFS == nil {
 		_ = ro.Close()
-		t.Fatal("expected snapshot temp dir for WAL-only dir")
+		t.Fatal("expected read-only VFS for WAL-only dir")
 	}
 	st, err := ro.Stats(ctx)
 	if err != nil {
@@ -648,7 +647,7 @@ func TestOpenReadOnlySnapshotTempCleanupAndReadOnlyWALDir(t *testing.T) {
 	if err := ro.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if _, err := os.Stat(tmpDir); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("snapshot temp dir %q not removed on Close: err=%v", tmpDir, err)
+	if _, err := os.Lstat(dbFile + "-shm"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected -shm created in 0555 WAL-only dir: err=%v", err)
 	}
 }

@@ -455,6 +455,17 @@ func (s *Store) sweepUnregisteredModulesLocked(ctx context.Context, now time.Tim
 		if hasRef {
 			continue
 		}
+		if s.orphanTempGrace > 0 {
+			newest, exists, merr := pathMaxModTime(cand.abs)
+			if merr != nil {
+				restoreStaged()
+				_ = tx.Rollback()
+				return false, merr
+			}
+			if !exists || now.Sub(newest) < s.orphanTempGrace {
+				continue
+			}
+		}
 		trashPath, ok, serr := s.stageModuleForDeletion(cand.abs)
 		if serr != nil {
 			restoreStaged()

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+	"modernc.org/sqlite/vfs"
 )
 
 const (
@@ -227,7 +228,7 @@ type Store struct {
 	dbPath              string
 	modulesDir          string
 	worktreesDir        string
-	roTempDir           string
+	roVFS               *vfs.FS
 	nowFn               func() time.Time
 	touchInterval       time.Duration
 	orphanTempGrace     time.Duration
@@ -670,9 +671,9 @@ func buildDSN(dbPath string, readOnly, forInit bool) string {
 	return u.String()
 }
 
-// Close closes the underlying SQLite reader and writer connections and removes
-// any private read-only snapshot directory. Calling Close multiple times is safe
-// and idempotent.
+// Close closes the underlying SQLite reader and writer connections and
+// unregisters any read-only VFS. Calling Close multiple times is safe and
+// idempotent.
 func (s *Store) Close() error {
 	if s == nil {
 		return nil
@@ -684,15 +685,15 @@ func (s *Store) Close() error {
 	}
 	s.closed = true
 
-	var readErr, writeErr, tempErr error
+	var readErr, writeErr, vfsErr error
 	if s.readDB != nil {
 		readErr = s.readDB.Close()
 	}
 	if s.writeDB != nil {
 		writeErr = s.writeDB.Close()
 	}
-	if s.roTempDir != "" {
-		tempErr = os.RemoveAll(s.roTempDir)
+	if s.roVFS != nil {
+		vfsErr = s.roVFS.Close()
 	}
 	if writeErr != nil {
 		return writeErr
@@ -700,7 +701,7 @@ func (s *Store) Close() error {
 	if readErr != nil {
 		return readErr
 	}
-	return tempErr
+	return vfsErr
 }
 
 // CacheDir returns the absolute path to the store's cache directory.

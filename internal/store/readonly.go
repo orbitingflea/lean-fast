@@ -2,35 +2,20 @@ package store
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 
-	"github.com/orbitingflea/lean-fast/internal/fsutil"
+	"modernc.org/sqlite/vfs"
 )
 
-const maxReadOnlySnapshotAttempts = 8
-
-type fileSig struct {
-	exists  bool
-	size    int64
-	mtimeNS int64
-	dev     uint64
-	ino     uint64
-	hasIno  bool
-}
-
 // OpenReadOnly opens an existing <cacheDir>/cache.sqlite read-only without
-// creating files or modifying permissions in cacheDir. When no live WAL/SHM
-// pair can be opened directly, it captures a verified private snapshot copy
-// under os.TempDir() that is removed on Close. Returns os.ErrNotExist when
-// cacheDir or cache.sqlite is absent.
+// creating directories, changing permissions, or leaving sidecar residue.
+// Returns os.ErrNotExist when cacheDir or cache.sqlite is absent.
 func OpenReadOnly(ctx context.Context, cacheDir string, opts ...Option) (*Store, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -59,14 +44,14 @@ func OpenReadOnly(ctx context.Context, cacheDir string, opts ...Option) (*Store,
 	}
 
 	dbPath := filepath.Join(absCache, DBFileName)
-	readDB, roTempDir, version, err := openReadOnlySQLite(ctx, dbPath)
+	readDB, roVFS, version, err := openReadOnlySQLite(ctx, absCache, dbPath, rootInfo)
 	if err != nil {
 		return nil, err
 	}
 	if version < 1 || version > SchemaVersion {
 		_ = readDB.Close()
-		if roTempDir != "" {
-			_ = os.RemoveAll(roTempDir)
+		if roVFS != nil {
+			_ = roVFS.Close()
 		}
 		return nil, fmt.Errorf("%w: found v%d, supported v%d", ErrUnsupportedSchema, version, SchemaVersion)
 	}
@@ -77,7 +62,7 @@ func OpenReadOnly(ctx context.Context, cacheDir string, opts ...Option) (*Store,
 		dbPath:              dbPath,
 		modulesDir:          filepath.Join(absCache, ModulesDirName),
 		worktreesDir:        filepath.Join(absCache, WorktreesDirName),
-		roTempDir:           roTempDir,
+		roVFS:               roVFS,
 		nowFn:               cfg.nowFn,
 		touchInterval:       cfg.touchInterval,
 		orphanTempGrace:     cfg.orphanTempGrace,
@@ -133,153 +118,92 @@ func DryRunCleanOffline(ctx context.Context, cacheDir string, opts CleanOptions)
 	return s.Clean(ctx, opts)
 }
 
-func openReadOnlySQLite(ctx context.Context, dbPath string) (*sql.DB, string, int, error) {
-	walPath := dbPath + "-wal"
-	shmPath := dbPath + "-shm"
-	directROFailed := false
-
-	for attempt := 0; attempt < maxReadOnlySnapshotAttempts; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return nil, "", 0, err
-		}
-
-		beforeDB, err := statReadOnlyFile(dbPath, "database")
-		if err != nil {
-			return nil, "", 0, err
-		}
-		if !beforeDB.exists {
-			return nil, "", 0, os.ErrNotExist
-		}
-		beforeWAL, err := statReadOnlyFile(walPath, "sidecar")
-		if err != nil {
-			return nil, "", 0, err
-		}
-		beforeSHM, err := statReadOnlyFile(shmPath, "sidecar")
-		if err != nil {
-			return nil, "", 0, err
-		}
-
-		if beforeWAL.exists && beforeSHM.exists && !directROFailed {
-			db, ver, oerr := openSQLiteRO(ctx, dbPath, false)
-			if oerr == nil {
-				return db, "", ver, nil
-			}
-			directROFailed = true
-		}
-
-		db, tmpDir, ver, retry, serr := openReadOnlySnapshot(ctx, dbPath, walPath, shmPath, beforeDB, beforeWAL, beforeSHM)
-		if serr != nil {
-			return nil, "", 0, serr
-		}
-		if !retry {
-			return db, tmpDir, ver, nil
-		}
-	}
-
-	db, ver, err := openSQLiteRO(ctx, dbPath, false)
+func openReadOnlySQLite(ctx context.Context, cacheDir, dbPath string, rootInfo os.FileInfo) (*sql.DB, *vfs.FS, int, error) {
+	dbInfo, err := statReadOnlyFile(dbPath, "database")
 	if err != nil {
-		return nil, "", 0, fmt.Errorf("store: open read-only db: %w", err)
+		return nil, nil, 0, err
 	}
-	return db, "", ver, nil
+	if dbInfo == nil {
+		return nil, nil, 0, os.ErrNotExist
+	}
+	walInfo, err := statReadOnlyFile(dbPath+"-wal", "sidecar")
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	shmInfo, err := statReadOnlyFile(dbPath+"-shm", "sidecar")
+	if err != nil {
+		return nil, nil, 0, err
+	}
+
+	hasWAL := walInfo != nil
+	hasPendingWAL := hasWAL && walInfo.Size() > 0
+	hasSHM := shmInfo != nil
+	writable := rootInfo.Mode().Perm()&0o200 != 0 && dbInfo.Mode().Perm()&0o200 != 0
+
+	if hasWAL && hasSHM {
+		if db, ver, oerr := openSQLiteQueryOnly(ctx, dbPath, "ro", false); oerr == nil {
+			return db, nil, ver, nil
+		}
+	}
+
+	if hasPendingWAL {
+		db, fsVFS, ver, verr := openSQLiteReadOnlyVFS(ctx, cacheDir)
+		if verr == nil {
+			return db, fsVFS, ver, nil
+		}
+		return nil, nil, 0, fmt.Errorf("store: open read-only db: %w", verr)
+	}
+
+	if writable {
+		if db, ver, oerr := openSQLiteQueryOnly(ctx, dbPath, "rw", false); oerr == nil {
+			return db, nil, ver, nil
+		}
+	}
+
+	if db, ver, oerr := openSQLiteQueryOnly(ctx, dbPath, "ro", true); oerr == nil {
+		return db, nil, ver, nil
+	} else {
+		return nil, nil, 0, fmt.Errorf("store: open read-only db: %w", oerr)
+	}
 }
 
-func openReadOnlySnapshot(
-	ctx context.Context,
-	dbPath, walPath, shmPath string,
-	beforeDB, beforeWAL, beforeSHM fileSig,
-) (*sql.DB, string, int, bool, error) {
-	tmpDir, err := os.MkdirTemp("", "lean-fast-ro-*")
-	if err != nil {
-		return nil, "", 0, false, fmt.Errorf("store: create read-only snapshot dir: %w", err)
-	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.RemoveAll(tmpDir)
-		}
-	}()
-
-	tmpDB := filepath.Join(tmpDir, DBFileName)
-	dbHash, dbLen, err := copyAndHashFile(dbPath, tmpDB)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, "", 0, true, nil
-		}
-		return nil, "", 0, false, fmt.Errorf("store: snapshot db: %w", err)
-	}
-
-	copiedWAL := false
-	var walHash [sha256.Size]byte
-	var walLen int64
-	if beforeWAL.exists && beforeWAL.size > 0 {
-		walHash, walLen, err = copyAndHashFile(walPath, tmpDB+"-wal")
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil, "", 0, true, nil
-			}
-			return nil, "", 0, false, fmt.Errorf("store: snapshot wal: %w", err)
-		}
-		copiedWAL = walLen > 0
-	}
-
-	afterDB, err := statReadOnlyFile(dbPath, "database")
-	if err != nil {
-		return nil, "", 0, false, err
-	}
-	afterWAL, err := statReadOnlyFile(walPath, "sidecar")
-	if err != nil {
-		return nil, "", 0, false, err
-	}
-	afterSHM, err := statReadOnlyFile(shmPath, "sidecar")
-	if err != nil {
-		return nil, "", 0, false, err
-	}
-	if afterDB != beforeDB || afterDB.size != dbLen ||
-		afterWAL != beforeWAL || (copiedWAL && afterWAL.size != walLen) ||
-		afterSHM != beforeSHM {
-		return nil, "", 0, true, nil
-	}
-
-	verifyDBHash, verifyDBLen, err := hashRegularFile(dbPath)
-	if err != nil || verifyDBLen != dbLen || verifyDBHash != dbHash {
-		return nil, "", 0, true, nil
-	}
-	if copiedWAL {
-		verifyWALHash, verifyWALLen, herr := hashRegularFile(walPath)
-		if herr != nil || verifyWALLen != walLen || verifyWALHash != walHash {
-			return nil, "", 0, true, nil
-		}
-	}
-	finalSHM, err := statReadOnlyFile(shmPath, "sidecar")
-	if err != nil {
-		return nil, "", 0, false, err
-	}
-	if finalSHM != beforeSHM {
-		return nil, "", 0, true, nil
-	}
-
-	db, ver, oerr := openSQLiteRO(ctx, tmpDB, !copiedWAL)
-	if oerr != nil {
-		return nil, "", 0, false, fmt.Errorf("store: open read-only db: %w", oerr)
-	}
-	cleanup = false
-	return db, tmpDir, ver, false, nil
-}
-
-func openSQLiteRO(ctx context.Context, path string, immutable bool) (*sql.DB, int, error) {
+func openSQLiteQueryOnly(ctx context.Context, path, mode string, immutable bool) (*sql.DB, int, error) {
 	slash := filepath.ToSlash(path)
 	if !strings.HasPrefix(slash, "/") {
 		slash = "/" + slash
 	}
 	q := url.Values{}
-	q.Set("mode", "ro")
+	q.Set("mode", mode)
 	q.Set("_query_only", "ON")
 	q.Set("_busy_timeout", fmt.Sprintf("%d", defaultBusyTimeoutMs))
 	if immutable {
 		q.Set("immutable", "1")
 	}
 	u := url.URL{Scheme: "file", Path: slash, RawQuery: q.Encode()}
-	db, err := sql.Open("sqlite", u.String())
+	return openAndVerifyReadOnlyDB(ctx, u.String())
+}
+
+func openSQLiteReadOnlyVFS(ctx context.Context, cacheDir string) (*sql.DB, *vfs.FS, int, error) {
+	vfsName, fsVFS, err := vfs.New(os.DirFS(cacheDir))
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	q := url.Values{}
+	q.Set("vfs", vfsName)
+	q.Set("mode", "ro")
+	q.Set("_query_only", "ON")
+	q.Add("_pragma", "locking_mode(EXCLUSIVE)")
+	u := url.URL{Scheme: "file", Opaque: DBFileName, RawQuery: q.Encode()}
+	db, ver, err := openAndVerifyReadOnlyDB(ctx, u.String())
+	if err != nil {
+		_ = fsVFS.Close()
+		return nil, nil, 0, err
+	}
+	return db, fsVFS, ver, nil
+}
+
+func openAndVerifyReadOnlyDB(ctx context.Context, dsn string) (*sql.DB, int, error) {
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -293,71 +217,19 @@ func openSQLiteRO(ctx context.Context, path string, immutable bool) (*sql.DB, in
 	return db, version, nil
 }
 
-func statReadOnlyFile(path, label string) (fileSig, error) {
+func statReadOnlyFile(path, label string) (os.FileInfo, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return fileSig{}, nil
+			return nil, nil
 		}
-		return fileSig{}, fmt.Errorf("store: stat %s: %w", label, err)
+		return nil, fmt.Errorf("store: stat %s: %w", label, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fileSig{}, fmt.Errorf("%w: %s path %q is a symlink", ErrPathEscape, label, path)
+		return nil, fmt.Errorf("%w: %s path %q is a symlink", ErrPathEscape, label, path)
 	}
 	if info.IsDir() {
-		return fileSig{}, fmt.Errorf("%w: %s path %q is a directory", ErrInvalidPath, label, path)
+		return nil, fmt.Errorf("%w: %s path %q is a directory", ErrInvalidPath, label, path)
 	}
-	meta := fsutil.StatInode(info)
-	return fileSig{
-		exists:  true,
-		size:    info.Size(),
-		mtimeNS: info.ModTime().UnixNano(),
-		dev:     meta.Dev,
-		ino:     meta.Ino,
-		hasIno:  meta.Valid,
-	}, nil
-}
-
-func copyAndHashFile(srcPath, dstPath string) ([sha256.Size]byte, int64, error) {
-	var zero [sha256.Size]byte
-	src, err := os.Open(srcPath)
-	if err != nil {
-		return zero, 0, err
-	}
-	defer func() { _ = src.Close() }()
-
-	dst, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return zero, 0, err
-	}
-	h := sha256.New()
-	n, copyErr := io.Copy(io.MultiWriter(dst, h), src)
-	closeErr := dst.Close()
-	if copyErr != nil {
-		return zero, 0, copyErr
-	}
-	if closeErr != nil {
-		return zero, 0, closeErr
-	}
-	var sum [sha256.Size]byte
-	h.Sum(sum[:0])
-	return sum, n, nil
-}
-
-func hashRegularFile(path string) ([sha256.Size]byte, int64, error) {
-	var zero [sha256.Size]byte
-	f, err := os.Open(path)
-	if err != nil {
-		return zero, 0, err
-	}
-	defer func() { _ = f.Close() }()
-
-	h := sha256.New()
-	n, err := io.Copy(h, f)
-	if err != nil {
-		return zero, 0, err
-	}
-	var sum [sha256.Size]byte
-	h.Sum(sum[:0])
-	return sum, n, nil
+	return info, nil
 }
