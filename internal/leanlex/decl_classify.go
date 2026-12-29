@@ -134,7 +134,7 @@ var (
 	}
 	forbiddenTypeTokens = []string{
 		"by", "do", "where", "with", "unsafe", "unsafeIO", "unsafeBaseIO", "unsafeEIO",
-		"include_str", "include_bin", "#eval", "#eval!", "#guard",
+		"include_str", "include_bin",
 		"run_cmd", "run_meta", "run_io", "run_tac", "native_decide",
 	}
 	declStarterKeywords = map[string]bool{
@@ -149,13 +149,29 @@ var (
 		"notation": true, "infix": true, "infixl": true, "infixr": true,
 		"prefix": true, "postfix": true, "set_option": true, "attribute": true,
 		"include": true, "omit": true, "export": true, "mutual": true,
-		"run_cmd": true, "register_option": true,
+		"deriving": true, "recall": true, "recall?": true,
+		"with_weak_namespace": true, "end_local_scope": true,
+		"assert_not_exists": true, "assert_not_imported": true,
+		"deprecated_syntax": true, "deprecated_module": true,
+		"init_quot": true, "docs_to_verso": true, "unlock_limits": true,
+		"add_decl_doc": true, "register_tactic_tag": true, "tactic_extension": true,
+		"recommended_spelling": true, "register_error_explanation": true,
+		"binder_predicate": true, "seal": true, "unseal": true,
+		"run_cmd": true, "run_meta": true, "run_elab": true, "run_io": true,
+		"register_option": true,
 		"register_linter": true, "register_simp_attr": true, "register_linter_set": true,
 		"register_tactic_extension": true, "register_builtin_attribute": true,
 		"register_command_elab": true, "register_term_elab": true,
 		"command_elab": true, "term_elab": true, "simproc": true, "dsimproc": true,
 		"builtin_simproc": true, "builtin_dsimproc": true, "cbv_simproc": true,
-		"builtin_cbv_simproc": true, "unexpander": true, "app_unexpander": true,
+		"builtin_cbv_simproc": true, "simproc_decl": true, "dsimproc_decl": true,
+		"builtin_simproc_decl": true, "builtin_dsimproc_decl": true,
+		"cbv_simproc_decl": true, "builtin_cbv_simproc_decl": true,
+		"grind_pattern": true, "init_grind_norm": true,
+		"grind_propagator": true, "builtin_grind_propagator": true, "grind_annotated": true,
+		"set_library_suggestions": true, "norm_cast_add_elim": true,
+		"test_extern": true, "reprove": true,
+		"unexpander": true, "app_unexpander": true,
 		"delab": true, "builtin_delab": true, "app_delab": true,
 	}
 )
@@ -365,12 +381,16 @@ func scanPureTypeUntilArrow(masked string, pos, declIndent int) (int, bool) {
 				return 0, false
 			}
 		default:
-			if b == '#' || nextContinuesIdent(masked, i) {
-				tokEnd := i
-				if b == '#' {
-					tokEnd++
+			if b == '#' {
+				if tokEnd := scanHashCmdEnd(masked, i); tokEnd > i {
+					if isEvalHashCmd(masked[i:tokEnd]) {
+						return 0, false
+					}
+					i = tokEnd
+					continue
 				}
-				tokEnd = identEnd(masked, tokEnd, true)
+			} else if nextContinuesIdent(masked, i) {
+				tokEnd := identEnd(masked, i, true)
 				tok := masked[i:tokEnd]
 				for _, bad := range forbiddenTypeTokens {
 					if tok == bad {
@@ -471,6 +491,9 @@ func parsePureInitArg(masked string, p, depth int) (int, bool) {
 func isPureTypeSpan(span string) bool {
 	if strings.Contains(span, "←") || strings.Contains(span, "<-") ||
 		strings.Contains(span, ":=") || strings.Contains(span, "=>") || strings.Contains(span, ";") {
+		return false
+	}
+	if containsEvalHashCmd(span) {
 		return false
 	}
 	for _, bad := range forbiddenTypeTokens {

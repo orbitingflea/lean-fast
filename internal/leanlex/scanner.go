@@ -330,14 +330,95 @@ func SlashPathToModule(slashNoExt string) string {
 	return FormatModuleSegments(strings.Split(slashNoExt, "/"))
 }
 
+func isIdentStartRune(r rune) bool {
+	return r == '_' || unicode.IsLetter(r) || (0x2100 <= r && r <= 0x214f)
+}
+
 func isIdentRune(r rune) bool {
-	return r == '_' || r == '\'' || r == '!' || r == '?' || unicode.IsLetter(r) || unicode.IsNumber(r) ||
-		(0x2100 <= r && r <= 0x214f)
+	return isIdentStartRune(r) || r == '\'' || r == '!' || r == '?' || unicode.IsNumber(r)
+}
+
+func isHashCmdRune(r rune) bool {
+	return r == '_' || unicode.IsLetter(r)
+}
+
+func scanHashCmdEnd(s string, start int) int {
+	if start < 0 || start >= len(s) || s[start] != '#' {
+		return start
+	}
+	end := start + 1
+	for end < len(s) {
+		r, sz := utf8.DecodeRuneInString(s[end:])
+		if !isHashCmdRune(r) {
+			break
+		}
+		end += sz
+	}
+	if end == start+1 {
+		return start
+	}
+	if s[start:end] == "#eval" && end < len(s) && s[end] == '!' {
+		end++
+	}
+	return end
+}
+
+func isEvalHashCmd(tok string) bool {
+	return tok == "#eval" || tok == "#eval!" || tok == "#guard"
+}
+
+func containsEvalHashCmd(s string) bool {
+	for i := 0; i < len(s); {
+		idx := strings.IndexByte(s[i:], '#')
+		if idx < 0 {
+			return false
+		}
+		start := i + idx
+		if end := scanHashCmdEnd(s, start); end > start {
+			if isEvalHashCmd(s[start:end]) {
+				return true
+			}
+			i = end
+		} else {
+			i = start + 1
+		}
+	}
+	return false
 }
 
 func prevContinuesIdent(s string, i int) bool {
-	r, _ := utf8.DecodeLastRuneInString(s[:i])
-	return r == '.' || isIdentRune(r)
+	if i <= 0 {
+		return false
+	}
+	r, sz := utf8.DecodeLastRuneInString(s[:i])
+	if r == '.' {
+		return true
+	}
+	if !isIdentRune(r) {
+		return false
+	}
+	j := i - sz
+	hasStart := isIdentStartRune(r)
+	for j > 0 {
+		pr, psz := utf8.DecodeLastRuneInString(s[:j])
+		if !isIdentRune(pr) {
+			if pr == '#' {
+				cmdEnd := scanHashCmdEnd(s, j-psz)
+				if cmdEnd > i {
+					return true
+				}
+				if cmdEnd > j-psz {
+					return prevContinuesIdent(s[cmdEnd:], i-cmdEnd)
+				}
+			}
+			break
+		}
+		if isIdentStartRune(pr) {
+			hasStart = true
+		}
+		j -= psz
+	}
+	return hasStart
 }
 
 func nextContinuesIdent(s string, i int) bool {

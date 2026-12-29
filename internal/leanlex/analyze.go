@@ -86,7 +86,7 @@ var ambientIOTokens = []string{
 	"unsafeIO", "unsafeBaseIO", "unsafeEIO",
 }
 
-var evalExecKeywords = []string{"#guard", "run_cmd", "run_meta", "run_io", "run_tac"}
+var evalExecKeywords = []string{"run_cmd", "run_meta", "run_io", "run_tac"}
 
 var ioMetaprogramKeywords = []string{
 	"macro_rules", "elab", "elab_rules",
@@ -164,7 +164,7 @@ func AnalyzeSource(src []byte) SourceAnalysis {
 
 	out.HasRelativeIO = out.DynamicIOGetEnv || out.NonLiteralInclude ||
 		containsAnyToken(masked, ambientIOTokens) || hasOpenedAmbientNamespaceCall(masked)
-	out.HasEvalOrRunCmd = strings.Contains(masked, "#eval") || containsAnyKeyword(masked, evalExecKeywords)
+	out.HasEvalOrRunCmd = containsEvalHashCmd(masked) || containsAnyKeyword(masked, evalExecKeywords)
 	out.HasNativeDecide = containsKeyword(masked, "native_decide")
 	out.HasUnsafeOrExtern = containsKeyword(masked, "unsafe")
 	out.ShadowsInitAlloc = shadowsPureInitAllocator(masked)
