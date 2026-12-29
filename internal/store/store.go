@@ -13,8 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/orbitingflea/lean-fast/internal/fsutil"
 	_ "modernc.org/sqlite"
-	"modernc.org/sqlite/vfs"
 )
 
 const (
@@ -228,7 +228,6 @@ type Store struct {
 	dbPath              string
 	modulesDir          string
 	worktreesDir        string
-	roVFS               *vfs.FS
 	nowFn               func() time.Time
 	touchInterval       time.Duration
 	orphanTempGrace     time.Duration
@@ -242,6 +241,7 @@ type Store struct {
 	opMu     sync.RWMutex
 	closed   bool
 	trashSeq atomic.Uint64
+	dirKey   localWriterKey
 	writeDB  *sql.DB
 	readDB   *sql.DB
 }
@@ -260,6 +260,52 @@ func resolveOpenConfig(opts []Option) openConfig {
 		}
 	}
 	return cfg
+}
+
+type localWriterKey struct {
+	hasInode bool
+	dev      uint64
+	ino      uint64
+	path     string
+}
+
+var (
+	localWritersMu  sync.Mutex
+	localWriterDirs = make(map[localWriterKey]int)
+)
+
+func makeLocalWriterKey(cacheDir string, dirFile *os.File) localWriterKey {
+	if dirFile != nil {
+		if info, err := dirFile.Stat(); err == nil {
+			if meta := fsutil.StatInode(info); meta.Valid {
+				return localWriterKey{hasInode: true, dev: meta.Dev, ino: meta.Ino}
+			}
+		}
+	}
+	return localWriterKey{path: cacheDir}
+}
+
+func beginLocalWriter(key localWriterKey) {
+	localWritersMu.Lock()
+	localWriterDirs[key]++
+	localWritersMu.Unlock()
+}
+
+func endLocalWriter(key localWriterKey) {
+	localWritersMu.Lock()
+	if n := localWriterDirs[key]; n <= 1 {
+		delete(localWriterDirs, key)
+	} else {
+		localWriterDirs[key] = n - 1
+	}
+	localWritersMu.Unlock()
+}
+
+func hasLocalWriter(key localWriterKey) bool {
+	localWritersMu.Lock()
+	n := localWriterDirs[key]
+	localWritersMu.Unlock()
+	return n > 0
 }
 
 // Open opens or atomically initializes the cache store at <cacheDir>/cache.sqlite.
@@ -289,6 +335,21 @@ func Open(cacheDir string, opts ...Option) (*Store, error) {
 	if err := ensureDir0700(worktreesDir); err != nil {
 		return nil, fmt.Errorf("store: prepare worktrees dir: %w", err)
 	}
+
+	dirLock, err := lockCacheDir(context.Background(), absCache, true)
+	if err != nil {
+		return nil, fmt.Errorf("store: lock cache dir: %w", err)
+	}
+	defer func() { _ = dirLock.Close() }()
+
+	dirKey := makeLocalWriterKey(absCache, dirLock)
+	beginLocalWriter(dirKey)
+	releaseLocalWriter := true
+	defer func() {
+		if releaseLocalWriter {
+			endLocalWriter(dirKey)
+		}
+	}()
 
 	dbPath := filepath.Join(absCache, DBFileName)
 	if info, lerr := os.Lstat(dbPath); lerr != nil {
@@ -356,6 +417,7 @@ func Open(cacheDir string, opts ...Option) (*Store, error) {
 		return nil, fmt.Errorf("store: ping reader: %w", err)
 	}
 
+	releaseLocalWriter = false
 	return &Store{
 		cacheDir:            absCache,
 		dbPath:              dbPath,
@@ -366,6 +428,7 @@ func Open(cacheDir string, opts ...Option) (*Store, error) {
 		orphanTempGrace:     cfg.orphanTempGrace,
 		exactWalkInterval:   cfg.exactWalkInterval,
 		incVacuumBatchPages: cfg.incVacuumBatchPages,
+		dirKey:              dirKey,
 		writeDB:             writeDB,
 		readDB:              readDB,
 	}, nil
@@ -671,9 +734,8 @@ func buildDSN(dbPath string, readOnly, forInit bool) string {
 	return u.String()
 }
 
-// Close closes the underlying SQLite reader and writer connections and
-// unregisters any read-only VFS. Calling Close multiple times is safe and
-// idempotent.
+// Close closes the underlying SQLite reader and writer connections.
+// Calling Close multiple times is safe and idempotent.
 func (s *Store) Close() error {
 	if s == nil {
 		return nil
@@ -685,23 +747,25 @@ func (s *Store) Close() error {
 	}
 	s.closed = true
 
-	var readErr, writeErr, vfsErr error
+	var readErr, writeErr error
+	var dirLock *os.File
+	if s.writeDB != nil {
+		dirLock, _ = lockCacheDir(context.Background(), s.cacheDir, true)
+	}
 	if s.readDB != nil {
 		readErr = s.readDB.Close()
 	}
 	if s.writeDB != nil {
 		writeErr = s.writeDB.Close()
+		endLocalWriter(s.dirKey)
 	}
-	if s.roVFS != nil {
-		vfsErr = s.roVFS.Close()
+	if dirLock != nil {
+		_ = dirLock.Close()
 	}
 	if writeErr != nil {
 		return writeErr
 	}
-	if readErr != nil {
-		return readErr
-	}
-	return vfsErr
+	return readErr
 }
 
 // CacheDir returns the absolute path to the store's cache directory.
@@ -831,13 +895,21 @@ func (s *Store) Stats(ctx context.Context) (StoreStats, error) {
 	}
 	defer s.opMu.RUnlock()
 
-	out, tx, err := s.beginStatsTxLocked(ctx)
-	if err != nil {
-		return StoreStats{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
+	var out StoreStats
+	err := s.withReadDBInfo(ctx, func(db *sql.DB, immutableWAL bool) error {
+		st, tx, err := s.beginStatsTxLocked(ctx, db, immutableWAL)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
 
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM file_stamps`).Scan(&out.CachedFileStamps); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM file_stamps`).Scan(&st.CachedFileStamps); err != nil {
+			return err
+		}
+		out = st
+		return nil
+	})
+	if err != nil {
 		return StoreStats{}, err
 	}
 	return out, nil
@@ -852,33 +924,41 @@ func (s *Store) statusStats(ctx context.Context) (StatusStats, error) {
 	}
 	defer s.opMu.RUnlock()
 
-	full, tx, err := s.beginStatsTxLocked(ctx)
+	var out StatusStats
+	err := s.withReadDBInfo(ctx, func(db *sql.DB, immutableWAL bool) error {
+		full, tx, err := s.beginStatsTxLocked(ctx, db, immutableWAL)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		// Compile without executing so missing file_stamps tables still fail
+		// without scanning any file_stamps B-tree pages.
+		stmt, err := tx.PrepareContext(ctx, `SELECT 1 FROM file_stamps`)
+		if err != nil {
+			return err
+		}
+		_ = stmt.Close()
+
+		out = StatusStats{
+			CacheDiskBytes:  full.CacheDiskBytes,
+			CachedModules:   full.CachedModules,
+			CachedProofs:    full.CachedProofs,
+			EvictedTotal:    full.EvictedTotal,
+			EvictedUnder24h: full.EvictedUnder24h,
+		}
+		return nil
+	})
 	if err != nil {
 		return StatusStats{}, err
 	}
-	defer func() { _ = tx.Rollback() }()
-
-	// Compile without executing so missing file_stamps tables still fail
-	// without scanning any file_stamps B-tree pages.
-	stmt, err := tx.PrepareContext(ctx, `SELECT 1 FROM file_stamps`)
-	if err != nil {
-		return StatusStats{}, err
-	}
-	_ = stmt.Close()
-
-	return StatusStats{
-		CacheDiskBytes:  full.CacheDiskBytes,
-		CachedModules:   full.CachedModules,
-		CachedProofs:    full.CachedProofs,
-		EvictedTotal:    full.EvictedTotal,
-		EvictedUnder24h: full.EvictedUnder24h,
-	}, nil
+	return out, nil
 }
 
 // beginStatsTxLocked computes disk footprints and reads all shared stats and
 // PRAGMA checks inside a read-only snapshot transaction, leaving file_stamps
 // handling to the caller. On error, the transaction is rolled back.
-func (s *Store) beginStatsTxLocked(ctx context.Context) (StoreStats, *sql.Tx, error) {
+func (s *Store) beginStatsTxLocked(ctx context.Context, db *sql.DB, immutableWAL bool) (StoreStats, *sql.Tx, error) {
 	var out StoreStats
 
 	seen := make(map[inodeKey]struct{}, 8)
@@ -899,7 +979,7 @@ func (s *Store) beginStatsTxLocked(ctx context.Context) (StoreStats, *sql.Tx, er
 	out.WorktreesBytes = wtBytes
 	out.CacheDiskBytes = dbBytes + modBytes
 
-	tx, err := s.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return StoreStats{}, nil, err
 	}
@@ -932,6 +1012,9 @@ func (s *Store) beginStatsTxLocked(ctx context.Context) (StoreStats, *sql.Tx, er
 	}
 	if err := tx.QueryRowContext(ctx, `PRAGMA journal_mode;`).Scan(&out.JournalMode); err != nil {
 		return StoreStats{}, nil, err
+	}
+	if immutableWAL && strings.EqualFold(out.JournalMode, "delete") {
+		out.JournalMode = "wal"
 	}
 	rollback = false
 	return out, tx, nil

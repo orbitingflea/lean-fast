@@ -155,7 +155,10 @@ The module forms a clean acyclic dependency graph rooted at
   Provides `EnforceBudget` global LRU eviction with 24-hour churn counters,
   `Clean` (`RemoveProofs`, `RemoveModules`, `RemoveDeadWorktrees`, `Compact`),
   and strictly read-only `OpenReadOnly` / `StatsOffline` / `DryRunCleanOffline`
-  (using `mode=ro` and `immutable=1` when no pending WAL sidecar is present).
+  (coordinating idle `immutable=1` / read-only VFS reads with a shared directory
+  `flock` while `Open`/`Close` take a brief exclusive `flock` on idle↔WAL
+  transitions, so zero files are written to `cacheDir` and concurrent readers
+  never block each other).
 - `internal/runner` -- Fail-closed subprocess executor behind `Exec`. On Linux,
   launches capped runs inside transient `systemd-run --user --scope` units with
   hard `MemoryMax` enforcement and cleans up unit state after completion. Fails

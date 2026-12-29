@@ -1062,69 +1062,85 @@ func (s *Store) Clean(ctx context.Context, opts CleanOptions) (CleanReport, erro
 }
 
 func (s *Store) dryRunCleanLocked(ctx context.Context, opts CleanOptions) (CleanReport, error) {
-	var report CleanReport
-	beforeAll, err := s.cleanFootprintBytes()
-	if err != nil {
-		return report, err
-	}
-	report.DiskBytesBefore = beforeAll
-	report.DiskBytesAfter = beforeAll
-
-	var removePaths []string
-	if opts.RemoveDeadWorktrees {
-		plan, err := s.planDeadWorktreeSweep(ctx, s.now())
+	var (
+		report      CleanReport
+		removePaths []string
+		liveRoots   map[string]struct{}
+	)
+	err := s.withReadDB(ctx, func(db *sql.DB) error {
+		beforeAll, err := s.cleanFootprintBytes()
 		if err != nil {
-			return report, err
+			return err
 		}
-		report.DeadWorktrees = len(plan.deadKeys)
-		removePaths = append(removePaths, plan.removePaths...)
+		report = CleanReport{
+			DiskBytesBefore: beforeAll,
+			DiskBytesAfter:  beforeAll,
+		}
+		removePaths = removePaths[:0]
+		liveRoots = nil
+
+		if opts.RemoveDeadWorktrees {
+			plan, err := s.planDeadWorktreeSweep(ctx, db, s.now())
+			if err != nil {
+				return err
+			}
+			report.DeadWorktrees = len(plan.deadKeys)
+			removePaths = append(removePaths, plan.removePaths...)
+		}
+
+		if opts.RemoveModules {
+			modCount, roots, err := s.validateAllModuleTargets(ctx, db)
+			if err != nil {
+				return err
+			}
+			report.ModulesRemoved = modCount
+			liveRoots = roots
+		}
+
+		if opts.RemoveProofs {
+			var count int
+			var proofBytes int64
+			if err := db.QueryRowContext(ctx,
+				`SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM proofs`,
+			).Scan(&count, &proofBytes); err != nil {
+				return err
+			}
+			report.ProofsRemoved = count
+			report.ReclaimedBytes += proofBytes
+		}
+
+		if opts.Compact {
+			var freelist, pageSize int64
+			if err := db.QueryRowContext(ctx, `PRAGMA freelist_count;`).Scan(&freelist); err != nil {
+				return err
+			}
+			if err := db.QueryRowContext(ctx, `PRAGMA page_size;`).Scan(&pageSize); err != nil {
+				return err
+			}
+			if freelist > 0 && pageSize > 0 {
+				report.ReclaimedBytes += freelist * pageSize
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return CleanReport{}, err
 	}
 
 	if opts.RemoveModules {
-		modCount, liveRoots, err := s.validateAllModuleTargets(ctx, s.readDB)
-		if err != nil {
-			return report, err
-		}
 		children, err := s.moduleChildrenToRemove(liveRoots)
 		if err != nil {
-			return report, err
+			return CleanReport{}, err
 		}
-		report.ModulesRemoved = modCount
 		removePaths = append(removePaths, children...)
 	}
-
 	if len(removePaths) > 0 {
 		files, diskReclaimed, err := measureRemovableTrees(removePaths)
 		if err != nil {
-			return report, err
+			return CleanReport{}, err
 		}
 		report.FilesRemoved = files
 		report.ReclaimedBytes += diskReclaimed
-	}
-
-	if opts.RemoveProofs {
-		var count int
-		var proofBytes int64
-		if err := s.readDB.QueryRowContext(ctx,
-			`SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM proofs`,
-		).Scan(&count, &proofBytes); err != nil {
-			return report, err
-		}
-		report.ProofsRemoved = count
-		report.ReclaimedBytes += proofBytes
-	}
-
-	if opts.Compact {
-		var freelist, pageSize int64
-		if err := s.readDB.QueryRowContext(ctx, `PRAGMA freelist_count;`).Scan(&freelist); err != nil {
-			return report, err
-		}
-		if err := s.readDB.QueryRowContext(ctx, `PRAGMA page_size;`).Scan(&pageSize); err != nil {
-			return report, err
-		}
-		if freelist > 0 && pageSize > 0 {
-			report.ReclaimedBytes += freelist * pageSize
-		}
 	}
 	return report, nil
 }

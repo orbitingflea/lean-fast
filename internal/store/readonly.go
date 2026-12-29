@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -13,10 +14,7 @@ import (
 	"modernc.org/sqlite/vfs"
 )
 
-// OpenReadOnly opens an existing <cacheDir>/cache.sqlite read-only without
-// creating directories, changing permissions, or leaving sidecar residue.
-// Returns os.ErrNotExist when cacheDir or cache.sqlite is absent.
-func OpenReadOnly(ctx context.Context, cacheDir string, opts ...Option) (*Store, error) {
+func newReadOnlyStore(ctx context.Context, cacheDir string, opts ...Option) (*Store, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -43,33 +41,35 @@ func OpenReadOnly(ctx context.Context, cacheDir string, opts ...Option) (*Store,
 		return nil, fmt.Errorf("%w: %q is not a directory", ErrInvalidPath, absCache)
 	}
 
-	dbPath := filepath.Join(absCache, DBFileName)
-	readDB, roVFS, version, err := openReadOnlySQLite(ctx, absCache, dbPath, rootInfo)
-	if err != nil {
-		return nil, err
-	}
-	if version < 1 || version > SchemaVersion {
-		_ = readDB.Close()
-		if roVFS != nil {
-			_ = roVFS.Close()
-		}
-		return nil, fmt.Errorf("%w: found v%d, supported v%d", ErrUnsupportedSchema, version, SchemaVersion)
-	}
-
 	cfg := resolveOpenConfig(opts)
 	return &Store{
 		cacheDir:            absCache,
-		dbPath:              dbPath,
+		dbPath:              filepath.Join(absCache, DBFileName),
 		modulesDir:          filepath.Join(absCache, ModulesDirName),
 		worktreesDir:        filepath.Join(absCache, WorktreesDirName),
-		roVFS:               roVFS,
 		nowFn:               cfg.nowFn,
 		touchInterval:       cfg.touchInterval,
 		orphanTempGrace:     cfg.orphanTempGrace,
 		exactWalkInterval:   cfg.exactWalkInterval,
 		incVacuumBatchPages: cfg.incVacuumBatchPages,
-		readDB:              readDB,
 	}, nil
+}
+
+// OpenReadOnly opens an existing <cacheDir>/cache.sqlite read-only without
+// creating directories, changing permissions, or creating sidecar files.
+// Returns os.ErrNotExist when cacheDir or cache.sqlite is absent.
+func OpenReadOnly(ctx context.Context, cacheDir string, opts ...Option) (*Store, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s, err := newReadOnlyStore(ctx, cacheDir, opts...)
+	if err != nil {
+		return nil, err
+	}
+	if err := runReadOnly(ctx, s.cacheDir, s.dbPath, func(*sql.DB, bool) error { return nil }); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 // StatsOffline returns a read-only StoreStats snapshot for an existing
@@ -79,11 +79,10 @@ func StatsOffline(ctx context.Context, cacheDir string) (StoreStats, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	s, err := OpenReadOnly(ctx, cacheDir)
+	s, err := newReadOnlyStore(ctx, cacheDir)
 	if err != nil {
 		return StoreStats{}, err
 	}
-	defer func() { _ = s.Close() }()
 	return s.Stats(ctx)
 }
 
@@ -94,11 +93,10 @@ func StatusStatsOffline(ctx context.Context, cacheDir string) (StatusStats, erro
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	s, err := OpenReadOnly(ctx, cacheDir)
+	s, err := newReadOnlyStore(ctx, cacheDir)
 	if err != nil {
 		return StatusStats{}, err
 	}
-	defer func() { _ = s.Close() }()
 	return s.statusStats(ctx)
 }
 
@@ -109,62 +107,121 @@ func DryRunCleanOffline(ctx context.Context, cacheDir string, opts CleanOptions)
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	s, err := OpenReadOnly(ctx, cacheDir)
+	s, err := newReadOnlyStore(ctx, cacheDir)
 	if err != nil {
 		return CleanReport{}, err
 	}
-	defer func() { _ = s.Close() }()
 	opts.DryRun = true
 	return s.Clean(ctx, opts)
 }
 
-func openReadOnlySQLite(ctx context.Context, cacheDir, dbPath string, rootInfo os.FileInfo) (*sql.DB, *vfs.FS, int, error) {
+// withReadDB executes fn against a read-only SQLite handle. For read-write
+// stores it uses the pooled reader directly. For OpenReadOnly stores it holds
+// a shared advisory lock on cacheDir so concurrent readers run in parallel
+// while Open/Close transitions cannot race with zero-write immutable/VFS reads.
+func (s *Store) withReadDB(ctx context.Context, fn func(*sql.DB) error) error {
+	return s.withReadDBInfo(ctx, func(db *sql.DB, _ bool) error {
+		return fn(db)
+	})
+}
+
+func (s *Store) withReadDBInfo(ctx context.Context, fn func(*sql.DB, bool) error) error {
+	if s.writeDB != nil {
+		return fn(s.readDB, false)
+	}
+	return runReadOnly(ctx, s.cacheDir, s.dbPath, fn)
+}
+
+func runReadOnly(ctx context.Context, cacheDir, dbPath string, fn func(*sql.DB, bool) error) error {
+	dirLock, err := lockCacheDir(ctx, cacheDir, false)
+	if err != nil {
+		return fmt.Errorf("store: lock cache dir: %w", err)
+	}
+	defer func() { _ = dirLock.Close() }()
+
 	dbInfo, err := statReadOnlyFile(dbPath, "database")
 	if err != nil {
-		return nil, nil, 0, err
+		return err
 	}
 	if dbInfo == nil {
-		return nil, nil, 0, os.ErrNotExist
+		return os.ErrNotExist
 	}
 	walInfo, err := statReadOnlyFile(dbPath+"-wal", "sidecar")
 	if err != nil {
-		return nil, nil, 0, err
+		return err
 	}
 	shmInfo, err := statReadOnlyFile(dbPath+"-shm", "sidecar")
 	if err != nil {
-		return nil, nil, 0, err
+		return err
 	}
 
 	hasWAL := walInfo != nil
-	hasPendingWAL := hasWAL && walInfo.Size() > 0
 	hasSHM := shmInfo != nil
-	writable := rootInfo.Mode().Perm()&0o200 != 0 && dbInfo.Mode().Perm()&0o200 != 0
+	dirKey := makeLocalWriterKey(cacheDir, dirLock)
 
+	// Live WAL: join existing -wal/-shm via SQLite's standard unix VFS.
 	if hasWAL && hasSHM {
-		if db, ver, oerr := openSQLiteQueryOnly(ctx, dbPath, "ro", false); oerr == nil {
-			return db, nil, ver, nil
+		db, ver, oerr := openSQLiteQueryOnly(ctx, dbPath, "ro", false)
+		if oerr == nil {
+			defer func() { _ = db.Close() }()
+			if ver < 1 || ver > SchemaVersion {
+				return fmt.Errorf("%w: found v%d, supported v%d", ErrUnsupportedSchema, ver, SchemaVersion)
+			}
+			return fn(db, false)
+		}
+		if hasLocalWriter(dirKey) {
+			return fmt.Errorf("store: open read-only db: %w", oerr)
 		}
 	}
 
-	if hasPendingWAL {
+	// Never open raw file descriptors (VFS or header read) while a same-process
+	// writer holds SQLite POSIX fcntl locks on dbPath.
+	if hasLocalWriter(dirKey) {
+		return fmt.Errorf("store: open read-only db: active local writer without live WAL sidecars")
+	}
+
+	// WAL-only or inaccessible-SHM cache: read DB and committed WAL frames via
+	// os.DirFS + locking_mode(EXCLUSIVE) without creating or touching -shm.
+	if hasWAL && (walInfo.Size() > 0 || hasSHM) {
 		db, fsVFS, ver, verr := openSQLiteReadOnlyVFS(ctx, cacheDir)
-		if verr == nil {
-			return db, fsVFS, ver, nil
+		if verr != nil {
+			return fmt.Errorf("store: open read-only db: %w", verr)
 		}
-		return nil, nil, 0, fmt.Errorf("store: open read-only db: %w", verr)
+		defer func() {
+			_ = db.Close()
+			_ = fsVFS.Close()
+		}()
+		if ver < 1 || ver > SchemaVersion {
+			return fmt.Errorf("%w: found v%d, supported v%d", ErrUnsupportedSchema, ver, SchemaVersion)
+		}
+		return fn(db, false)
 	}
 
-	if writable {
-		if db, ver, oerr := openSQLiteQueryOnly(ctx, dbPath, "rw", false); oerr == nil {
-			return db, nil, ver, nil
-		}
+	// Idle cache: open immutable=1 with zero filesystem writes while LOCK_SH
+	// prevents any Store.Open() from transitioning the DB to a live writer.
+	immutableWAL := isWALHeader(dbPath)
+	db, ver, oerr := openSQLiteQueryOnly(ctx, dbPath, "ro", true)
+	if oerr != nil {
+		return fmt.Errorf("store: open read-only db: %w", oerr)
 	}
+	defer func() { _ = db.Close() }()
+	if ver < 1 || ver > SchemaVersion {
+		return fmt.Errorf("%w: found v%d, supported v%d", ErrUnsupportedSchema, ver, SchemaVersion)
+	}
+	return fn(db, immutableWAL)
+}
 
-	if db, ver, oerr := openSQLiteQueryOnly(ctx, dbPath, "ro", true); oerr == nil {
-		return db, nil, ver, nil
-	} else {
-		return nil, nil, 0, fmt.Errorf("store: open read-only db: %w", oerr)
+// isWALHeader reports whether SQLite page-1 format write/read version bytes
+// (offsets 18..19) mark the database as WAL mode (2, 2).
+func isWALHeader(dbPath string) bool {
+	var buf [2]byte
+	f, err := os.Open(dbPath)
+	if err != nil {
+		return false
 	}
+	n, rerr := f.ReadAt(buf[:], 18)
+	_ = f.Close()
+	return (rerr == nil || errors.Is(rerr, io.EOF)) && n == 2 && buf[0] == 2 && buf[1] == 2
 }
 
 func openSQLiteQueryOnly(ctx context.Context, path, mode string, immutable bool) (*sql.DB, int, error) {
@@ -230,6 +287,9 @@ func statReadOnlyFile(path, label string) (os.FileInfo, error) {
 	}
 	if info.IsDir() {
 		return nil, fmt.Errorf("%w: %s path %q is a directory", ErrInvalidPath, label, path)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s path %q is not a regular file", ErrInvalidPath, label, path)
 	}
 	return info, nil
 }

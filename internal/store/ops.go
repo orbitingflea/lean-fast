@@ -39,9 +39,11 @@ func (s *Store) GetProof(ctx context.Context, key string) ([]byte, bool, error) 
 
 	var payload []byte
 	var lastUsed int64
-	err := s.readDB.QueryRowContext(ctx,
-		`SELECT payload, last_used_unix FROM proofs WHERE key = ?`, key,
-	).Scan(&payload, &lastUsed)
+	err := s.withReadDB(ctx, func(db *sql.DB) error {
+		return db.QueryRowContext(ctx,
+			`SELECT payload, last_used_unix FROM proofs WHERE key = ?`, key,
+		).Scan(&payload, &lastUsed)
+	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
@@ -407,7 +409,9 @@ func (s *Store) HasModule(ctx context.Context, key string) (bool, error) {
 	defer s.opMu.RUnlock()
 
 	var present int
-	err := s.readDB.QueryRowContext(ctx, `SELECT 1 FROM modules WHERE key = ? LIMIT 1`, key).Scan(&present)
+	err := s.withReadDB(ctx, func(db *sql.DB) error {
+		return db.QueryRowContext(ctx, `SELECT 1 FROM modules WHERE key = ? LIMIT 1`, key).Scan(&present)
+	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -431,10 +435,12 @@ func (s *Store) GetModule(ctx context.Context, key string) (ModuleEntry, bool, e
 	defer s.opMu.RUnlock()
 
 	var entry ModuleEntry
-	err := s.readDB.QueryRowContext(ctx,
-		`SELECT key, rel_dir, alloc_bytes, last_used_unix, created_unix FROM modules WHERE key = ?`,
-		key,
-	).Scan(&entry.Key, &entry.RelDir, &entry.AllocBytes, &entry.LastUsedUnix, &entry.CreatedUnix)
+	err := s.withReadDB(ctx, func(db *sql.DB) error {
+		return db.QueryRowContext(ctx,
+			`SELECT key, rel_dir, alloc_bytes, last_used_unix, created_unix FROM modules WHERE key = ?`,
+			key,
+		).Scan(&entry.Key, &entry.RelDir, &entry.AllocBytes, &entry.LastUsedUnix, &entry.CreatedUnix)
+	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return ModuleEntry{}, false, nil
 	}
@@ -588,7 +594,12 @@ func (s *Store) SweepDeadWorktrees(ctx context.Context, dryRun bool) (filesRemov
 }
 
 func (s *Store) sweepDeadWorktreesLocked(ctx context.Context, now time.Time, dryRun bool) (filesRemoved int, reclaimedBytes int64, deadRows int, err error) {
-	plan, err := s.planDeadWorktreeSweep(ctx, now)
+	var plan deadWorktreePlan
+	err = s.withReadDB(ctx, func(db *sql.DB) error {
+		var perr error
+		plan, perr = s.planDeadWorktreeSweep(ctx, db, now)
+		return perr
+	})
 	if err != nil {
 		return 0, 0, 0, err
 	}
@@ -635,12 +646,12 @@ func (s *Store) sweepDeadWorktreesLocked(ctx context.Context, now time.Time, dry
 	return filesRemoved, reclaimedBytes, len(plan.deadKeys), nil
 }
 
-func (s *Store) planDeadWorktreeSweep(ctx context.Context, now time.Time) (deadWorktreePlan, error) {
+func (s *Store) planDeadWorktreeSweep(ctx context.Context, db *sql.DB, now time.Time) (deadWorktreePlan, error) {
 	var plan deadWorktreePlan
 	liveWorktreeKeys := make(map[string]struct{})
 	seenPaths := make(map[string]struct{})
 
-	rows, err := s.readDB.QueryContext(ctx, `SELECT key, worktree_path FROM worktrees ORDER BY key ASC`)
+	rows, err := db.QueryContext(ctx, `SELECT key, worktree_path FROM worktrees ORDER BY key ASC`)
 	if err != nil {
 		return plan, err
 	}
@@ -696,7 +707,7 @@ func (s *Store) planDeadWorktreeSweep(ctx context.Context, now time.Time) (deadW
 	// Track live top-level segment names inside modulesDir so a registered module
 	// starting with "tmp." or "run." is never swept as an orphan temp entry.
 	liveModuleRoots := make(map[string]struct{})
-	modRows, err := s.readDB.QueryContext(ctx, tempModuleRelDirsQuery)
+	modRows, err := db.QueryContext(ctx, tempModuleRelDirsQuery)
 	if err != nil {
 		return plan, err
 	}

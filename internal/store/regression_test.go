@@ -631,10 +631,6 @@ func TestOpenReadOnlyVFSOnReadOnlyWALDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenReadOnly on 0555 WAL-only dir: %v", err)
 	}
-	if ro.roVFS == nil {
-		_ = ro.Close()
-		t.Fatal("expected read-only VFS for WAL-only dir")
-	}
 	st, err := ro.Stats(ctx)
 	if err != nil {
 		_ = ro.Close()
@@ -649,5 +645,233 @@ func TestOpenReadOnlyVFSOnReadOnlyWALDir(t *testing.T) {
 	}
 	if _, err := os.Lstat(dbFile + "-shm"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unexpected -shm created in 0555 WAL-only dir: err=%v", err)
+	}
+}
+
+// Issue #76: read-only inspection and dry-run helpers on an idle writable cache
+// directory must not create or remove any files (not even transiently), so
+// cacheDir and cache.sqlite mtimes remain unchanged and concurrent readers run
+// without blocking each other.
+func TestOfflineReadOnlyZeroTransientWritesAndConcurrentReaders(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutProof(ctx, "p1", makeBlob(3, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	alloc := writeModuleBundle(t, s, "ab/mod1", 5, 2048)
+	if err := s.RegisterModule(ctx, "mod1", "ab/mod1", alloc); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertFileStamps(ctx, []FileStamp{{
+		Path:        "Foo.olean",
+		SizeBytes:   512,
+		MtimeNS:     123,
+		Ino:         45,
+		SHA256:      []byte{1, 2, 3},
+		ImportsJSON: `["Init"]`,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(dir, DBFileName)
+	_ = os.Remove(dbPath + "-wal")
+	_ = os.Remove(dbPath + "-shm")
+
+	past := time.Now().Add(-5 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(dbPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(dir, past, past); err != nil {
+		t.Fatal(err)
+	}
+	dirBefore, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbBefore, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertUntouched := func(step string) {
+		t.Helper()
+		dirAfter, err := os.Stat(dir)
+		if err != nil {
+			t.Fatalf("%s: stat dir: %v", step, err)
+		}
+		if !dirAfter.ModTime().Equal(dirBefore.ModTime()) {
+			t.Fatalf("%s: cacheDir mtime changed from %v to %v (transient file write)", step, dirBefore.ModTime(), dirAfter.ModTime())
+		}
+		dbAfter, err := os.Stat(dbPath)
+		if err != nil {
+			t.Fatalf("%s: stat db: %v", step, err)
+		}
+		if !dbAfter.ModTime().Equal(dbBefore.ModTime()) {
+			t.Fatalf("%s: cache.sqlite mtime changed from %v to %v", step, dbBefore.ModTime(), dbAfter.ModTime())
+		}
+		for _, sidecar := range []string{dbPath + "-wal", dbPath + "-shm"} {
+			if _, serr := os.Lstat(sidecar); !errors.Is(serr, os.ErrNotExist) {
+				t.Fatalf("%s: unexpected sidecar %s: %v", step, sidecar, serr)
+			}
+		}
+	}
+
+	st, err := StatsOffline(ctx, dir)
+	if err != nil || st.CachedProofs != 1 || st.CachedModules != 1 || st.CachedFileStamps != 1 {
+		t.Fatalf("StatsOffline = (%+v, %v)", st, err)
+	}
+	if !strings.EqualFold(st.JournalMode, "wal") {
+		t.Fatalf("StatsOffline JournalMode = %q, want wal", st.JournalMode)
+	}
+	assertUntouched("StatsOffline")
+
+	sst, err := StatusStatsOffline(ctx, dir)
+	if err != nil || sst.CachedProofs != 1 || sst.CachedModules != 1 {
+		t.Fatalf("StatusStatsOffline = (%+v, %v)", sst, err)
+	}
+	assertUntouched("StatusStatsOffline")
+
+	dry, err := DryRunCleanOffline(ctx, dir, CleanOptions{RemoveProofs: true, RemoveModules: true})
+	if err != nil || dry.ProofsRemoved != 1 || dry.ModulesRemoved != 1 {
+		t.Fatalf("DryRunCleanOffline = (%+v, %v)", dry, err)
+	}
+	assertUntouched("DryRunCleanOffline")
+
+	ro, err := OpenReadOnly(ctx, dir)
+	if err != nil {
+		t.Fatalf("OpenReadOnly: %v", err)
+	}
+	if _, hit, err := ro.GetProof(ctx, "p1"); err != nil || !hit {
+		_ = ro.Close()
+		t.Fatalf("ro.GetProof = (%v, %v)", hit, err)
+	}
+	if ok, err := ro.HasModule(ctx, "mod1"); err != nil || !ok {
+		_ = ro.Close()
+		t.Fatalf("ro.HasModule = (%v, %v)", ok, err)
+	}
+	if _, ok, err := ro.GetModule(ctx, "mod1"); err != nil || !ok {
+		_ = ro.Close()
+		t.Fatalf("ro.GetModule = (%v, %v)", ok, err)
+	}
+	if stamps, err := ro.LoadFileStamps(ctx, []string{"Foo.olean"}); err != nil || len(stamps) != 1 {
+		_ = ro.Close()
+		t.Fatalf("ro.LoadFileStamps = (%d, %v)", len(stamps), err)
+	}
+	if err := ro.Close(); err != nil {
+		t.Fatalf("ro.Close: %v", err)
+	}
+	assertUntouched("OpenReadOnly lifecycle")
+
+	// Concurrent offline readers on an idle cache must all succeed with zero writes.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := 0; j < 5; j++ {
+				if (idx+j)%2 == 0 {
+					got, serr := StatsOffline(ctx, dir)
+					if serr != nil || got.CachedProofs != 1 || got.CachedModules != 1 {
+						errCh <- fmt.Errorf("StatsOffline(%d,%d) = (%+v, %v)", idx, j, got, serr)
+						return
+					}
+				} else {
+					rep, cerr := DryRunCleanOffline(ctx, dir, CleanOptions{RemoveProofs: true})
+					if cerr != nil || rep.ProofsRemoved != 1 {
+						errCh <- fmt.Errorf("DryRunCleanOffline(%d,%d) = (%+v, %v)", idx, j, rep, cerr)
+						return
+					}
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for rerr := range errCh {
+		t.Fatal(rerr)
+	}
+	assertUntouched("concurrent offline readers")
+}
+
+// Regression test: when both -wal and -shm exist in a read-only cache
+// directory where -shm cannot be mapped read-write, OpenReadOnly and
+// StatsOffline fall back to the read-only VFS without waiting or mutating.
+func TestOpenReadOnlyInaccessibleSHMFallsBackToVFS(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses 0444/0555 permission restrictions")
+	}
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	s, err := Open(srcDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutProof(ctx, "p1", makeBlob(1, 2048)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutProof(ctx, "p2", makeBlob(2, 2048)); err != nil {
+		t.Fatal(err)
+	}
+	srcDB := filepath.Join(srcDir, DBFileName)
+	dbBytes, err := os.ReadFile(srcDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	walBytes, err := os.ReadFile(srcDB + "-wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shmBytes, err := os.ReadFile(srcDB + "-shm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	roDir := filepath.Join(t.TempDir(), "ro-wal-shm")
+	if err := os.MkdirAll(roDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbFile := filepath.Join(roDir, DBFileName)
+	walFile := dbFile + "-wal"
+	shmFile := dbFile + "-shm"
+	if err := os.WriteFile(dbFile, dbBytes, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(walFile, walBytes, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(shmFile, shmBytes, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(roDir, 0o700)
+		_ = os.Chmod(dbFile, 0o600)
+		_ = os.Chmod(walFile, 0o600)
+		_ = os.Chmod(shmFile, 0o600)
+	})
+	if err := os.Chmod(roDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	st, err := StatsOffline(ctx, roDir)
+	if err != nil {
+		t.Fatalf("StatsOffline on 0555 dir with 0444 -wal/-shm: %v", err)
+	}
+	if st.CachedProofs != 2 {
+		t.Fatalf("CachedProofs = %d, want 2", st.CachedProofs)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("StatsOffline took %v, expected immediate VFS fallback", elapsed)
 	}
 }

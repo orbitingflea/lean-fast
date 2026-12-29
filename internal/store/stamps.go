@@ -60,7 +60,13 @@ func (s *Store) VisitFileStamps(ctx context.Context, paths []string, visit func(
 		return nil
 	}
 
-	tx, err := s.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	return s.withReadDB(ctx, func(db *sql.DB) error {
+		return visitFileStampsWithDB(ctx, db, paths, visit)
+	})
+}
+
+func visitFileStampsWithDB(ctx context.Context, db *sql.DB, paths []string, visit func(FileStamp)) error {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
 	}
@@ -175,7 +181,13 @@ func (s *Store) VisitFileStampsByPrefix(ctx context.Context, dirPrefix string, v
 	defer s.opMu.RUnlock()
 
 	lo, hi := dirPrefixBounds(dirPrefix)
-	rows, err := s.readDB.QueryContext(ctx, loadFileStampsByPrefixQuery, lo, hi)
+	return s.withReadDB(ctx, func(db *sql.DB) error {
+		return visitFileStampsByPrefixWithDB(ctx, db, lo, hi, visit)
+	})
+}
+
+func visitFileStampsByPrefixWithDB(ctx context.Context, db *sql.DB, lo, hi string, visit func(FileStamp)) error {
+	rows, err := db.QueryContext(ctx, loadFileStampsByPrefixQuery, lo, hi)
 	if err != nil {
 		return err
 	}

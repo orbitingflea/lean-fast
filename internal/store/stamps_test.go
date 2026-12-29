@@ -377,7 +377,9 @@ func TestOpenReadOnlyExportedAPIAndWriteGuards(t *testing.T) {
 		t.Fatalf("ro.GetProof = (%q, %v, %v)", gotBlob, hit, err)
 	}
 	var lastUsed int64
-	if err := ro.readDB.QueryRowContext(ctx, `SELECT last_used_unix FROM proofs WHERE key = 'thm1'`).Scan(&lastUsed); err != nil {
+	if err := ro.withReadDB(ctx, func(db *sql.DB) error {
+		return db.QueryRowContext(ctx, `SELECT last_used_unix FROM proofs WHERE key = 'thm1'`).Scan(&lastUsed)
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if lastUsed != 1_000_000 {
