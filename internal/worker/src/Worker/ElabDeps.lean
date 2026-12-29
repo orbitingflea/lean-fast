@@ -158,23 +158,79 @@ private def resolveMethodTargets
         out := out.push n
   return dedupSortNames out
 
+private partial def applyMethodReceiverTypeCore (ty recvTy : Expr) : MetaM (Option Expr) := do
+  let ty ← Meta.whnfCore (← instantiateMVars ty)
+  match ty with
+  | .forallE _ d b bi =>
+    if bi.isInstImplicit then
+      let arg ← match ← trySynthInst? d with
+        | some inst => pure inst
+        | none => Meta.mkFreshExprMVar d
+      applyMethodReceiverTypeCore (b.instantiate1 arg) recvTy
+    else if bi.isImplicit || bi.isStrictImplicit then
+      applyMethodReceiverTypeCore (b.instantiate1 (← Meta.mkFreshExprMVar d)) recvTy
+    else if let some defVal := d.getOptParamDefault? then
+      applyMethodReceiverTypeCore (b.instantiate1 defVal) recvTy
+    else
+      let matched ← try Meta.isDefEqGuarded d recvTy catch _ => pure false
+      let arg ←
+        if matched then
+          Meta.mkFreshExprMVar recvTy
+        else
+          match d.getAppFn, recvTy.getAppFn with
+          | .const baseStruct _, .const childStruct _ =>
+            match getPathToBaseStructure? (← getEnv) baseStruct childStruct with
+            | some path =>
+              try
+                let mut cur ← Meta.mkFreshExprMVar recvTy
+                for projFn in path do
+                  let curTy ← Meta.whnf (← Meta.inferType cur)
+                  let .const _ us := curTy.getAppFn | break
+                  cur := mkApp (mkAppN (.const projFn us) curTy.getAppArgs) cur
+                let _ ← Meta.isDefEqGuarded d (← Meta.inferType cur)
+                pure cur
+              catch _ => Meta.mkFreshExprMVar d
+            | none => Meta.mkFreshExprMVar d
+          | _, _ => Meta.mkFreshExprMVar d
+      return some (← instantiateMVars (b.instantiate1 arg))
+  | _ =>
+    if let some unfolded ← Lean.Server.Completion.unfoldDefinitionGuarded? ty then
+      applyMethodReceiverTypeCore unfolded recvTy
+    else
+      return none
+
+private def applyMethodReceiverType (m : Name) (recvTy : Expr) : MetaM (Option Expr) := do
+  try
+    let mTy ← Meta.inferType (← Meta.mkConstWithFreshMVarLevels m)
+    applyMethodReceiverTypeCore mTy recvTy
+  catch _ =>
+    return none
+
+private def pushUniqueExpr (arr : Array Expr) (e : Expr) : Array Expr :=
+  if arr.any (· == e) then arr else arr.push e
+
 private partial def collectDotChainFields
-    (d : ElabDeps) (ty : Expr) (fields : List Name) (opens : List OpenDecl) : MetaM ElabDeps := do
+    (d : ElabDeps) (ty : Expr) (fields : List Name) (opens : List OpenDecl)
+    (visited : Std.HashSet (Expr × Nat) := {}) : MetaM (ElabDeps × Std.HashSet (Expr × Nat)) := do
   match fields with
-  | [] => return d
+  | [] => return (d, visited)
   | field :: rest =>
+    let ty ← instantiateMVars ty
+    let key := (ty, fields.length)
+    if visited.contains key then
+      return (d, visited)
+    let mut visited := visited.insert key
     let (constTypes, fieldPrefixes) ← collectDotReceiverTypes ty
     let mut d := d.addFields constTypes fieldPrefixes field opens
-    if rest.isEmpty then return d
+    if rest.isEmpty then return (d, visited)
     let methods := resolveMethodTargets (← getEnv) (← getOptions) opens fieldPrefixes field
     for m in methods do
       d := { d with constants := d.constants.insert m }
-      try
-        let mTy ← Meta.inferType (← Meta.mkConstWithFreshMVarLevels m)
-        if let some nextTy ← peelExplicitArgs mTy 1 then
-          d ← collectDotChainFields d nextTy rest opens
-      catch _ => pure ()
-    return d
+      if let some nextTy ← applyMethodReceiverType m ty then
+        let (d', v') ← collectDotChainFields d nextTy rest opens visited
+        d := d'
+        visited := v'
+    return (d, visited)
 
 private def resolveIdCandidates (ctx : ContextInfo) (stx : Syntax) (id : Name) :
     MetaM (List (Name × List String)) := do
@@ -219,7 +275,8 @@ def collectElabDeps (state : InfoState) : IO ElabDeps := do
             else
               try
                 let ty ← Meta.inferType (← Meta.mkConstWithFreshMVarLevels declName)
-                d ← collectDotChainFields d ty (projs.map Name.mkSimple) ctx.openDecls
+                let (d', _) ← collectDotChainFields d ty (projs.map Name.mkSimple) ctx.openDecls
+                d := d'
               catch _ => pure ()
           bare := dedupSortNames bare
           let ov := if bare.size > 1 then addOverloadGroup ov bare else ov
@@ -228,37 +285,44 @@ def collectElabDeps (state : InfoState) : IO ElabDeps := do
         let types ← ctx.runMetaM lctx (getDotIdCompletionTypeNames expected)
         return (d.addFields types types id ctx.openDecls, ov)
       | _ => return (d, ov)
-  let (deps, _) ← state.trees.foldlM (init := (deps, overloads)) fun acc tree =>
-    tree.foldInfoM (init := acc) fun ctx info (d, ov) => do
+  let (deps, _) ← state.trees.foldlM (init := (deps, ({} : NameMap (Array Expr)))) fun acc tree =>
+    tree.foldInfoM (init := acc) fun ctx info (d, chainedTys) => do
       match info with
       | .ofCompletionInfo (.dot t _) =>
         ctx.runMetaM t.lctx do
           let field := t.stx.getId.eraseMacroScopes
           let (constTypes, fieldPrefixes) ← collectDotReceiverTypes (← Meta.inferType t.expr)
           let mut d := d.addFields constTypes fieldPrefixes field ctx.openDecls
-          let mut ov := ov
+          let mut altRecvTys : Array Expr := #[]
           if let some chosenFn := t.expr.getAppFn.constName? then
-            if let some alts := ov.find? chosenFn then
+            if let some alts := overloads.find? chosenFn then
               let nExp ← countExplicitArgs chosenFn t.expr.getAppArgs
-              let chosenMethods := resolveMethodTargets ctx.env ctx.options ctx.openDecls fieldPrefixes field
-              let mut altMethods : Array Name := #[]
               for altName in alts do
                 try
                   let altTy ← Meta.inferType (← Meta.mkConstWithFreshMVarLevels altName)
                   if let some recvTy ← peelExplicitArgs altTy nExp then
-                    let (aConsts, aPrefixes) ← collectDotReceiverTypes recvTy
-                    d := d.addFields aConsts aPrefixes field ctx.openDecls
-                    altMethods := altMethods ++ resolveMethodTargets ctx.env ctx.options ctx.openDecls aPrefixes field
+                    altRecvTys := pushUniqueExpr altRecvTys recvTy
                 catch _ => pure ()
-              if !chosenMethods.isEmpty && !altMethods.isEmpty then
-                let altDedup := dedupSortNames altMethods
-                for cm in chosenMethods do
-                  let others := altDedup.filter (· != cm)
-                  if !others.isEmpty then
-                    let prev := ov.find? cm |>.getD #[]
-                    ov := ov.insert cm (dedupSortNames (prev ++ others))
-          return (d, ov)
-      | _ => return (d, ov)
+            if let some chained := chainedTys.find? chosenFn then
+              for ct in chained do
+                altRecvTys := pushUniqueExpr altRecvTys ct
+          let mut chainedTys := chainedTys
+          if !altRecvTys.isEmpty then
+            let chosenMethods := resolveMethodTargets ctx.env ctx.options ctx.openDecls fieldPrefixes field
+            let mut nextTys : Array Expr := #[]
+            for recvTy in altRecvTys do
+              let (aConsts, aPrefixes) ← collectDotReceiverTypes recvTy
+              d := d.addFields aConsts aPrefixes field ctx.openDecls
+              for m in resolveMethodTargets ctx.env ctx.options ctx.openDecls aPrefixes field do
+                if let some nextTy ← applyMethodReceiverType m recvTy then
+                  nextTys := pushUniqueExpr nextTys nextTy
+            if !chosenMethods.isEmpty && !nextTys.isEmpty then
+              for cm in chosenMethods do
+                let prev := chainedTys.find? cm |>.getD #[]
+                let merged := nextTys.foldl pushUniqueExpr prev
+                chainedTys := chainedTys.insert cm merged
+          return (d, chainedTys)
+      | _ => return (d, chainedTys)
   return deps
 
 end LeanFastWorker

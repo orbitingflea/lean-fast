@@ -370,16 +370,20 @@ private partial def collectDeclAxiomsTarjan
     let axs := dedupSortNames (collectImportedAxioms envPriv c)
     stRef.modify fun s => { memo := s.memo.insert c axs }
     return (none, NameSet.ofArray axs)
-  let ts ← tRef.get
-  if ts.onStack.contains c then
-    return (ts.index.find? c, {})
-  let idx := ts.nextIdx
-  tRef.set {
-    nextIdx := idx + 1
-    index := ts.index.insert c idx
-    onStack := ts.onStack.insert c
-    stack := ts.stack.push c
-  }
+  let enter ← tRef.modifyGet fun ts =>
+    if ts.onStack.contains c then
+      (Sum.inl (ts.index.find? c), ts)
+    else
+      let idx := ts.nextIdx
+      (Sum.inr idx, {
+        nextIdx := idx + 1
+        index := ts.index.insert c idx
+        onStack := ts.onStack.insert c
+        stack := ts.stack.push c
+      })
+  let idx ← match enter with
+    | .inl backIdx? => return (backIdx?, {})
+    | .inr idx => pure idx
   let (direct, exprs) := declAxiomStep envPriv c
   let mut acc : NameSet := NameSet.ofArray direct
   let mut low := idx
@@ -394,18 +398,18 @@ private partial def collectDeclAxiomsTarjan
         acc := acc ++ subAxs
   if low == idx then
     let finalArr := dedupSortNames acc.toArray
-    let tsEnd ← tRef.get
-    let mut stk := tsEnd.stack
-    let mut onS := tsEnd.onStack
-    let mut popped : Array Name := #[]
-    while !stk.isEmpty do
-      let u := stk.back!
-      stk := stk.pop
-      onS := onS.erase u
-      popped := popped.push u
-      if u == c then
-        break
-    tRef.set { tsEnd with onStack := onS, stack := stk }
+    let popped ← tRef.modifyGet fun ts => Id.run do
+      let mut stk := ts.stack
+      let mut onS := ts.onStack
+      let mut popped : Array Name := #[]
+      while !stk.isEmpty do
+        let u := stk.back!
+        stk := stk.pop
+        onS := onS.erase u
+        popped := popped.push u
+        if u == c then
+          break
+      return (popped, { ts with onStack := onS, stack := stk })
     stRef.modify fun s =>
       { memo := popped.foldl (fun m u => m.insert u finalArr) s.memo }
     return (none, acc)

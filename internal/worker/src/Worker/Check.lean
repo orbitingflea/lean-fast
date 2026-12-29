@@ -461,6 +461,12 @@ def runCheck
       stagedMap := stagedMap.insert keyHex payload
       peakSelfAnon ← sampleSelfPeak peakSelfAnon
 
+  let mut diagJsons : Array Json := #[]
+  if !cancelled then
+    diagJsons ← allMsgs.mapM (fun m => (msgToJson m : IO Json))
+  if let some em := emitErrMsg then
+    diagJsons := diagJsons.push (mkFileErrorDiagJson req.fileName s!"failed to write exploration .olean: {em}")
+
   peakSelfAnon ← sampleSelfPeak peakSelfAnon
   if !cancelled && (← cancelTk.isSet) then
     cancelled := true
@@ -478,10 +484,6 @@ def runCheck
     axiomDigest := ""
   let storedProofs : Array (String × String) :=
     stagedOrder.filterMap fun k => stagedMap[k]?.map fun p => (k, p)
-
-  let mut diagJsons ← allMsgs.mapM (fun m => (msgToJson m : IO Json))
-  if let some em := emitErrMsg then
-    diagJsons := diagJsons.push (mkFileErrorDiagJson req.fileName s!"failed to write exploration .olean: {em}")
   return {
     reqId := req.reqId
     ok := !cancelled && !hasErrors && !exceededLimit && emitErrMsg.isNone

@@ -258,6 +258,9 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		"def S1.a (s : S1) : Nat := s.v\ndef S2.a (s : S2) : Bool := s.v\n" +
 		"def Nat.b (n : Nat) : Nat := n\n" +
 		"def A.x : S1 := ⟨0⟩\ndef B.x : S2 := ⟨true⟩\nopen A B\n"
+	const overloadedGenericChain = "structure Box (α : Type) where\n  val : α\n" +
+		"def Nat.pick (n : Nat) : Nat := n\n" +
+		"def A.x : Box Nat := ⟨0⟩\ndef B.x : Box Bool := ⟨true⟩\nopen A B\n"
 	const outParamRecv = hierarchy +
 		"class HasVal (β : outParam Type) where\n  val : β\n" +
 		"instance : HasVal Child where\n  val := { x := 1 }\n" +
@@ -290,6 +293,10 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 			"theorem useDot : True := by\n  have : x.a.b = 0 := rfl\n  trivial\n"},
 		{"overloaded_chained_pipe_dot_shadow", overloadedChain, overloadedChain + "def Bool.b (b : Bool) : Nat := 0\n",
 			"theorem useDot : True := by\n  have : (x |>.a |>.b) = 0 := rfl\n  trivial\n"},
+		{"overloaded_generic_chained_dot_shadow", overloadedGenericChain, overloadedGenericChain + "def Bool.pick (b : Bool) : Nat := 0\n",
+			"theorem useDot : True := by\n  have : x.val.pick = 0 := rfl\n  trivial\n"},
+		{"overloaded_generic_chained_pipe_dot_shadow", overloadedGenericChain, overloadedGenericChain + "def Bool.pick (b : Bool) : Nat := 0\n",
+			"theorem useDot : True := by\n  have : (x |>.val |>.pick) = 0 := rfl\n  trivial\n"},
 		{"outparam_instance_receiver_dot_shadow", outParamRecv, outParamRecv + "def Mid.plusOne (b : Mid) := b.x + 2\n",
 			"theorem useDot : getVal.x + 1 > getVal.x := by\n  change getVal.plusOne > getVal.x\n  exact Nat.lt_succ_self getVal.x\n"},
 	} {
