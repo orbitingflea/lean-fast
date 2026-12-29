@@ -292,16 +292,13 @@ def collectElabDeps (state : InfoState) : IO ElabDeps := do
           | none => false
         let (expr, ety?) ←
           if t.expr.hasExprMVar || etyHasMVar then
-            try
-              ctx.runMetaM t.lctx do
-                let e ← if t.expr.hasExprMVar then instantiateMVars t.expr else pure t.expr
-                let et ← match t.expectedType? with
-                  | some ety =>
-                    if ety.hasExprMVar then some <$> instantiateMVars ety else pure (some ety)
-                  | none => pure none
-                return (e, et)
-            catch _ =>
-              pure (t.expr, t.expectedType?)
+            ctx.runMetaM t.lctx do
+              let e ← if t.expr.hasExprMVar then instantiateMVars t.expr else pure t.expr
+              let et ← match t.expectedType? with
+                | some ety =>
+                  if ety.hasExprMVar then some <$> instantiateMVars ety else pure (some ety)
+                | none => pure none
+              return (e, et)
           else
             pure (t.expr, t.expectedType?)
         let (consts, visited) := collectExprConsts expr d.constants visited
