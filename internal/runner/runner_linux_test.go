@@ -1320,17 +1320,21 @@ func TestKillUncappedTreeFallbackUsesProcessHandle(t *testing.T) {
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
+		waitDone := make(chan error, 1)
+		go func() { waitDone <- cmd.Wait() }()
+		var reaped bool
 		t.Cleanup(func() {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
+			if !reaped {
+				_ = cmd.Process.Kill()
+				<-waitDone
+			}
 		})
 		if !killUncappedTree(cmd.Process) {
 			t.Fatal("expected fallback kill on live child to succeed")
 		}
-		waitDone := make(chan error, 1)
-		go func() { waitDone <- cmd.Wait() }()
 		select {
 		case err := <-waitDone:
+			reaped = true
 			if err == nil {
 				t.Fatal("expected child to exit from SIGKILL")
 			}
