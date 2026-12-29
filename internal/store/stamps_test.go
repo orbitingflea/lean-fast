@@ -617,7 +617,7 @@ func TestEnforceBudgetExternalHardlinkDoesNotOverEvict(t *testing.T) {
 	if err := s.RegisterModule(ctx, "m2", "m2", a2); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.walCheckpointTruncate(ctx); err != nil {
+	if _, err := s.walCheckpointTruncate(ctx); err != nil {
 		t.Fatal(err)
 	}
 

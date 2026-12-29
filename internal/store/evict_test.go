@@ -52,7 +52,7 @@ func TestEnforceBudgetEvictsFileStampsToMeetBudget(t *testing.T) {
 	if err := s.RegisterModule(ctx, "mod1", "ab/mod1", allocNew); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.walCheckpointTruncate(ctx); err != nil {
+	if _, err := s.walCheckpointTruncate(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -190,7 +190,7 @@ func TestEnforceBudgetInterleavedFileStampsAndModulesLRU(t *testing.T) {
 	if err := s.RegisterModule(ctx, "mod_eq", "bb/mod_eq", allocEq); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.walCheckpointTruncate(ctx); err != nil {
+	if _, err := s.walCheckpointTruncate(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -409,7 +409,7 @@ func TestEnforceBudgetBatchedMixedLRUOrderAnd24hCounters(t *testing.T) {
 			items = append(items, seededItem{kind: "proof", key: key, under24h: under})
 		}
 	}
-	if err := s.walCheckpointTruncate(ctx); err != nil {
+	if _, err := s.walCheckpointTruncate(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -527,7 +527,7 @@ func TestEnforceBudgetBatchHardlinkedInodesConverge(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := s.walCheckpointTruncate(ctx); err != nil {
+	if _, err := s.walCheckpointTruncate(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -596,7 +596,7 @@ func TestEnforceBudgetBatchOverlappingRelDirsAndRollback(t *testing.T) {
 	if err := s.RegisterModule(ctx, "pc-child", "pc/sub", pcChildAlloc); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.walCheckpointTruncate(ctx); err != nil {
+	if _, err := s.walCheckpointTruncate(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -686,7 +686,7 @@ func TestEnforceBudgetMidEvictionCancelAndRecover(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := s.walCheckpointTruncate(base); err != nil {
+	if _, err := s.walCheckpointTruncate(base); err != nil {
 		t.Fatal(err)
 	}
 	before, err := s.liveDiskBytes()
@@ -766,7 +766,7 @@ func TestEnforceBudgetFastPathSkipsWalkAndReconcilesPeriodically(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := s.walCheckpointTruncate(ctx); err != nil {
+	if _, err := s.walCheckpointTruncate(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -942,7 +942,7 @@ func TestEnforceBudgetFastPathOverCountFallsBackWithoutFalseEviction(t *testing.
 	if err := s.RegisterModule(ctx, "k2", "aa/shared", alloc); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.walCheckpointTruncate(ctx); err != nil {
+	if _, err := s.walCheckpointTruncate(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -989,7 +989,7 @@ func TestEnforceBudgetFastPathDelayedAllocUnderCountAndClockSkew(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := s.walCheckpointTruncate(ctx); err != nil {
+	if _, err := s.walCheckpointTruncate(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1030,7 +1030,7 @@ func TestEnforceBudgetZeroExactWalkIntervalAlwaysWalks(t *testing.T) {
 	if err := s.RegisterModule(ctx, "m1", "01/m1", alloc); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.walCheckpointTruncate(ctx); err != nil {
+	if _, err := s.walCheckpointTruncate(ctx); err != nil {
 		t.Fatal(err)
 	}
 	dbBytes, err := s.dbDiskBytes()

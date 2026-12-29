@@ -25,6 +25,11 @@ type EvictionReport struct {
 	VacuumPagesReclaimed int
 }
 
+// BudgetOptions configures optional EnforceBudgetWithOptions behavior.
+type BudgetOptions struct {
+	SkipModules bool
+}
+
 // CleanOptions selects which cache artifacts Clean should target.
 type CleanOptions struct {
 	RemoveProofs        bool
@@ -80,6 +85,15 @@ const (
 // and proofs. Freed SQLite pages are reclaimed in bounded
 // PRAGMA incremental_vacuum(N) batches plus PRAGMA wal_checkpoint(TRUNCATE).
 func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.Time) (EvictionReport, error) {
+	return s.EnforceBudgetWithOptions(ctx, maxDiskBytes, now, BudgetOptions{})
+}
+
+// EnforceBudgetWithOptions enforces maxDiskBytes using opts. When opts.SkipModules
+// is true, module rows and module bundle directories are left untouched while
+// proofs, file_stamps, dead worktrees, and SQLite freelist/WAL slack are still
+// reclaimed. Eviction stops early without error when PRAGMA wal_checkpoint(TRUNCATE)
+// reports a concurrent reader pinning the WAL.
+func (s *Store) EnforceBudgetWithOptions(ctx context.Context, maxDiskBytes int64, now time.Time, opts BudgetOptions) (EvictionReport, error) {
 	if err := ctx.Err(); err != nil {
 		return EvictionReport{}, err
 	}
@@ -113,8 +127,8 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 	if err != nil {
 		return report, err
 	}
-	finishUnderBudget := func() (EvictionReport, error) {
-		if recordWalk {
+	finishUnderBudget := func(busy bool) (EvictionReport, error) {
+		if recordWalk && !busy {
 			if err := s.recordExactWalk(ctx, nowUnix, true); err != nil {
 				return report, err
 			}
@@ -128,11 +142,10 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 	}
 	curBytes := dbBytes + modBytes
 	if curBytes <= maxDiskBytes {
-		return finishUnderBudget()
+		return finishUnderBudget(false)
 	}
 
-	// Reclaim any pre-existing freelist/WAL slack before evicting live entries.
-	reclaimed, err := s.reclaimFreelistAndWAL(ctx)
+	reclaimed, walBusy, err := s.reclaimFreelistAndWAL(ctx)
 	if err != nil {
 		return report, err
 	}
@@ -143,7 +156,29 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 	}
 	curBytes = dbBytes + modBytes
 	if curBytes <= maxDiskBytes {
-		return finishUnderBudget()
+		return finishUnderBudget(walBusy)
+	}
+
+	if !opts.SkipModules {
+		sweptOrphans, serr := s.sweepUnregisteredModulesLocked(ctx, now)
+		if serr != nil {
+			return report, serr
+		}
+		if sweptOrphans {
+			dbBytes, modBytes, err = s.measureLiveDiskSplit()
+			if err != nil {
+				return report, err
+			}
+			curBytes = dbBytes + modBytes
+			if curBytes <= maxDiskBytes {
+				return finishUnderBudget(walBusy)
+			}
+		}
+	}
+
+	if walBusy {
+		report.DiskBytesAfter = curBytes
+		return report, nil
 	}
 
 	var pageSize int64
@@ -154,16 +189,21 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 	var (
 		pendingDeletes int
 		modulesDirty   bool
+		reclaimFailed  bool
+		measureFailed  bool
 		modulesFreed   int64
 		lastFreelist   int64
 		estimatedBytes = curBytes
 		loopErr        error
 	)
 
-	flushAndMeasure := func() error {
-		reclaimed, rerr := s.reclaimFreelistAndWAL(ctx)
+	flushAndMeasure := func() (bool, error) {
+		reclaimed, busy, rerr := s.reclaimFreelistAndWAL(ctx)
 		if rerr != nil {
-			return rerr
+			if ctx.Err() == nil {
+				reclaimFailed = true
+			}
+			return false, rerr
 		}
 		report.VacuumPagesReclaimed += reclaimed
 		pendingDeletes = 0
@@ -172,7 +212,8 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 		if modulesDirty {
 			nextDB, nextMod, merr := s.measureLiveDiskSplit()
 			if merr != nil {
-				return merr
+				measureFailed = true
+				return false, merr
 			}
 			dbBytes = nextDB
 			modBytes = nextMod
@@ -180,13 +221,14 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 		} else {
 			nextDB, merr := s.dbDiskBytes()
 			if merr != nil {
-				return merr
+				measureFailed = true
+				return false, merr
 			}
 			dbBytes = nextDB
 		}
 		curBytes = dbBytes + modBytes
 		estimatedBytes = curBytes
-		return nil
+		return busy, nil
 	}
 
 	for curBytes > maxDiskBytes {
@@ -197,7 +239,7 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 
 		targetFree := max(min(estimatedBytes, curBytes-modulesFreed-lastFreelist)-maxDiskBytes, 1)
 		freelistStop := curBytes - modulesFreed - maxDiskBytes
-		batch, serr := s.evictCandidatesBatchTx(ctx, nowUnix, evictTxBatchLimit, fileStampEvictBatchLimit, targetFree, pageSize, freelistStop)
+		batch, serr := s.evictCandidatesBatchTx(ctx, nowUnix, evictTxBatchLimit, fileStampEvictBatchLimit, targetFree, pageSize, freelistStop, opts.SkipModules)
 		if serr != nil {
 			loopErr = serr
 			break
@@ -227,26 +269,23 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 		}
 
 		lastFreelist = s.freelistBytes(ctx, pageSize)
-		// Always checkpoint WAL in flushAndMeasure before re-measuring live disk
-		// so WAL frames from DELETE cannot mask freed disk space.
 		if estimatedBytes <= maxDiskBytes ||
 			curBytes-modulesFreed-lastFreelist <= maxDiskBytes ||
 			pendingDeletes >= evictionFlushBatchLimit {
-			if ferr := flushAndMeasure(); ferr != nil {
+			busy, ferr := flushAndMeasure()
+			if ferr != nil {
 				loopErr = ferr
+				break
+			}
+			if busy {
+				walBusy = true
 				break
 			}
 		}
 	}
 
-	if loopErr == nil && curBytes > maxDiskBytes && pendingDeletes > 0 {
-		if ferr := flushAndMeasure(); ferr != nil {
-			loopErr = ferr
-		}
-	}
-
 	recordedWalk := false
-	if loopErr == nil && recordWalk {
+	if loopErr == nil && !walBusy && recordWalk && !opts.SkipModules {
 		if rerr := s.recordExactWalk(ctx, nowUnix, pendingDeletes == 0); rerr != nil {
 			loopErr = rerr
 		} else {
@@ -254,33 +293,34 @@ func (s *Store) EnforceBudget(ctx context.Context, maxDiskBytes int64, now time.
 		}
 	}
 
-	// Reclaim any trailing deletions and truncate WAL before final measurement.
-	if pendingDeletes > 0 {
+	if pendingDeletes > 0 && !reclaimFailed {
 		reclaimCtx := ctx
 		if reclaimCtx.Err() != nil {
 			reclaimCtx = context.Background()
 		}
-		if reclaimed, rerr := s.reclaimFreelistAndWAL(reclaimCtx); rerr == nil {
+		if reclaimed, _, rerr := s.reclaimFreelistAndWAL(reclaimCtx); rerr == nil {
 			report.VacuumPagesReclaimed += reclaimed
 		} else if loopErr == nil {
 			loopErr = rerr
 		}
 	}
 
-	if modulesDirty {
-		if after, aerr := s.liveDiskBytes(); aerr == nil {
-			report.DiskBytesAfter = after
-		} else if loopErr == nil {
-			loopErr = aerr
+	if !measureFailed {
+		if modulesDirty {
+			if after, aerr := s.liveDiskBytes(); aerr == nil {
+				report.DiskBytesAfter = after
+			} else if loopErr == nil {
+				loopErr = aerr
+			}
+		} else if pendingDeletes > 0 || recordedWalk {
+			if afterDB, aerr := s.dbDiskBytes(); aerr == nil {
+				report.DiskBytesAfter = afterDB + modBytes
+			} else if loopErr == nil {
+				loopErr = aerr
+			}
+		} else {
+			report.DiskBytesAfter = curBytes
 		}
-	} else if pendingDeletes > 0 || recordedWalk {
-		if afterDB, aerr := s.dbDiskBytes(); aerr == nil {
-			report.DiskBytesAfter = afterDB + modBytes
-		} else if loopErr == nil {
-			loopErr = aerr
-		}
-	} else {
-		report.DiskBytesAfter = curBytes
 	}
 	return report, loopErr
 }
@@ -332,7 +372,168 @@ func (s *Store) recordExactWalk(ctx context.Context, nowUnix int64, checkpoint b
 		return err
 	}
 	if checkpoint {
-		return s.walCheckpointTruncate(ctx)
+		_, err := s.walCheckpointTruncate(ctx)
+		return err
+	}
+	return nil
+}
+
+type orphanModuleCandidate struct {
+	rel string
+	abs string
+}
+
+func (s *Store) sweepUnregisteredModulesLocked(ctx context.Context, now time.Time) (bool, error) {
+	rows, err := s.readDB.QueryContext(ctx, `SELECT rel_dir FROM modules`)
+	if err != nil {
+		return false, err
+	}
+	registered := make(map[string]struct{})
+	ancestors := make(map[string]struct{})
+	for rows.Next() {
+		var rel string
+		if err := rows.Scan(&rel); err != nil {
+			_ = rows.Close()
+			return false, err
+		}
+		registered[rel] = struct{}{}
+		for off := 0; off < len(rel); {
+			idx := strings.IndexByte(rel[off:], '/')
+			if idx < 0 {
+				break
+			}
+			pos := off + idx
+			ancestors[rel[:pos]] = struct{}{}
+			off = pos + 1
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, err
+	}
+	if err := rows.Close(); err != nil {
+		return false, err
+	}
+
+	var candidates []orphanModuleCandidate
+	if err := s.collectUnregisteredModuleOrphans(ctx, s.modulesDir, "", 0, registered, ancestors, now, &candidates); err != nil {
+		return false, err
+	}
+	if len(candidates) == 0 {
+		return false, nil
+	}
+
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	type stagedOrphan struct {
+		orig  string
+		trash string
+	}
+	staged := make([]stagedOrphan, 0, len(candidates))
+	restoreStaged := func() {
+		for i := len(staged) - 1; i >= 0; i-- {
+			_ = os.Rename(staged[i].trash, staged[i].orig)
+		}
+	}
+	for _, cand := range candidates {
+		if err := ctx.Err(); err != nil {
+			restoreStaged()
+			_ = tx.Rollback()
+			return false, err
+		}
+		if err := ensureNoSymlinkUnder(s.modulesDir, cand.abs); err != nil {
+			continue
+		}
+		hasRef, cerr := hasOverlappingModuleRef(ctx, tx, cand.rel, "")
+		if cerr != nil {
+			restoreStaged()
+			_ = tx.Rollback()
+			return false, cerr
+		}
+		if hasRef {
+			continue
+		}
+		trashPath, ok, serr := s.stageModuleForDeletion(cand.abs)
+		if serr != nil {
+			restoreStaged()
+			_ = tx.Rollback()
+			return false, serr
+		}
+		if ok {
+			staged = append(staged, stagedOrphan{orig: cand.abs, trash: trashPath})
+		}
+	}
+	_ = tx.Rollback()
+
+	for _, st := range staged {
+		if rerr := os.RemoveAll(st.trash); rerr != nil {
+			return len(staged) > 0, rerr
+		}
+		pruneEmptyParents(filepath.Dir(st.orig), s.modulesDir)
+	}
+	return len(staged) > 0, nil
+}
+
+func (s *Store) collectUnregisteredModuleOrphans(
+	ctx context.Context,
+	dir, relPrefix string,
+	depth int,
+	registered, ancestors map[string]struct{},
+	now time.Time,
+	out *[]orphanModuleCandidate,
+) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	for _, de := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		name := de.Name()
+		if depth == 0 && isOrphanTempName(name) {
+			continue
+		}
+		if de.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		rel := name
+		if relPrefix != "" {
+			rel = relPrefix + "/" + name
+		}
+		abs := filepath.Join(dir, name)
+		if _, ok := registered[rel]; ok {
+			continue
+		}
+		if _, ok := ancestors[rel]; ok {
+			if de.IsDir() {
+				if err := s.collectUnregisteredModuleOrphans(ctx, abs, rel, depth+1, registered, ancestors, now, out); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if depth == 0 && de.IsDir() && isHexShardDir(name) {
+			if err := s.collectUnregisteredModuleOrphans(ctx, abs, rel, depth+1, registered, ancestors, now, out); err != nil {
+				return err
+			}
+			continue
+		}
+		if s.orphanTempGrace > 0 {
+			newest, exists, merr := pathMaxModTime(abs)
+			if merr != nil {
+				return merr
+			}
+			if !exists || now.Sub(newest) < s.orphanTempGrace {
+				continue
+			}
+		}
+		*out = append(*out, orphanModuleCandidate{rel: rel, abs: abs})
 	}
 	return nil
 }
@@ -396,7 +597,7 @@ type evictedBatch struct {
 // evictOldestCandidateTx selects and evicts the single globally oldest LRU
 // module or proof candidate inside an IMMEDIATE transaction.
 func (s *Store) evictOldestCandidateTx(ctx context.Context, nowUnix int64) (evictedStep, bool, error) {
-	batch, err := s.evictCandidatesBatchTx(ctx, nowUnix, 1, 0, 1, 0, 0)
+	batch, err := s.evictCandidatesBatchTx(ctx, nowUnix, 1, 0, 1, 0, 0, false)
 	if err != nil || batch.evictedCount == 0 {
 		return evictedStep{}, false, err
 	}
@@ -413,14 +614,7 @@ func (s *Store) evictOldestCandidateTx(ctx context.Context, nowUnix int64) (evic
 	return step, true, nil
 }
 
-// evictCandidatesBatchTx selects up to limit globally oldest LRU module/proof
-// candidates (interleaving up to stampLimit older file_stamps rows when
-// stampLimit > 0), checks overlapping module refs sequentially against the live
-// transaction state, stages unshared module directories to tmp.del.*, deletes
-// rows, and updates eviction_counters once inside a single IMMEDIATE
-// transaction. On any error or rollback, every staged rename in the batch is
-// restored in reverse.
-func (s *Store) evictCandidatesBatchTx(ctx context.Context, nowUnix int64, limit, stampLimit int, targetFreeBytes, pageSize, freelistStopBytes int64) (evictedBatch, error) {
+func (s *Store) evictCandidatesBatchTx(ctx context.Context, nowUnix int64, limit, stampLimit int, targetFreeBytes, pageSize, freelistStopBytes int64, skipModules bool) (evictedBatch, error) {
 	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
 		return evictedBatch{}, err
@@ -449,7 +643,11 @@ func (s *Store) evictCandidatesBatchTx(ctx context.Context, nowUnix int64, limit
 		return evictedBatch{}, err
 	}
 
-	rows, err := tx.QueryContext(ctx, oldestCandidatesQuery, limit)
+	candQuery := oldestCandidatesQuery
+	if skipModules {
+		candQuery = oldestProofCandidatesQuery
+	}
+	rows, err := tx.QueryContext(ctx, candQuery, limit)
 	if err != nil {
 		return evictedBatch{}, err
 	}
@@ -475,6 +673,10 @@ func (s *Store) evictCandidatesBatchTx(ctx context.Context, nowUnix int64, limit
 		if !hasStamp {
 			return evictedBatch{}, nil
 		}
+		var flBefore int64
+		if pageSize > 0 {
+			flBefore = txFreelistBytes(ctx, tx, pageSize)
+		}
 		res, derr := tx.ExecContext(ctx, pruneFileStampsQuery, int64(math.MaxInt64), stampLimit)
 		if derr != nil {
 			return evictedBatch{}, derr
@@ -483,10 +685,16 @@ func (s *Store) evictCandidatesBatchTx(ctx context.Context, nowUnix int64, limit
 		if rerr != nil {
 			return evictedBatch{}, rerr
 		}
+		var estFreed int64
+		if pageSize > 0 {
+			if freed := txFreelistBytes(ctx, tx, pageSize) - flBefore; freed > 0 {
+				estFreed = freed
+			}
+		}
 		if err := tx.Commit(); err != nil {
 			return evictedBatch{}, err
 		}
-		return evictedBatch{evictedStamps: int(n)}, nil
+		return evictedBatch{evictedStamps: int(n), estimatedFreed: estFreed}, nil
 	}
 
 	var (
@@ -514,6 +722,10 @@ func (s *Store) evictCandidatesBatchTx(ctx context.Context, nowUnix int64, limit
 			if stampRemaining <= 0 {
 				break
 			}
+			var flBefore int64
+			if pageSize > 0 {
+				flBefore = txFreelistBytes(ctx, tx, pageSize)
+			}
 			res, derr := tx.ExecContext(ctx, pruneFileStampsQuery, cand.lastUsedUnix, stampRemaining)
 			if derr != nil {
 				restoreStaged()
@@ -525,6 +737,12 @@ func (s *Store) evictCandidatesBatchTx(ctx context.Context, nowUnix int64, limit
 				return evictedBatch{}, rerr
 			}
 			batch.evictedStamps += int(n)
+			if pageSize > 0 {
+				flBytes = txFreelistBytes(ctx, tx, pageSize)
+				if freed := flBytes - flBefore; freed > 0 {
+					batch.estimatedFreed += freed
+				}
+			}
 			if int(n) >= stampRemaining {
 				break
 			}
@@ -532,11 +750,9 @@ func (s *Store) evictCandidatesBatchTx(ctx context.Context, nowUnix int64, limit
 				restoreStaged()
 				return evictedBatch{}, rerr
 			}
-			if pageSize > 0 && freelistStopBytes > 0 {
-				flBytes = txFreelistBytes(ctx, tx, pageSize)
-				if flBytes+batch.modulesFreed >= freelistStopBytes {
-					break
-				}
+			if batch.estimatedFreed >= targetFreeBytes ||
+				(pageSize > 0 && freelistStopBytes > 0 && flBytes+batch.modulesFreed >= freelistStopBytes) {
+				break
 			}
 		}
 
@@ -679,9 +895,14 @@ LIMIT 1
 
 var oldestCandidatesQuery = strings.ReplaceAll(oldestCandidateQuery, "LIMIT 1", "LIMIT ?1")
 
-// reclaimFreelistAndWAL runs bounded PRAGMA incremental_vacuum(N) batches until
-// all reclaimable freelist pages are released, then checkpoints and truncates WAL.
-func (s *Store) reclaimFreelistAndWAL(ctx context.Context) (int, error) {
+const oldestProofCandidatesQuery = `
+SELECT 'proof' AS kind, key, '' AS rel_dir, size_bytes AS byte_size, last_used_unix, created_unix
+FROM proofs
+ORDER BY last_used_unix ASC, created_unix ASC, key ASC
+LIMIT ?1
+`
+
+func (s *Store) reclaimFreelistAndWAL(ctx context.Context) (int, bool, error) {
 	batch := s.incVacuumBatchPages
 	if batch <= 0 {
 		batch = defaultIncrementalVacuumPages
@@ -692,31 +913,28 @@ func (s *Store) reclaimFreelistAndWAL(ctx context.Context) (int, error) {
 
 	var freelist int
 	if err := s.writeDB.QueryRowContext(ctx, `PRAGMA freelist_count;`).Scan(&freelist); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	for freelist > 0 {
 		if err := ctx.Err(); err != nil {
-			return totalReclaimed, err
+			return totalReclaimed, false, err
 		}
 		if _, err := s.writeDB.ExecContext(ctx, stmt); err != nil {
-			return totalReclaimed, err
+			return totalReclaimed, false, err
 		}
 		var after int
 		if err := s.writeDB.QueryRowContext(ctx, `PRAGMA freelist_count;`).Scan(&after); err != nil {
-			return totalReclaimed, err
+			return totalReclaimed, false, err
 		}
 		if after >= freelist {
-			// Guard against pinned or non-shrinking free pages avoiding an infinite loop.
 			break
 		}
 		totalReclaimed += freelist - after
 		freelist = after
 	}
 
-	if err := s.walCheckpointTruncate(ctx); err != nil {
-		return totalReclaimed, err
-	}
-	return totalReclaimed, nil
+	walBusy, err := s.walCheckpointTruncate(ctx)
+	return totalReclaimed, walBusy, err
 }
 
 func (s *Store) freelistBytes(ctx context.Context, pageSize int64) int64 {
@@ -727,9 +945,12 @@ func (s *Store) freelistBytes(ctx context.Context, pageSize int64) int64 {
 	return freelist * pageSize
 }
 
-func (s *Store) walCheckpointTruncate(ctx context.Context) error {
+func (s *Store) walCheckpointTruncate(ctx context.Context) (bool, error) {
 	var busy, logFrames, checkpointed int
-	return s.writeDB.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE);`).Scan(&busy, &logFrames, &checkpointed)
+	if err := s.writeDB.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE);`).Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return false, err
+	}
+	return busy != 0, nil
 }
 
 // Clean reclaims requested parts of the cache store and optionally compacts
@@ -792,7 +1013,7 @@ func (s *Store) Clean(ctx context.Context, opts CleanOptions) (CleanReport, erro
 			report.ProofsRemoved = int(n)
 		}
 		if !opts.Compact {
-			if _, err := s.reclaimFreelistAndWAL(ctx); err != nil {
+			if _, _, err := s.reclaimFreelistAndWAL(ctx); err != nil {
 				return report, err
 			}
 		}
@@ -805,7 +1026,7 @@ func (s *Store) Clean(ctx context.Context, opts CleanOptions) (CleanReport, erro
 		if _, err := s.writeDB.ExecContext(ctx, `VACUUM;`); err != nil {
 			return report, err
 		}
-		if err := s.walCheckpointTruncate(ctx); err != nil {
+		if _, err := s.walCheckpointTruncate(ctx); err != nil {
 			return report, err
 		}
 		_ = tightenFileMode0600(s.dbPath)
@@ -813,7 +1034,7 @@ func (s *Store) Clean(ctx context.Context, opts CleanOptions) (CleanReport, erro
 		_ = tightenFileMode0600(s.dbPath + "-shm")
 		report.Compacted = true
 	} else if report.ModulesRemoved > 0 || report.DeadWorktrees > 0 {
-		if _, err := s.reclaimFreelistAndWAL(ctx); err != nil {
+		if _, _, err := s.reclaimFreelistAndWAL(ctx); err != nil {
 			return report, err
 		}
 	}

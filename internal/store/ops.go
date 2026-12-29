@@ -132,11 +132,12 @@ func (s *Store) RegisterModule(ctx context.Context, key, relDir string, allocByt
 	if err := s.rlockWrite(); err != nil {
 		return err
 	}
-	if _, err := s.resolveModulePath(relDir); err != nil {
+	target, err := s.resolveModulePath(relDir)
+	if err != nil {
 		s.opMu.RUnlock()
 		return err
 	}
-	needsReplace, err := s.upsertModuleFast(ctx, key, relDir, allocBytes)
+	needsReplace, err := s.upsertModuleFast(ctx, key, relDir, target, allocBytes)
 	s.opMu.RUnlock()
 	if err != nil || !needsReplace {
 		return err
@@ -149,7 +150,8 @@ func (s *Store) RegisterModule(ctx context.Context, key, relDir string, allocByt
 	}
 	defer s.opMu.Unlock()
 
-	if _, err := s.resolveModulePath(relDir); err != nil {
+	target, err = s.resolveModulePath(relDir)
+	if err != nil {
 		return err
 	}
 	tx, err := s.writeDB.BeginTx(ctx, nil)
@@ -157,6 +159,10 @@ func (s *Store) RegisterModule(ctx context.Context, key, relDir string, allocByt
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if err := ensureModuleDirExists(target, relDir); err != nil {
+		return err
+	}
 
 	var prevRel string
 	var hasPrev bool
@@ -218,12 +224,16 @@ func (s *Store) RegisterModule(ctx context.Context, key, relDir string, allocByt
 	return nil
 }
 
-func (s *Store) upsertModuleFast(ctx context.Context, key, relSlash string, allocBytes int64) (needsReplace bool, err error) {
+func (s *Store) upsertModuleFast(ctx context.Context, key, relSlash, target string, allocBytes int64) (needsReplace bool, err error) {
 	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if err := ensureModuleDirExists(target, relSlash); err != nil {
+		return false, err
+	}
 
 	var prevRel string
 	if qerr := tx.QueryRowContext(ctx, `SELECT rel_dir FROM modules WHERE key = ?`, key).Scan(&prevRel); qerr == nil {
@@ -246,6 +256,20 @@ func (s *Store) upsertModuleFast(ctx context.Context, key, relSlash string, allo
 		return false, err
 	}
 	return false, tx.Commit()
+}
+
+func ensureModuleDirExists(target, relDir string) error {
+	info, err := os.Lstat(target)
+	if err != nil {
+		return fmt.Errorf("store: stat module dir %q: %w", relDir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: symlink component %q inside cache root", ErrPathEscape, target)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%w: module path %q is not a directory", ErrInvalidPath, relDir)
+	}
+	return nil
 }
 
 func relDirsOverlap(a, b string) bool {

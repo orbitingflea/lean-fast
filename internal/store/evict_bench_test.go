@@ -76,7 +76,7 @@ func seedBenchModules(b *testing.B, s *Store, count int, baseUnix int64) (baseMo
 	if err := tx.Commit(); err != nil {
 		b.Fatal(err)
 	}
-	if err := s.walCheckpointTruncate(ctx); err != nil {
+	if _, err := s.walCheckpointTruncate(ctx); err != nil {
 		b.Fatal(err)
 	}
 
@@ -170,7 +170,7 @@ func BenchmarkEnforceBudget(b *testing.B) {
 					`, key, rel, extraAlloc, oldTS, oldTS); err != nil {
 						b.Fatal(err)
 					}
-					if err := s.walCheckpointTruncate(ctx); err != nil {
+					if _, err := s.walCheckpointTruncate(ctx); err != nil {
 						b.Fatal(err)
 					}
 					curDB, err := s.dbDiskBytes()

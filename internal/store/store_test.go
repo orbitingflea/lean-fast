@@ -1070,7 +1070,7 @@ func TestEnforceBudgetCrossTypeLRUAndUnder24hCounters(t *testing.T) {
 	}
 
 	// Checkpoint so DB size starts clean and predictable (~3*128KiB DB + 3*128KiB modules = ~768KiB).
-	if err := s.walCheckpointTruncate(ctx); err != nil {
+	if _, err := s.walCheckpointTruncate(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1227,7 +1227,7 @@ func TestEnforceBudgetShrinksSQLiteAndTruncatesWAL(t *testing.T) {
 			t.Fatalf("PutProof %d: %v", i, err)
 		}
 	}
-	if err := s.walCheckpointTruncate(ctx); err != nil {
+	if _, err := s.walCheckpointTruncate(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1324,7 +1324,7 @@ func TestCleanCompactAndDryRun(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := s.walCheckpointTruncate(ctx); err != nil {
+	if _, err := s.walCheckpointTruncate(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1514,7 +1514,7 @@ func TestEnforceBudgetReclaimsFreelistBeforeEvicting(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := s.walCheckpointTruncate(ctx); err != nil {
+	if _, err := s.walCheckpointTruncate(ctx); err != nil {
 		t.Fatal(err)
 	}
 	// Budget fits the 2 live proofs + overhead (~220 KiB), smaller than current
@@ -1560,7 +1560,7 @@ func TestEnforceBudgetDeterministicTieBreak(t *testing.T) {
 	if err := s.PutProof(ctx, "k-b", makeBlob(99, 64*1024)); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.walCheckpointTruncate(ctx); err != nil {
+	if _, err := s.walCheckpointTruncate(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1683,7 +1683,7 @@ func TestEnforceBudgetTinyModulesDoNotOverEvictFromWALGrowth(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := s.walCheckpointTruncate(ctx); err != nil {
+	if _, err := s.walCheckpointTruncate(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1940,6 +1940,14 @@ func TestConcurrentSingleStoreAndMultiHandleNoBusy(t *testing.T) {
 
 	const workers = 12
 	const opsPerWorker = 40
+	for id := 0; id < 3; id++ {
+		for i := 0; i < 5; i++ {
+			mk := fmt.Sprintf("m-%d-%d", id, i)
+			if err := os.MkdirAll(filepath.Join(s.ModulesDir(), mk), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	errCh := make(chan error, workers*opsPerWorker)
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
@@ -2074,7 +2082,7 @@ func TestOfflineReadOnlySnapshotAndDryRun(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := s.walCheckpointTruncate(ctx); err != nil {
+		if _, err := s.walCheckpointTruncate(ctx); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.Close(); err != nil {
@@ -2313,6 +2321,9 @@ func TestHasOverlappingModuleRefUsesIndexAndSemantics(t *testing.T) {
 		{"k-tree-leaf", "tree/a/b/c"},
 	}
 	for _, row := range seed {
+		if err := os.MkdirAll(filepath.Join(s.ModulesDir(), filepath.FromSlash(row[1])), 0o700); err != nil {
+			t.Fatal(err)
+		}
 		if err := s.RegisterModule(ctx, row[0], row[1], 1024); err != nil {
 			t.Fatalf("RegisterModule(%q, %q): %v", row[0], row[1], err)
 		}
@@ -2365,6 +2376,9 @@ func TestOpenAddsModulesRelDirIndexToExistingV1DB(t *testing.T) {
 
 	s, err := Open(dir, WithNow(clk.Now))
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(s.ModulesDir(), "ab", "mod1"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.RegisterModule(ctx, "k1", "ab/mod1", 4096); err != nil {

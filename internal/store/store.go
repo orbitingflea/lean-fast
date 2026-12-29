@@ -227,6 +227,7 @@ type Store struct {
 	dbPath              string
 	modulesDir          string
 	worktreesDir        string
+	roTempDir           string
 	nowFn               func() time.Time
 	touchInterval       time.Duration
 	orphanTempGrace     time.Duration
@@ -669,206 +670,9 @@ func buildDSN(dbPath string, readOnly, forInit bool) string {
 	return u.String()
 }
 
-// OpenReadOnly opens an existing <cacheDir>/cache.sqlite using a strictly
-// read-only SQLite connection (mode=ro, _query_only=ON). It creates zero files
-// or directories, skips chmod/migrations, and uses immutable=1 when no live WAL
-// or SHM sidecar is present so read-only cache roots (0o555/0o444) work without
-// leaving -wal/-shm sidecars. Returns os.ErrNotExist when cacheDir or
-// cache.sqlite is absent.
-//
-// Read methods (Stats, GetProof, HasModule, GetModule, LoadFileStamps,
-// SweepDeadWorktrees(dryRun=true), and Clean(DryRun=true)) work normally without
-// updating last_used_unix; mutating methods return ErrReadOnly.
-func OpenReadOnly(ctx context.Context, cacheDir string, opts ...Option) (*Store, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(cacheDir) == "" || strings.ContainsRune(cacheDir, 0) {
-		return nil, fmt.Errorf("%w: cacheDir must be non-empty", ErrInvalidPath)
-	}
-	absCache, err := filepath.Abs(cacheDir)
-	if err != nil {
-		return nil, fmt.Errorf("store: resolve cache dir: %w", err)
-	}
-	absCache = filepath.Clean(absCache)
-
-	rootInfo, lerr := os.Stat(absCache)
-	if lerr != nil {
-		if errors.Is(lerr, os.ErrNotExist) {
-			return nil, lerr
-		}
-		return nil, fmt.Errorf("store: stat cache dir: %w", lerr)
-	}
-	if !rootInfo.IsDir() {
-		return nil, fmt.Errorf("%w: %q is not a directory", ErrInvalidPath, absCache)
-	}
-
-	dbPath := filepath.Join(absCache, DBFileName)
-	dbInfo, err := os.Lstat(dbPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-		return nil, fmt.Errorf("store: stat db: %w", err)
-	}
-	if dbInfo.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%w: database path %q is a symlink", ErrPathEscape, dbPath)
-	}
-	if dbInfo.IsDir() {
-		return nil, fmt.Errorf("%w: database path %q is a directory", ErrInvalidPath, dbPath)
-	}
-	for _, sidecar := range []string{dbPath + "-wal", dbPath + "-shm"} {
-		si, serr := os.Lstat(sidecar)
-		if serr != nil {
-			if errors.Is(serr, os.ErrNotExist) {
-				continue
-			}
-			return nil, fmt.Errorf("store: stat sidecar: %w", serr)
-		}
-		if si.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("%w: sidecar path %q is a symlink", ErrPathEscape, sidecar)
-		}
-		if si.IsDir() {
-			return nil, fmt.Errorf("%w: sidecar path %q is a directory", ErrInvalidPath, sidecar)
-		}
-	}
-
-	readDB, version, err := openReadOnlySQLite(ctx, dbPath)
-	if err != nil {
-		return nil, err
-	}
-	if version < 1 || version > SchemaVersion {
-		_ = readDB.Close()
-		return nil, fmt.Errorf("%w: found v%d, supported v%d", ErrUnsupportedSchema, version, SchemaVersion)
-	}
-
-	cfg := resolveOpenConfig(opts)
-	return &Store{
-		cacheDir:            absCache,
-		dbPath:              dbPath,
-		modulesDir:          filepath.Join(absCache, ModulesDirName),
-		worktreesDir:        filepath.Join(absCache, WorktreesDirName),
-		nowFn:               cfg.nowFn,
-		touchInterval:       cfg.touchInterval,
-		orphanTempGrace:     cfg.orphanTempGrace,
-		exactWalkInterval:   cfg.exactWalkInterval,
-		incVacuumBatchPages: cfg.incVacuumBatchPages,
-		readDB:              readDB,
-	}, nil
-}
-
-// StatsOffline returns a read-only StoreStats snapshot for an existing
-// <cacheDir>/cache.sqlite without creating directories, changing permissions,
-// opening a writer connection, or modifying database files on disk.
-// Returns os.ErrNotExist when cache.sqlite is absent.
-func StatsOffline(ctx context.Context, cacheDir string) (StoreStats, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	s, err := OpenReadOnly(ctx, cacheDir)
-	if err != nil {
-		return StoreStats{}, err
-	}
-	defer func() { _ = s.Close() }()
-	return s.Stats(ctx)
-}
-
-// StatusStatsOffline returns the read-only StatusStats snapshot for an existing
-// <cacheDir>/cache.sqlite without scanning file_stamps rows. It retains the
-// worktrees directory check, file_stamps table validation, and schema/PRAGMA
-// checks so unreadable directories and incomplete databases fail identically to
-// StatsOffline. Returns os.ErrNotExist when cache.sqlite is absent.
-func StatusStatsOffline(ctx context.Context, cacheDir string) (StatusStats, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	s, err := OpenReadOnly(ctx, cacheDir)
-	if err != nil {
-		return StatusStats{}, err
-	}
-	defer func() { _ = s.Close() }()
-	return s.statusStats(ctx)
-}
-
-// DryRunCleanOffline previews Clean with DryRun forced on against an existing
-// <cacheDir>/cache.sqlite using a strictly read-only SQLite connection (no
-// directory creation, no chmod, no writer pool, no migration).
-// Returns os.ErrNotExist when cache.sqlite is absent.
-func DryRunCleanOffline(ctx context.Context, cacheDir string, opts CleanOptions) (CleanReport, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	s, err := OpenReadOnly(ctx, cacheDir)
-	if err != nil {
-		return CleanReport{}, err
-	}
-	defer func() { _ = s.Close() }()
-	opts.DryRun = true
-	return s.Clean(ctx, opts)
-}
-
-func openReadOnlySQLite(ctx context.Context, dbPath string) (*sql.DB, int, error) {
-	openWith := func(immutable bool) (*sql.DB, int, error) {
-		slash := filepath.ToSlash(dbPath)
-		if !strings.HasPrefix(slash, "/") {
-			slash = "/" + slash
-		}
-		q := url.Values{}
-		q.Set("mode", "ro")
-		q.Set("_query_only", "ON")
-		q.Set("_busy_timeout", fmt.Sprintf("%d", defaultBusyTimeoutMs))
-		if immutable {
-			q.Set("immutable", "1")
-		}
-		u := url.URL{Scheme: "file", Path: slash, RawQuery: q.Encode()}
-		db, err := sql.Open("sqlite", u.String())
-		if err != nil {
-			return nil, 0, err
-		}
-		db.SetMaxOpenConns(1)
-		db.SetMaxIdleConns(1)
-		var version int
-		if qErr := db.QueryRowContext(ctx, `SELECT version FROM schema_meta WHERE id = 1`).Scan(&version); qErr != nil {
-			_ = db.Close()
-			return nil, 0, qErr
-		}
-		return db, version, nil
-	}
-
-	// When cache.sqlite has no non-empty -wal sidecar and no live -shm index,
-	// open immutable=1 directly so reading never creates -wal/-shm sidecars or
-	// fails on read-only (0o555/0o444) cache directories. When a live/uncheckpointed
-	// WAL is present, open normal mode=ro so pending WAL frames are included.
-	hasPendingWAL := false
-	if wi, werr := os.Lstat(dbPath + "-wal"); werr == nil && wi.Size() > 0 {
-		hasPendingWAL = true
-	}
-	hasSHM := false
-	if _, serr := os.Lstat(dbPath + "-shm"); serr == nil {
-		hasSHM = true
-	}
-	if !hasPendingWAL && !hasSHM {
-		if idb, ver, iErr := openWith(true); iErr == nil {
-			return idb, ver, nil
-		}
-	}
-	db, ver, err := openWith(false)
-	if err == nil {
-		return db, ver, nil
-	}
-	if !hasPendingWAL {
-		if idb, iver, iErr := openWith(true); iErr == nil {
-			return idb, iver, nil
-		}
-	}
-	return nil, 0, fmt.Errorf("store: open read-only db: %w", err)
-}
-
-// Close closes the underlying SQLite reader and writer connections.
-// Calling Close multiple times is safe and idempotent.
+// Close closes the underlying SQLite reader and writer connections and removes
+// any private read-only snapshot directory. Calling Close multiple times is safe
+// and idempotent.
 func (s *Store) Close() error {
 	if s == nil {
 		return nil
@@ -880,17 +684,23 @@ func (s *Store) Close() error {
 	}
 	s.closed = true
 
-	var readErr, writeErr error
+	var readErr, writeErr, tempErr error
 	if s.readDB != nil {
 		readErr = s.readDB.Close()
 	}
 	if s.writeDB != nil {
 		writeErr = s.writeDB.Close()
 	}
+	if s.roTempDir != "" {
+		tempErr = os.RemoveAll(s.roTempDir)
+	}
 	if writeErr != nil {
 		return writeErr
 	}
-	return readErr
+	if readErr != nil {
+		return readErr
+	}
+	return tempErr
 }
 
 // CacheDir returns the absolute path to the store's cache directory.
