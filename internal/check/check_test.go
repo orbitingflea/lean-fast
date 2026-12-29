@@ -4177,3 +4177,145 @@ func BenchmarkCheckLazyReverseDeps(b *testing.B) {
 		}
 	})
 }
+
+func TestLeanStampVersionInvalidatesStalePrintAxiomsStamp(t *testing.T) {
+	ctx := context.Background()
+	projDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{
+		"Demo/A.lean": "theorem a : True := True.intro\n",
+		"Demo/B.lean": "import Demo.A\n#printaxioms a\n",
+		"Demo/C.lean": "import Demo.A\n#print a\n",
+	})
+	bPath := filepath.Join(projDir, "Demo", "B.lean")
+	bSrc, err := os.ReadFile(bPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(bPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(bSrc)
+	canonB, err := filepath.EvalSymlinks(bPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Seed a stale v5 stamp that erroneously recorded inspects_axioms=false for `#printaxioms a`.
+	staleV5 := `{"v":5,"imports":[{"module":"Demo.A"}]}`
+	if _, ok := decodeLeanStampJSON(staleV5); ok {
+		t.Fatal("stale v5 lean stamp must be rejected under current leanStampVersion")
+	}
+	if err := st.UpsertFileStamps(ctx, []store.FileStamp{{
+		Path:        filepath.Clean(canonB),
+		SizeBytes:   fi.Size(),
+		MtimeNS:     fi.ModTime().UnixNano(),
+		Ino:         fsutil.StatInode(fi).Ino,
+		SHA256:      sum[:],
+		ImportsJSON: staleV5,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// PlanCheck + buildWorkspaceReverseDepsCached must invalidate v5 and refresh Demo.B (InspectsAxioms)
+	// and Demo.C (InspectsAxioms + PrintsProofs).
+	plan, err := workspace.PlanCheck(ctx, cacheDir, workspace.CheckPlanInput{
+		WorktreeDir: projDir,
+		Targets:     []string{filepath.Join(projDir, "Demo", "A.lean")},
+		ClientEnv:   buildClientEnv(baseEnv, nil),
+	})
+	if err != nil {
+		t.Fatalf("PlanCheck: %v", err)
+	}
+	var m stampMetrics
+	rd, err := buildWorkspaceReverseDepsCached(ctx, st, plan.Layout, &m)
+	if err != nil {
+		t.Fatalf("buildWorkspaceReverseDepsCached: %v", err)
+	}
+	if !rd.InspectsAxioms["Demo.B"] || !rd.InspectsAxioms["Demo.C"] || !rd.PrintsProofs["Demo.C"] {
+		t.Fatalf("expected Demo.B InspectsAxioms=true and Demo.C InspectsAxioms/PrintsProofs=true, got inspects=%v prints=%v", rd.InspectsAxioms, rd.PrintsProofs)
+	}
+	if m.leanMisses == 0 || m.writes == 0 {
+		t.Fatalf("expected stale v5 stamp to miss and rewrite, got %+v", m)
+	}
+	// Second scan must hit the refreshed v6 stamps and preserve both flags.
+	var m2 stampMetrics
+	rd2, err := buildWorkspaceReverseDepsCached(ctx, st, plan.Layout, &m2)
+	if err != nil {
+		t.Fatalf("second buildWorkspaceReverseDepsCached: %v", err)
+	}
+	if !rd2.InspectsAxioms["Demo.B"] || !rd2.InspectsAxioms["Demo.C"] || !rd2.PrintsProofs["Demo.C"] || m2.leanMisses != 0 || m2.leanHits < 3 {
+		t.Fatalf("expected refreshed v6 stamp hit preserving flags, got inspects=%v prints=%v metrics=%+v", rd2.InspectsAxioms, rd2.PrintsProofs, m2)
+	}
+}
+
+func TestProofOnlyEditRipplesToTransitivePrintsProofsConsumer(t *testing.T) {
+	projDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{
+		"Demo/A.lean":       "theorem foo : 1 = 1 := rfl\n",
+		"Demo/Mid.lean":     "import Demo.A\ndef mid := 1\n",
+		"Demo/Printer.lean": "import Demo.Mid\n#guard_msgs in #print foo\n",
+		"Demo/Plain.lean":   "import Demo.Mid\ndef plain := mid\n",
+	})
+	cfg := abstract.Config{
+		ProjectDir: abstract.DirPath(projDir),
+		CacheDir:   abstract.DirPath(cacheDir),
+	}
+	// Fake worker always returns identical OleanExportHash, PrivateExportHash,
+	// and AxiomDigest for Demo.A even after proof-only edits.
+	bin := makeFakeWorker(t, fakeWorkerSpec{
+		ExportHashByMod: map[string]string{
+			"Demo.A":       "exp-a-const",
+			"Demo.Mid":     "exp-mid-const",
+			"Demo.Printer": "exp-printer-const",
+			"Demo.Plain":   "exp-plain-const",
+		},
+		AxiomDigest: "ax-const",
+	})
+
+	// Seed full workspace baseline so Demo.A, Demo.Mid, Demo.Printer, Demo.Plain are baselined.
+	seed := Check(context.Background(), cfg,
+		abstract.CheckRequest{CheckAll: true},
+		WithBaseEnv(baseEnv), withWorkerBinary(bin),
+	)
+	if !seed.Passed || seed.Failure != nil || len(seed.Modules) != 4 {
+		t.Fatalf("seed CheckAll failed: %+v", seed)
+	}
+
+	// Unchanged Demo.A must NOT ripple to Demo.Printer or Demo.Plain.
+	unchanged := Check(context.Background(), cfg,
+		abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/A.lean"}},
+		WithBaseEnv(baseEnv), withWorkerBinary(bin),
+	)
+	if !unchanged.Passed || unchanged.Failure != nil || len(unchanged.Modules) != 1 || unchanged.Modules[0].Module != "Demo.A" {
+		t.Fatalf("expected unchanged Demo.A not to ripple, got %+v", unchanged)
+	}
+
+	// Proof-only edit to Demo.A preserves OleanExportHash/PrivateExportHash/AxiomDigest
+	// but changes SourceHash, so transitive PrintsProofs consumer Demo.Printer MUST ripple
+	// while Demo.Plain MUST NOT.
+	if err := os.WriteFile(filepath.Join(projDir, "Demo", "A.lean"), []byte("theorem foo : 1 = 1 := by decide\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rippled := Check(context.Background(), cfg,
+		abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/A.lean"}},
+		WithBaseEnv(baseEnv), withWorkerBinary(bin),
+	)
+	if !rippled.Passed || rippled.Failure != nil {
+		t.Fatalf("proof-only edit check failed: %+v", rippled)
+	}
+	gotMods := make(map[abstract.ModuleName]bool, len(rippled.Modules))
+	for _, mr := range rippled.Modules {
+		gotMods[mr.Module] = true
+	}
+	if !gotMods["Demo.A"] || !gotMods["Demo.Printer"] {
+		t.Fatalf("expected proof-only edit on Demo.A to ripple to transitive #print consumer Demo.Printer, got modules=%+v", rippled.Modules)
+	}
+	if gotMods["Demo.Plain"] {
+		t.Fatalf("expected unrelated consumer Demo.Plain not to ripple on proof-only edit, got modules=%+v", rippled.Modules)
+	}
+}

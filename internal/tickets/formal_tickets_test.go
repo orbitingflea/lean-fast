@@ -167,32 +167,34 @@ func TestFormalTicketsAdmissionAndQuotas(t *testing.T) {
 		t.Skip("flock unsupported on this OS")
 	}
 	cases := []struct {
-		name                             string
-		maxC                             int
-		maxR                             abstract.MiB
-		exec, sess, w, sw, ew, swapAfter bool
-		checks                           []abstract.MiB
+		name                                        string
+		maxC                                        int
+		maxR                                        abstract.MiB
+		exec, sess, extraSess, w, sw, ew, swapAfter bool
+		checks                                      []abstract.MiB
 	}{
-		{"empty_unbounded", 0, 0, false, false, false, false, false, false, nil},
-		{"empty_bounded", 2, 4, false, false, false, false, false, false, nil},
-		{"execwait_only", 2, 4, false, false, false, false, true, false, nil},
-		{"exec_only", 2, 4, true, false, false, false, false, false, nil},
-		{"exec_execwait_wait", 2, 4, true, false, true, false, true, false, nil},
-		{"sess_execwait", 2, 4, false, true, false, false, true, false, nil},
-		{"sess_1check", 2, 4, false, true, false, false, false, false, []abstract.MiB{2}},
-		{"sess_1check_execwait", 2, 4, false, true, false, false, true, false, []abstract.MiB{2}},
-		{"sess_partialram_wait", 2, 4, false, true, true, false, false, false, []abstract.MiB{2}},
-		{"sess_partialram_slotwait", 2, 4, false, true, false, true, false, false, []abstract.MiB{2}},
-		{"sess_fullconc", 2, 4, false, true, false, false, false, false, []abstract.MiB{1, 1}},
-		{"sess_wait_and_execwait", 2, 4, false, true, true, false, true, true, []abstract.MiB{4}},
-		{"standalone_execwait", 1, 4, false, false, false, false, true, false, []abstract.MiB{2}},
+		{"empty_unbounded", 0, 0, false, false, false, false, false, false, false, nil},
+		{"empty_bounded", 2, 4, false, false, false, false, false, false, false, nil},
+		{"sess_only", 2, 4, false, true, false, false, false, false, false, nil},
+		{"two_sessions", 2, 4, false, true, true, false, false, false, false, nil},
+		{"execwait_only", 2, 4, false, false, false, false, false, true, false, nil},
+		{"exec_only", 2, 4, true, false, false, false, false, false, false, nil},
+		{"exec_execwait_wait", 2, 4, true, false, false, true, false, true, false, nil},
+		{"sess_execwait", 2, 4, false, true, false, false, false, true, false, nil},
+		{"sess_1check", 2, 4, false, true, false, false, false, false, false, []abstract.MiB{2}},
+		{"sess_1check_execwait", 2, 4, false, true, false, false, false, true, false, []abstract.MiB{2}},
+		{"sess_partialram_wait", 2, 4, false, true, false, true, false, false, false, []abstract.MiB{2}},
+		{"sess_partialram_slotwait", 2, 4, false, true, false, false, true, false, false, []abstract.MiB{2}},
+		{"sess_fullconc", 2, 4, false, true, false, false, false, false, false, []abstract.MiB{1, 1}},
+		{"sess_wait_and_execwait", 2, 4, false, true, false, true, false, true, true, []abstract.MiB{4}},
+		{"standalone_execwait", 1, 4, false, false, false, false, false, true, false, []abstract.MiB{2}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			dir, ctx := t.TempDir(), context.Background()
 			setLimits(t, dir, c.maxC, c.maxR)
 			var execL *Lease
-			var sess *Session
+			var sess, sess2 *Session
 			var held []*Lease
 			var stops []func()
 			var res abstract.MiB
@@ -203,6 +205,7 @@ func TestFormalTicketsAdmissionAndQuotas(t *testing.T) {
 				for _, l := range held {
 					_ = l.Release()
 				}
+				_ = sess2.Release()
 				_ = sess.Release()
 				_ = execL.Release()
 			}()
@@ -219,6 +222,11 @@ func TestFormalTicketsAdmissionAndQuotas(t *testing.T) {
 			if c.sess {
 				var f *abstract.Failure
 				sess, _, f = AcquireSession(ctx, dir, 0)
+				must(f)
+			}
+			if c.extraSess {
+				var f *abstract.Failure
+				sess2, _, f = AcquireSession(ctx, dir, 0)
 				must(f)
 			}
 			for _, m := range c.checks {
@@ -314,6 +322,24 @@ func TestFormalTicketsAdmissionAndQuotas(t *testing.T) {
 				ls, fs := sess.TryAcquireConcurrencySlot(ctx)
 				assertLease(t, "I2 TryAcquireConcurrencySlot", ls, fs, !c.exec && !(c.sw || (!c.ew && c.w)) && (c.maxC == 0 || len(held) < c.maxC), abstract.ErrQueueTimedOut, true, 0)
 				_ = ls.Release()
+
+				wantUpgrade := !c.exec && !c.extraSess && len(held) == 0 && !c.ew
+				lu, fu := sess.TryUpgradeExclusive(ctx)
+				assertLease(t, "I1 TryUpgradeExclusive", lu, fu, wantUpgrade, abstract.ErrQueueTimedOut, true, 0)
+				if wantUpgrade {
+					if snap, err := Inspect(dir); err != nil || !snap.ExclusiveActive || countPref(t, dir, "session-") != 0 {
+						_ = lu.Release()
+						t.Fatalf("I1 post-upgrade state: snap=%+v err=%v sessions=%d", snap, err, countPref(t, dir, "session-"))
+					}
+					if lu2, fu2 := sess.TryUpgradeExclusive(ctx); lu2 != nil || fu2 == nil || fu2.Kind != abstract.ErrInvalidInput {
+						_ = lu2.Release()
+						_ = lu.Release()
+						t.Fatalf("I1 repeat TryUpgradeExclusive: (%v, %+v)", lu2, fu2)
+					}
+					_ = lu.Release()
+				} else if countPref(t, dir, "session-") == 0 {
+					t.Fatalf("I1 failed TryUpgradeExclusive dropped active session")
+				}
 			}
 		})
 	}

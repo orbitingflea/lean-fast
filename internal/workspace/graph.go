@@ -388,7 +388,7 @@ func propagateAmbientTaint(nodes map[string]*PlannedModule, requireUnstubbed boo
 	}
 	reqUnstub := make(map[string]bool)
 	for _, pm := range nodes {
-		if pm.InspectsAxioms {
+		if pm.InspectsAxioms || pm.PrintsProofs {
 			for _, td := range pm.TransitiveDeps {
 				reqUnstub[td] = true
 			}

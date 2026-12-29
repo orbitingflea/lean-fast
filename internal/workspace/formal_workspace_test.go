@@ -240,10 +240,14 @@ func TestFormalWorkspaceRipple(t *testing.T) {
 			headers := formalHeaders(names, edges, 3, modules)
 			for inspect := range 4 {
 				inspectors := map[string]bool{"B": inspect&1 != 0, "C": inspect&2 != 0}
-				rev := buildTestRevDepsFromHeaders(headers, inspectors)
-				for skip := range 4 {
-					already := map[string]bool{"B": skip&1 != 0, "C": skip&2 != 0}
-					checkFormalRipple(t, rev, already)
+				for prints := range 4 {
+					printers := map[string]bool{"B": prints&1 != 0, "C": prints&2 != 0}
+					rev := buildTestRevDepsFromHeaders(headers, inspectors)
+					rev.PrintsProofs = printers
+					for skip := range 4 {
+						already := map[string]bool{"B": skip&1 != 0, "C": skip&2 != 0}
+						checkFormalRipple(t, rev, already)
+					}
 				}
 			}
 		}
@@ -252,9 +256,9 @@ func TestFormalWorkspaceRipple(t *testing.T) {
 
 func checkFormalRipple(t *testing.T, rev *WorkspaceReverseDeps, already map[string]bool) {
 	plan := &CheckPlan{Levels: [][]PlannedModule{{{Module: "A", IsTarget: true}}}}
-	wave := map[string]ResolvedModuleArtifact{"A": {OleanExportHash: "pub", PrivateExportHash: "priv", AxiomDigest: "ax"}}
-	for _, change := range []string{"none", "pub", "priv", "ax", "all", "cold", "stale", "current"} {
-		root := ModuleBaseline{OleanExportHash: "pub", PrivateExportHash: "priv", AxiomDigest: "ax"}
+	wave := map[string]ResolvedModuleArtifact{"A": {OleanExportHash: "pub", PrivateExportHash: "priv", AxiomDigest: "ax", SourceHash: "src"}}
+	for _, change := range []string{"none", "pub", "priv", "ax", "src_upgrade", "src_baselined", "all", "cold", "stale", "current"} {
+		root := ModuleBaseline{OleanExportHash: "pub", PrivateExportHash: "priv", AxiomDigest: "ax", SourceHash: "src"}
 		if change == "pub" || change == "all" || change == "current" {
 			root.OleanExportHash = "old"
 		}
@@ -264,25 +268,32 @@ func checkFormalRipple(t *testing.T, rev *WorkspaceReverseDeps, already map[stri
 		if change == "ax" || change == "all" || change == "current" {
 			root.AxiomDigest = "old"
 		}
+		if change == "src_baselined" || change == "current" {
+			root.SourceHash = "old"
+		}
+		if change == "src_upgrade" || change == "all" {
+			root.SourceHash = ""
+		}
 		prev := map[string]ModuleBaseline{}
 		if change != "cold" {
 			prev["A"] = root
 		}
-		var want []string
+		anyBaselinedProofPrinter := false
 		for _, name := range []string{"B", "C"} {
 			reachable, private := formalPaths(rev.Headers, name)
 			direct := slices.ContainsFunc(rev.Headers[name].Imports, func(imp leanlex.ImportSpec) bool { return imp.Module == "A" })
 			readsPublic := direct && !private["A"]
 			readsAxioms := reachable["A"] && rev.InspectsAxioms[name]
+			readsProofs := reachable["A"] && rev.PrintsProofs[name]
 			// A consumer may lag an unchanged root, or already have its new hashes.
 			if change == "stale" || change == "current" {
 				b := ModuleBaseline{PrivateExportDeps: private}
-				export, ax := "pub", "ax"
+				export, ax, src := "pub", "ax", "src"
 				if private["A"] {
 					export = "priv"
 				}
 				if change == "stale" {
-					export, ax = "old", "old"
+					export, ax, src = "old", "old", "old"
 				}
 				if readsPublic || private["A"] {
 					b.UpstreamExportHashes = map[string]string{"A": export}
@@ -290,19 +301,34 @@ func checkFormalRipple(t *testing.T, rev *WorkspaceReverseDeps, already map[stri
 				if readsAxioms {
 					b.UpstreamAxiomDigests = map[string]string{"A": ax}
 				}
+				if readsProofs {
+					b.UpstreamSourceHashes = map[string]string{"A": src}
+				}
 				prev[name] = b
+			} else if change == "src_baselined" && readsProofs {
+				prev[name] = ModuleBaseline{UpstreamSourceHashes: map[string]string{"A": "old"}}
+				anyBaselinedProofPrinter = true
 			}
+		}
+		var want []string
+		for _, name := range []string{"B", "C"} {
+			reachable, private := formalPaths(rev.Headers, name)
+			direct := slices.ContainsFunc(rev.Headers[name].Imports, func(imp leanlex.ImportSpec) bool { return imp.Module == "A" })
+			readsPublic := direct && !private["A"]
+			readsAxioms := reachable["A"] && rev.InspectsAxioms[name]
+			readsProofs := reachable["A"] && rev.PrintsProofs[name]
 			all := change == "all" || change == "cold" || change == "stale"
 			affected := readsPublic && (all || change == "pub") ||
 				private["A"] && (all || change == "priv") ||
-				readsAxioms && (all || change == "ax")
+				readsAxioms && (all || change == "ax") ||
+				readsProofs && (all || change == "src_upgrade" || (change == "src_baselined" && anyBaselinedProofPrinter))
 			if affected && !already[name] {
 				want = append(want, name)
 			}
 		}
 		files, got, err := NextRippleTargets(plan, prev, wave, &rev, already, nil)
 		if err != nil || !slices.Equal(got, want) || len(files) != len(want) {
-			t.Fatalf("I11 headers=%+v inspectors=%v change=%s already=%v: promoted %v files=%v want %v, err=%v", rev.Headers, rev.InspectsAxioms, change, already, got, files, want, err)
+			t.Fatalf("I11 headers=%+v inspectors=%v printers=%v change=%s already=%v: promoted %v files=%v want %v, err=%v", rev.Headers, rev.InspectsAxioms, rev.PrintsProofs, change, already, got, files, want, err)
 		}
 		for i, name := range want {
 			if filepath.Base(files[i]) != name+".lean" {

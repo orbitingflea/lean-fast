@@ -65,10 +65,12 @@ established four structural constraints that shape `lean-fast`:
    subsequent theorems, and records keep `sorryDecls` even when `warn.sorry`
    is suppressed during stub replay.[^worker-elab][^worker-main][^worker-hashing][^worker-proofcache]
    Proof-only edits that leave exported signatures and module `AxiomDigest`
-   unchanged reuse unchanged theorems without rippling to reverse dependencies;
-   when a proof edit alters `AxiomDigest` (for example introducing `sorry` or
-   a new axiom), `NextRippleTargets` promotes transitive reverse importers that
-   inspect axioms.[^workspace-baseline][^check-tests]
+   unchanged reuse unchanged theorems without rippling to plain reverse
+   dependencies; when a proof edit alters `AxiomDigest` (for example
+   introducing `sorry` or a new axiom), `NextRippleTargets` promotes transitive
+   reverse importers that inspect axioms, and when it alters `SourceHash`,
+   `NextRippleTargets` promotes transitive reverse importers that print proofs
+   (`#print`).[^workspace-baseline][^check-tests]
 4. Verification artifacts containing temporary theorem stubs must never enter
    `<repo>/.lake/build` or mutate a shared dependency checkout.[^check-tests]
 
@@ -117,7 +119,10 @@ The module forms a clean acyclic dependency graph rooted at
   reverse-dependency ripple waves, enforces Linux `RssAnon` watchdogs (with
   one silent retry at the fixed per-file cap when a dynamically shrunk claim
   trips the watchdog), forces `LAKE_CACHE_DIR=""`, and runs LRU disk budget
-  eviction under the active session lease. When `ExportOleanDir`
+  eviction (atomically upgrading the active session to an exclusive lease via
+  `Session.TryUpgradeExclusive` when idle to evict modules and proofs globally,
+  or running proof/stamp-only eviction under the shared session lease when
+  concurrent readers are active). When `ExportOleanDir`
   (`--export-olean-dir`) is set, forces unstubbed verification (`RequireUnstubbed`)
   across every resolved module and atomically copies clean `.olean*`/`.ir*`
   artifacts into the export directory under the active session lease only after
@@ -127,10 +132,11 @@ The module forms a clean acyclic dependency graph rooted at
   search paths, or non-root source directories).
 - `internal/tickets` -- Cross-process advisory `flock` ticket queue and
   read-only `host.json` / env limit loader (`LoadHostConfig`, `LoadHostLimits`,
-  `AcquireSession`, `AcquireJobSession`, `Session.AcquireCheck`,
-  `Session.TryAcquireCheck`, `Session.AcquireConcurrencySlot`,
-  `Session.TryAcquireConcurrencySlot`, `AcquireCheck`, `AcquireExclusive`,
-  `TryAcquireExclusive`, `Inspect`). Stale ticket files from crashed processes
+  `AcquireSession`, `AcquireJobSession`, `Session.TryUpgradeExclusive`,
+  `Session.AcquireCheck`, `Session.TryAcquireCheck`,
+  `Session.AcquireConcurrencySlot`, `Session.TryAcquireConcurrencySlot`,
+  `AcquireCheck`, `AcquireExclusive`, `TryAcquireExclusive`, `Inspect`). Stale
+  ticket files from crashed processes
   are automatically released by the kernel and reaped on the next check-in.
 - `internal/memgate` -- Optional Linux client for `memgated` (`Discover`,
   `InJob`, `Status`, `Claim`, `ClaimUnit`, `WrapUncappedScope`). Auto-discovers

@@ -618,6 +618,122 @@ func TestEnforceBudgetStillRunsUnderCheckRamContention(t *testing.T) {
 	}
 }
 
+func TestEnforceBudgetSkipsModulesWithConcurrentSessionAndEvictsWhenIdle(t *testing.T) {
+	projDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{
+		"Demo/A.lean": "def a := 1\n",
+		"Demo/B.lean": "def b := 2\n",
+	})
+	cfg := abstract.Config{
+		ProjectDir:   abstract.DirPath(projDir),
+		CacheDir:     abstract.DirPath(cacheDir),
+		MaxQueueWait: 2 * time.Second,
+	}
+
+	bin := makeFakeWorker(t, fakeWorkerSpec{})
+	// Seed Demo.A and Demo.B into the module CAS without disk eviction.
+	for _, target := range []abstract.FilePath{"Demo/A.lean", "Demo/B.lean"} {
+		res := Check(context.Background(), cfg,
+			abstract.CheckRequest{Targets: []abstract.FilePath{target}, SkipReverseDeps: true},
+			WithBaseEnv(baseEnv), withWorkerBinary(bin),
+		)
+		if !res.Passed || res.Failure != nil {
+			t.Fatalf("seed %s failed: %+v", target, res)
+		}
+	}
+
+	// Inflate Demo.A's cached module bundle above the 1 MiB budget and add a >1 MiB proof.
+	st, err := store.Open(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statsBefore, err := st.Stats(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if statsBefore.CachedModules < 2 {
+		t.Fatalf("expected >=2 cached modules after seeding, got %+v", statsBefore)
+	}
+	modEntries, err := filepath.Glob(filepath.Join(cacheDir, store.ModulesDirName, "*", "*"))
+	if err != nil || len(modEntries) < 2 {
+		t.Fatalf("expected >=2 module bundle dirs, got %v (err=%v)", modEntries, err)
+	}
+	blob := make([]byte, 2*mibBytes)
+	for i := range blob {
+		blob[i] = byte('a' + (i % 26))
+	}
+	if err := os.WriteFile(filepath.Join(modEntries[0], "pad.bin"), blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutProof(context.Background(), "proof-over-budget", blob); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	// Tighten disk budget to 1 MiB.
+	writeHostJSON(t, cacheDir, `{"max_cache_disk_mib": 1}`)
+
+	// While another check session is active, Check must NOT evict module bundles
+	// (SkipModules=true), while still evicting proofs over budget.
+	peerSess, _, sFail := tickets.AcquireSession(context.Background(), cacheDir, time.Second)
+	if sFail != nil {
+		t.Fatalf("peer AcquireSession: %+v", sFail)
+	}
+	rConcurrent := Check(context.Background(), cfg,
+		abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/B.lean"}, SkipReverseDeps: true},
+		WithBaseEnv(baseEnv), withWorkerBinary(bin),
+	)
+	if !rConcurrent.Passed || rConcurrent.Failure != nil || rConcurrent.EvictedUnder24h == 0 {
+		_ = peerSess.Release()
+		t.Fatalf("expected concurrent check to pass and evict proof over budget, got %+v", rConcurrent)
+	}
+	st, err = store.Open(cacheDir)
+	if err != nil {
+		_ = peerSess.Release()
+		t.Fatal(err)
+	}
+	statsConcurrent, err := st.Stats(context.Background())
+	_ = st.Close()
+	if err != nil {
+		_ = peerSess.Release()
+		t.Fatal(err)
+	}
+	if statsConcurrent.CachedModules != statsBefore.CachedModules {
+		_ = peerSess.Release()
+		t.Fatalf("concurrent check evicted module bundles while peer session was active: before=%d after=%d", statsBefore.CachedModules, statsConcurrent.CachedModules)
+	}
+	if statsConcurrent.CachedProofs != 0 {
+		_ = peerSess.Release()
+		t.Fatalf("expected over-budget proof evicted even under concurrent session, got %d", statsConcurrent.CachedProofs)
+	}
+	if _, err := os.Stat(modEntries[0]); err != nil {
+		_ = peerSess.Release()
+		t.Fatalf("expected module bundle dir %s preserved under concurrent session: %v", modEntries[0], err)
+	}
+
+	// Once the peer session exits, Check atomically upgrades to exclusive and
+	// evicts the over-budget module bundles.
+	_ = peerSess.Release()
+	rIdle := Check(context.Background(), cfg,
+		abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/B.lean"}, SkipReverseDeps: true},
+		WithBaseEnv(baseEnv), withWorkerBinary(bin),
+	)
+	if !rIdle.Passed || rIdle.Failure != nil || rIdle.EvictedUnder24h == 0 {
+		t.Fatalf("expected idle check to upgrade exclusive and evict over-budget modules, got %+v", rIdle)
+	}
+	st, err = store.Open(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statsIdle, err := st.Stats(context.Background())
+	_ = st.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if statsIdle.CachedModules >= statsBefore.CachedModules {
+		t.Fatalf("expected idle check to evict over-budget module bundles: before=%d after=%d", statsBefore.CachedModules, statsIdle.CachedModules)
+	}
+}
+
 func TestRecordModuleRamEstimateConcurrentMonotonicPeak(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()

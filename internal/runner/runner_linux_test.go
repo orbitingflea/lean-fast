@@ -1370,3 +1370,32 @@ func TestKillUncappedTreeFallbackUsesProcessHandle(t *testing.T) {
 		}
 	})
 }
+
+func TestKillUncappedTreeDoesNotKillReusedProcessGroupLeader(t *testing.T) {
+	unrelated := exec.Command("sleep", "30")
+	unrelated.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := unrelated.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(-unrelated.Process.Pid, syscall.SIGKILL)
+		_ = unrelated.Wait()
+	})
+
+	reaped := exec.Command("true")
+	reaped.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := reaped.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := reaped.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	reaped.Process.Pid = unrelated.Process.Pid
+
+	if killUncappedTree(reaped.Process) {
+		t.Fatal("expected killUncappedTree on already-reaped handle to return false without signaling reused PGID")
+	}
+	if err := syscall.Kill(-unrelated.Process.Pid, 0); err != nil {
+		t.Fatalf("unrelated process group %d was killed after reap: %v", unrelated.Process.Pid, err)
+	}
+}

@@ -24,14 +24,16 @@ import (
 	"github.com/orbitingflea/lean-fast/internal/leanlex"
 )
 
-// ModuleBaseline records the last successfully verified export and axiom hashes for a module.
+// ModuleBaseline records the last successfully verified export, axiom, and source hashes for a module.
 type ModuleBaseline struct {
 	OleanExportHash      string            `json:"olean_export_hash,omitempty"`
 	PrivateExportHash    string            `json:"private_export_hash,omitempty"`
 	AxiomDigest          string            `json:"axiom_digest,omitempty"`
+	SourceHash           string            `json:"source_hash,omitempty"`
 	PrivateExportDeps    map[string]bool   `json:"private_export_deps,omitempty"`
 	UpstreamExportHashes map[string]string `json:"upstream_export_hashes,omitempty"`
 	UpstreamAxiomDigests map[string]string `json:"upstream_axiom_digests,omitempty"`
+	UpstreamSourceHashes map[string]string `json:"upstream_source_hashes,omitempty"`
 	CleanGitHead         string            `json:"clean_git_head,omitempty"`
 }
 
@@ -349,18 +351,30 @@ func (b *BaselineStore) Load(layout *ProjectLayout) map[string]ModuleBaseline {
 	return out
 }
 
+func effectiveSourceHash(pm *PlannedModule, res ResolvedModuleArtifact) string {
+	if res.SourceHash != "" {
+		return res.SourceHash
+	}
+	if pm != nil && pm.SourceHash != (Hash256{}) {
+		return pm.SourceHash.Hex()
+	}
+	return ""
+}
+
 func moduleBaselineEqual(a, b ModuleBaseline) bool {
 	return a.OleanExportHash == b.OleanExportHash &&
 		a.PrivateExportHash == b.PrivateExportHash &&
 		a.AxiomDigest == b.AxiomDigest &&
+		a.SourceHash == b.SourceHash &&
 		a.CleanGitHead == b.CleanGitHead &&
 		maps.Equal(a.PrivateExportDeps, b.PrivateExportDeps) &&
 		maps.Equal(a.UpstreamExportHashes, b.UpstreamExportHashes) &&
-		maps.Equal(a.UpstreamAxiomDigests, b.UpstreamAxiomDigests)
+		maps.Equal(a.UpstreamAxiomDigests, b.UpstreamAxiomDigests) &&
+		maps.Equal(a.UpstreamSourceHashes, b.UpstreamSourceHashes)
 }
 
-func baselineMatches(prev ModuleBaseline, pm *PlannedModule, res ResolvedModuleArtifact, resolved map[string]ResolvedModuleArtifact, inspectsAxioms bool, cleanHead string) bool {
-	if prev.OleanExportHash != res.OleanExportHash || prev.PrivateExportHash != res.effectivePrivateExportHash() || prev.AxiomDigest != res.AxiomDigest || prev.CleanGitHead != cleanHead {
+func baselineMatches(prev ModuleBaseline, pm *PlannedModule, res ResolvedModuleArtifact, planByMod map[string]*PlannedModule, resolved map[string]ResolvedModuleArtifact, inspectsAxioms, printsProofs bool, cleanHead string) bool {
+	if prev.OleanExportHash != res.OleanExportHash || prev.PrivateExportHash != res.effectivePrivateExportHash() || prev.AxiomDigest != res.AxiomDigest || prev.SourceHash != effectiveSourceHash(pm, res) || prev.CleanGitHead != cleanHead {
 		return false
 	}
 	privCount, expCount := 0, 0
@@ -393,21 +407,44 @@ func baselineMatches(prev ModuleBaseline, pm *PlannedModule, res ResolvedModuleA
 		return false
 	}
 	if !inspectsAxioms {
-		return len(prev.UpstreamAxiomDigests) == 0
+		if len(prev.UpstreamAxiomDigests) != 0 {
+			return false
+		}
+	} else {
+		axCount := 0
+		for i, td := range pm.TransitiveDeps {
+			if i > 0 && td <= pm.TransitiveDeps[i-1] {
+				return false
+			}
+			if r, ok := resolved[td]; ok && r.AxiomDigest != "" {
+				if prev.UpstreamAxiomDigests[td] != r.AxiomDigest {
+					return false
+				}
+				axCount++
+			}
+		}
+		if len(prev.UpstreamAxiomDigests) != axCount {
+			return false
+		}
 	}
-	axCount := 0
+	if !printsProofs {
+		return len(prev.UpstreamSourceHashes) == 0
+	}
+	srcCount := 0
 	for i, td := range pm.TransitiveDeps {
 		if i > 0 && td <= pm.TransitiveDeps[i-1] {
 			return false
 		}
-		if r, ok := resolved[td]; ok && r.AxiomDigest != "" {
-			if prev.UpstreamAxiomDigests[td] != r.AxiomDigest {
-				return false
+		if r, ok := resolved[td]; ok {
+			if h := effectiveSourceHash(planByMod[td], r); h != "" {
+				if prev.UpstreamSourceHashes[td] != h {
+					return false
+				}
+				srcCount++
 			}
-			axCount++
 		}
 	}
-	return len(prev.UpstreamAxiomDigests) == axCount
+	return len(prev.UpstreamSourceHashes) == srcCount
 }
 
 // Update persists updated baseline hashes for every module in okMods checked during a wave.
@@ -450,6 +487,13 @@ func (b *BaselineStore) Update(
 	}
 	defer unlock()
 
+	planByMod := make(map[string]*PlannedModule)
+	for li := range plan.Levels {
+		for pi := range plan.Levels[li] {
+			pm := &plan.Levels[li][pi]
+			planByMod[pm.Module] = pm
+		}
+	}
 	existing, existed := b.readPath(p)
 	if !existed {
 		existing = make(map[string]ModuleBaseline)
@@ -464,9 +508,19 @@ func (b *BaselineStore) Update(
 			if !ok {
 				continue
 			}
-			inspectsAxioms := pm.InspectsAxioms || (!pm.HasAnalysis && leanlex.AnalyzeSource(pm.Source).InspectsAxioms)
+			var fallbackAn leanlex.SourceAnalysis
+			hasFallbackAn := false
+			getFallbackAn := func() leanlex.SourceAnalysis {
+				if !hasFallbackAn {
+					fallbackAn = leanlex.AnalyzeSource(pm.Source)
+					hasFallbackAn = true
+				}
+				return fallbackAn
+			}
+			inspectsAxioms := pm.InspectsAxioms || (!pm.HasAnalysis && getFallbackAn().InspectsAxioms)
+			printsProofs := pm.PrintsProofs || (!pm.HasAnalysis && getFallbackAn().PrintsProofs)
 			prev, hasPrev := existing[pm.Module]
-			if existed && hasPrev && baselineMatches(prev, &pm, res, resolved, inspectsAxioms, cleanHead) {
+			if existed && hasPrev && baselineMatches(prev, &pm, res, planByMod, resolved, inspectsAxioms, printsProofs, cleanHead) {
 				continue
 			}
 			var upExp map[string]string
@@ -499,13 +553,19 @@ func (b *BaselineStore) Update(
 			if inspectsAxioms {
 				upAx = BuildUpstreamAxiomDigests(pm.TransitiveDeps, resolved)
 			}
+			var upSrc map[string]string
+			if printsProofs {
+				upSrc = buildUpstreamSourceHashes(pm.TransitiveDeps, planByMod, resolved)
+			}
 			next := ModuleBaseline{
 				OleanExportHash:      res.OleanExportHash,
 				PrivateExportHash:    res.effectivePrivateExportHash(),
 				AxiomDigest:          res.AxiomDigest,
+				SourceHash:           effectiveSourceHash(&pm, res),
 				PrivateExportDeps:    privDeps,
 				UpstreamExportHashes: upExp,
 				UpstreamAxiomDigests: upAx,
+				UpstreamSourceHashes: upSrc,
 				CleanGitHead:         cleanHead,
 			}
 			if existed && hasPrev && moduleBaselineEqual(prev, next) {
@@ -548,17 +608,36 @@ func BuildUpstreamAxiomDigests(transDeps []string, resolved map[string]ResolvedM
 	return out
 }
 
+func buildUpstreamSourceHashes(transDeps []string, planByMod map[string]*PlannedModule, resolved map[string]ResolvedModuleArtifact) map[string]string {
+	if len(transDeps) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(transDeps))
+	for _, td := range transDeps {
+		if r, ok := resolved[td]; ok {
+			if h := effectiveSourceHash(planByMod[td], r); h != "" {
+				out[td] = h
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // WorkspaceModuleNode identifies a Lean module and its file path in the workspace.
 type WorkspaceModuleNode struct {
 	Module  string
 	AbsFile string
 }
 
-// WorkspaceReverseDeps maps workspace modules to their reverse importers, parsed headers, and axiom inspectors.
+// WorkspaceReverseDeps maps workspace modules to their reverse importers, parsed headers, axiom inspectors, and proof printers.
 // Its maps are read-only once constructed; it is not safe for concurrent use.
 type WorkspaceReverseDeps struct {
 	RevImporters   map[string][]WorkspaceModuleNode
 	InspectsAxioms map[string]bool
+	PrintsProofs   map[string]bool
 	Headers        map[string]ParsedHeader
 
 	accessIdx *importAccessIndex
@@ -579,12 +658,14 @@ type importAccessIndex struct {
 	inHeaders            []bool
 	isModule             []bool
 	inspectsAxioms       []bool
+	printsProofs         []bool
 	revPriv              [][]int        // reverse ImportAll edges within Headers
 	revAll               [][]int        // reverse all edges within Headers (nil when !hasNonModule)
 	revImp               [][]revImpEdge // integer-indexed copy of RevImporters
 	nodeByID             []WorkspaceModuleNode
 	hasNonModule         bool
 	hasAnyAxiomInspector bool
+	hasAnyProofPrinter   bool
 	headersInRev         bool
 	uniqueNodePerMod     bool
 }
@@ -631,6 +712,7 @@ func buildImportAccessIndex(w *WorkspaceReverseDeps) *importAccessIndex {
 	inHeaders := make([]bool, n)
 	isModule := make([]bool, n)
 	inspectsAxioms := make([]bool, n)
+	printsProofs := make([]bool, n)
 	revPriv := make([][]int, n)
 	var revAll [][]int
 	if hasNonModule {
@@ -654,6 +736,16 @@ func buildImportAccessIndex(w *WorkspaceReverseDeps) *importAccessIndex {
 		if id, ok := modToID[mod]; ok {
 			inspectsAxioms[id] = true
 			hasAnyAxiomInspector = true
+		}
+	}
+	hasAnyProofPrinter := false
+	for mod, yes := range w.PrintsProofs {
+		if !yes {
+			continue
+		}
+		if id, ok := modToID[mod]; ok {
+			printsProofs[id] = true
+			hasAnyProofPrinter = true
 		}
 	}
 
@@ -729,12 +821,14 @@ func buildImportAccessIndex(w *WorkspaceReverseDeps) *importAccessIndex {
 		inHeaders:            inHeaders,
 		isModule:             isModule,
 		inspectsAxioms:       inspectsAxioms,
+		printsProofs:         printsProofs,
 		revPriv:              revPriv,
 		revAll:               revAll,
 		revImp:               revImp,
 		nodeByID:             nodeByID,
 		hasNonModule:         hasNonModule,
 		hasAnyAxiomInspector: hasAnyAxiomInspector,
+		hasAnyProofPrinter:   hasAnyProofPrinter,
 		headersInRev:         headersInRev,
 		uniqueNodePerMod:     uniqueNodePerMod,
 	}
@@ -806,6 +900,7 @@ func buildWorkspaceReverseDeps(layout *ProjectLayout) (*WorkspaceReverseDeps, er
 		return &WorkspaceReverseDeps{
 			RevImporters:   map[string][]WorkspaceModuleNode{},
 			InspectsAxioms: map[string]bool{},
+			PrintsProofs:   map[string]bool{},
 			Headers:        map[string]ParsedHeader{},
 		}, nil
 	}
@@ -816,6 +911,7 @@ func buildWorkspaceReverseDeps(layout *ProjectLayout) (*WorkspaceReverseDeps, er
 	rev := make(map[string][]WorkspaceModuleNode)
 	seenEdge := make(map[string]map[string]bool)
 	inspects := make(map[string]bool, len(files))
+	prints := make(map[string]bool, len(files))
 	headers := make(map[string]ParsedHeader, len(files))
 	for _, f := range files {
 		clean := filepath.Clean(f)
@@ -827,8 +923,12 @@ func buildWorkspaceReverseDeps(layout *ProjectLayout) (*WorkspaceReverseDeps, er
 		if mod == "" {
 			continue
 		}
-		if leanlex.AnalyzeSource(src).InspectsAxioms {
+		an := leanlex.AnalyzeSource(src)
+		if an.InspectsAxioms {
 			inspects[mod] = true
+		}
+		if an.PrintsProofs {
+			prints[mod] = true
 		}
 		hdr, hErr := leanlex.ScanHeader(src)
 		if hErr != nil {
@@ -857,6 +957,7 @@ func buildWorkspaceReverseDeps(layout *ProjectLayout) (*WorkspaceReverseDeps, er
 	return &WorkspaceReverseDeps{
 		RevImporters:   rev,
 		InspectsAxioms: inspects,
+		PrintsProofs:   prints,
 		Headers:        headers,
 	}, nil
 }
@@ -1009,23 +1110,37 @@ type waveRippleItem struct {
 	mod                string
 	res                ResolvedModuleArtifact
 	privExp            string
+	srcHash            string
 	unbaselinedSelf    bool
 	expChangedSelf     bool
 	privExpChangedSelf bool
 	axChangedSelf      bool
+	srcChangedSelf     bool
+	srcUpgradeSelf     bool
 }
 
 type staleCheckState struct {
 	expHash      string
 	privExpHash  string
 	axDigest     string
+	srcHash      string
 	needExp      bool
 	needPrivExp  bool
 	needAx       bool
+	needSrc      bool
 	expStale     bool
 	privExpStale bool
 	axStale      bool
+	srcStale     bool
 }
+
+type rippleDigestKind uint8
+
+const (
+	rippleExport rippleDigestKind = iota
+	rippleAxiom
+	rippleSource
+)
 
 type rippleScratch struct {
 	privStamp []uint32
@@ -1065,8 +1180,9 @@ func detectStaleBaselineChildren(
 	preBaseline map[string]ModuleBaseline,
 	needExpCheck map[string]*staleCheckState,
 	needAxCheck map[string]*staleCheckState,
+	needSrcCheck map[string]*staleCheckState,
 ) {
-	if len(needExpCheck) == 0 && len(needAxCheck) == 0 {
+	if len(needExpCheck) == 0 && len(needAxCheck) == 0 && len(needSrcCheck) == 0 {
 		return
 	}
 	checkExpEntry := func(bMod ModuleBaseline, dep string, oldExp string, st *staleCheckState) {
@@ -1127,14 +1243,37 @@ func detectStaleBaselineChildren(
 				}
 			}
 		}
-		if len(needExpCheck) == 0 && len(needAxCheck) == 0 {
+		if len(needSrcCheck) > 0 && len(bMod.UpstreamSourceHashes) > 0 {
+			if len(bMod.UpstreamSourceHashes) <= len(needSrcCheck) {
+				for dep, oldSrc := range bMod.UpstreamSourceHashes {
+					if oldSrc == "" {
+						continue
+					}
+					if st := needSrcCheck[dep]; st != nil && oldSrc != st.srcHash {
+						st.srcStale = true
+						st.needSrc = false
+						delete(needSrcCheck, dep)
+					}
+				}
+			} else {
+				for dep, st := range needSrcCheck {
+					if oldSrc := bMod.UpstreamSourceHashes[dep]; oldSrc != "" && oldSrc != st.srcHash {
+						st.srcStale = true
+						st.needSrc = false
+						delete(needSrcCheck, dep)
+					}
+				}
+			}
+		}
+		if len(needExpCheck) == 0 && len(needAxCheck) == 0 && len(needSrcCheck) == 0 {
 			break
 		}
 	}
 }
 
 // NextRippleTargets determines downstream modules needing verification because a wave altered an
-// export signature, altered an axiom digest, or modified an unbaselined cold target.
+// export signature, altered an axiom digest, altered source observed by `#print`, or checked an
+// unbaselined cold target.
 // When buildRevDeps is nil, it falls back to buildWorkspaceReverseDeps only when a module needs rippling.
 func NextRippleTargets(
 	plan *CheckPlan,
@@ -1153,7 +1292,8 @@ func NextRippleTargets(
 	var staleByMod map[string]*staleCheckState
 	var needExpCheck map[string]*staleCheckState
 	var needAxCheck map[string]*staleCheckState
-	getStaleState := func(mod string, res ResolvedModuleArtifact, privExp string) *staleCheckState {
+	var needSrcCheck map[string]*staleCheckState
+	getStaleState := func(mod string, res ResolvedModuleArtifact, privExp, srcHash string) *staleCheckState {
 		if staleByMod == nil {
 			staleByMod = make(map[string]*staleCheckState, len(waveResolved))
 		}
@@ -1164,6 +1304,7 @@ func NextRippleTargets(
 			expHash:     res.OleanExportHash,
 			privExpHash: privExp,
 			axDigest:    res.AxiomDigest,
+			srcHash:     srcHash,
 		})
 		st := &staleBuf[len(staleBuf)-1]
 		staleByMod[mod] = st
@@ -1182,23 +1323,32 @@ func NextRippleTargets(
 			privExp := res.effectivePrivateExportHash()
 			privExpChangedSelf := hasPrev && prev.effectivePrivateExportHash() != privExp
 			axChangedSelf := hasPrev && prev.AxiomDigest != res.AxiomDigest
+			srcHash := effectiveSourceHash(&pm, res)
+			srcChangedSelf := hasPrev && prev.SourceHash != srcHash
+			srcUpgradeSelf := hasPrev && prev.SourceHash == "" && srcHash != ""
 
 			waveItems = append(waveItems, waveRippleItem{
 				mod:                pm.Module,
 				res:                res,
 				privExp:            privExp,
+				srcHash:            srcHash,
 				unbaselinedSelf:    unbaselinedSelf,
 				expChangedSelf:     expChangedSelf,
 				privExpChangedSelf: privExpChangedSelf,
 				axChangedSelf:      axChangedSelf,
+				srcChangedSelf:     srcChangedSelf,
+				srcUpgradeSelf:     srcUpgradeSelf,
 			})
 
 			if len(preBaseline) > 0 {
 				wantExp := !unbaselinedSelf && !expChangedSelf
 				wantPrivExp := !unbaselinedSelf && !privExpChangedSelf
 				wantAx := !unbaselinedSelf && !axChangedSelf
-				if wantExp || wantPrivExp || wantAx {
-					st := getStaleState(pm.Module, res, privExp)
+				// Check baselined #print consumers in memory even when SourceHash changed so
+				// proof-only edits skip workspace reverse-dep scans when no #print consumer exists.
+				wantSrc := !unbaselinedSelf && !srcUpgradeSelf
+				if wantExp || wantPrivExp || wantAx || wantSrc {
+					st := getStaleState(pm.Module, res, privExp, srcHash)
 					if wantExp || wantPrivExp {
 						st.needExp = st.needExp || wantExp
 						st.needPrivExp = st.needPrivExp || wantPrivExp
@@ -1214,6 +1364,13 @@ func NextRippleTargets(
 						}
 						needAxCheck[pm.Module] = st
 					}
+					if wantSrc {
+						st.needSrc = true
+						if needSrcCheck == nil {
+							needSrcCheck = make(map[string]*staleCheckState, len(waveResolved))
+						}
+						needSrcCheck[pm.Module] = st
+					}
 				}
 			}
 		}
@@ -1223,7 +1380,7 @@ func NextRippleTargets(
 		return nil, nil, nil
 	}
 
-	detectStaleBaselineChildren(preBaseline, needExpCheck, needAxCheck)
+	detectStaleBaselineChildren(preBaseline, needExpCheck, needAxCheck, needSrcCheck)
 
 	var (
 		promotedFiles map[string]bool
@@ -1290,16 +1447,18 @@ func NextRippleTargets(
 	}
 
 	for _, item := range waveItems {
-		var expStale, privExpStale, axStale bool
+		var expStale, privExpStale, axStale, srcStale bool
 		if st := staleByMod[item.mod]; st != nil {
 			expStale = st.expStale
 			privExpStale = st.privExpStale
 			axStale = st.axStale
+			srcStale = st.srcStale
 		}
 		needPub := item.unbaselinedSelf || item.expChangedSelf || expStale
 		needPriv := item.unbaselinedSelf || item.privExpChangedSelf || privExpStale
 		needAx := item.unbaselinedSelf || item.axChangedSelf || axStale
-		if !needPub && !needPriv && !needAx {
+		needSrc := item.unbaselinedSelf || item.srcUpgradeSelf || srcStale
+		if !needPub && !needPriv && !needAx && !needSrc {
 			continue
 		}
 
@@ -1312,7 +1471,7 @@ func NextRippleTargets(
 			continue
 		}
 
-		promoteNode := func(depID int, dep WorkspaceModuleNode, changedSelf bool, curDigest string, checkAxiom bool) {
+		promoteNode := func(depID int, dep WorkspaceModuleNode, changedSelf bool, curDigest string, kind rippleDigestKind) {
 			if skipID[depID] {
 				return
 			}
@@ -1321,9 +1480,12 @@ func NextRippleTargets(
 			}
 			if bDep, ok := preBaseline[dep.Module]; ok {
 				var oldDigest string
-				if checkAxiom {
+				switch kind {
+				case rippleAxiom:
 					oldDigest = bDep.UpstreamAxiomDigests[item.mod]
-				} else {
+				case rippleSource:
+					oldDigest = bDep.UpstreamSourceHashes[item.mod]
+				default:
 					oldDigest = bDep.UpstreamExportHashes[item.mod]
 				}
 				if curDigest != "" && oldDigest == curDigest {
@@ -1372,7 +1534,7 @@ func NextRippleTargets(
 				if isPrivConsumer(edge.id) {
 					continue
 				}
-				promoteNode(edge.id, edge.node, item.expChangedSelf, item.res.OleanExportHash, false)
+				promoteNode(edge.id, edge.node, item.expChangedSelf, item.res.OleanExportHash, rippleExport)
 			}
 		}
 
@@ -1385,14 +1547,14 @@ func NextRippleTargets(
 				if !curIdx.hasNonModule {
 					for _, u := range scratch.privQueue {
 						if u != rootID {
-							promoteNode(u, curIdx.nodeByID[u], item.privExpChangedSelf, item.privExp, false)
+							promoteNode(u, curIdx.nodeByID[u], item.privExpChangedSelf, item.privExp, rippleExport)
 						}
 					}
 				} else {
 					privGen := scratch.privGen
 					for _, u := range scratch.allQueue {
 						if u != rootID && (!curIdx.isModule[u] || scratch.privStamp[u] == privGen) {
-							promoteNode(u, curIdx.nodeByID[u], item.privExpChangedSelf, item.privExp, false)
+							promoteNode(u, curIdx.nodeByID[u], item.privExpChangedSelf, item.privExp, rippleExport)
 						}
 					}
 				}
@@ -1405,10 +1567,10 @@ func NextRippleTargets(
 					}
 					if curIdx.isModule[cur.id] {
 						if scratch.privStamp[cur.id] == privGen {
-							promoteNode(cur.id, cur.node, item.privExpChangedSelf, item.privExp, false)
+							promoteNode(cur.id, cur.node, item.privExpChangedSelf, item.privExp, rippleExport)
 						}
 					} else if scratch.allStamp[cur.id] == allGen {
-						promoteNode(cur.id, cur.node, item.privExpChangedSelf, item.privExp, false)
+						promoteNode(cur.id, cur.node, item.privExpChangedSelf, item.privExp, rippleExport)
 					}
 				})
 			}
@@ -1417,7 +1579,15 @@ func NextRippleTargets(
 		if needAx && curIdx.hasAnyAxiomInspector {
 			scratch.walkRevImp(curIdx, rootID, func(cur revImpEdge) {
 				if curIdx.inspectsAxioms[cur.id] {
-					promoteNode(cur.id, cur.node, item.axChangedSelf, item.res.AxiomDigest, true)
+					promoteNode(cur.id, cur.node, item.axChangedSelf, item.res.AxiomDigest, rippleAxiom)
+				}
+			})
+		}
+
+		if needSrc && curIdx.hasAnyProofPrinter {
+			scratch.walkRevImp(curIdx, rootID, func(cur revImpEdge) {
+				if curIdx.printsProofs[cur.id] {
+					promoteNode(cur.id, cur.node, item.srcChangedSelf, item.srcHash, rippleSource)
 				}
 			})
 		}

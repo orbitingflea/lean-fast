@@ -316,7 +316,11 @@ func Check(ctx context.Context, cfg abstract.Config, req abstract.CheckRequest, 
 			Failure:   acqFail,
 		})
 	}
+	var run *checkRun
 	defer func() {
+		if run != nil {
+			_ = run.exclLease.Release()
+		}
 		_ = session.Release()
 	}()
 
@@ -338,7 +342,7 @@ func Check(ctx context.Context, cfg abstract.Config, req abstract.CheckRequest, 
 		_ = st.Close()
 	}()
 
-	run := &checkRun{
+	run = &checkRun{
 		req:            req,
 		opts:           o,
 		vin:            vin,
@@ -346,6 +350,7 @@ func Check(ctx context.Context, cfg abstract.Config, req abstract.CheckRequest, 
 		clientEnv:      buildClientEnv(baseEnv, req.ForwardEnvKeys),
 		budget:         budget,
 		qBudget:        qBudget,
+		session:        session,
 		store:          st,
 		gate:           &subprocessGate{qBudget: qBudget, session: session, mg: mg},
 		temps:          runTempDirs{cacheDir: vin.cacheDir},
@@ -406,6 +411,8 @@ type checkRun struct {
 	clientEnv map[string]string
 	budget    resolvedRamBudget
 	qBudget   *queueBudget
+	session   *tickets.Session
+	exclLease *tickets.Lease
 	store     *store.Store
 	gate      *subprocessGate
 	temps     runTempDirs
@@ -779,13 +786,22 @@ func (r *checkRun) flushStamps(ctx context.Context, prog *checkProgress) {
 }
 
 // enforceDiskBudget evicts cache entries over the disk budget when eligible and
-// returns how many evicted entries were used within the last 24 hours.
+// returns how many evicted entries were used within the last 24 hours. Module
+// bundles are evicted only when the active session atomically upgrades to an
+// exclusive lease so concurrent check readers never race with module deletion.
 func (r *checkRun) enforceDiskBudget(ctx context.Context, eligible bool) int {
 	if r.budget.limits.MaxCacheDiskMiB <= 0 || ctx.Err() != nil || !eligible {
 		return 0
 	}
 	maxBytes := int64(r.budget.limits.MaxCacheDiskMiB) * mibBytes
-	rep, err := r.store.EnforceBudget(ctx, maxBytes, r.opts.nowFn())
+	opts := store.BudgetOptions{SkipModules: true}
+	if r.session != nil {
+		if excl, f := r.session.TryUpgradeExclusive(ctx); f == nil && excl != nil {
+			r.exclLease = excl
+			opts.SkipModules = false
+		}
+	}
+	rep, err := r.store.EnforceBudgetWithOptions(ctx, maxBytes, r.opts.nowFn(), opts)
 	if err != nil {
 		return 0
 	}

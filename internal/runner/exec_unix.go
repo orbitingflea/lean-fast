@@ -128,6 +128,9 @@ func killUncappedTree(proc *os.Process) bool {
 	if proc == nil {
 		return false
 	}
+	if err := proc.Signal(syscall.Signal(0)); errors.Is(err, os.ErrProcessDone) {
+		return false
+	}
 	err := killProcessGroupFn(proc.Pid)
 	if err == nil {
 		return true

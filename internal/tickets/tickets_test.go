@@ -1462,6 +1462,77 @@ func TestTryAcquireExclusive(t *testing.T) {
 	}
 }
 
+func TestSessionTryUpgradeExclusive(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	// Solo session upgrades atomically to exclusive and marks session released.
+	s1, _, f := AcquireSession(ctx, dir, time.Second)
+	if f != nil {
+		t.Fatalf("AcquireSession s1: %+v", f)
+	}
+	excl, f := s1.TryUpgradeExclusive(ctx)
+	if f != nil || excl == nil {
+		t.Fatalf("TryUpgradeExclusive solo session = (%v, %+v), want grant", excl, f)
+	}
+	if names := listTicketNames(t, dir); len(names) != 1 || !strings.HasPrefix(names[0], "exec-") {
+		t.Fatalf("tickets after upgrade = %v, want single exec ticket", names)
+	}
+	if _, f := s1.TryUpgradeExclusive(ctx); f == nil || f.Kind != abstract.ErrInvalidInput {
+		t.Fatalf("second upgrade on upgraded session = %+v, want ErrInvalidInput", f)
+	}
+	_ = s1.Release() // idempotent after upgrade
+	if names := listTicketNames(t, dir); len(names) != 1 || !strings.HasPrefix(names[0], "exec-") {
+		t.Fatalf("session.Release() affected upgraded exec ticket: %v", names)
+	}
+	_ = excl.Release()
+
+	// Concurrent session blocks upgrade and leaves caller's session intact.
+	s2, _, f := AcquireSession(ctx, dir, time.Second)
+	if f != nil {
+		t.Fatalf("AcquireSession s2: %+v", f)
+	}
+	defer func() { _ = s2.Release() }()
+	s3, _, f := AcquireSession(ctx, dir, time.Second)
+	if f != nil {
+		t.Fatalf("AcquireSession s3: %+v", f)
+	}
+	if l, f := s2.TryUpgradeExclusive(ctx); l != nil || f == nil || f.Kind != abstract.ErrQueueTimedOut || !f.Retryable {
+		t.Fatalf("TryUpgradeExclusive with second session = (%v, %+v), want retryable ErrQueueTimedOut", l, f)
+	}
+	if names := listTicketNames(t, dir); len(names) != 2 {
+		t.Fatalf("expected both sessions intact after failed upgrade, got %v", names)
+	}
+	_ = s3.Release()
+
+	// Standalone check blocks upgrade and leaves session intact.
+	chk, _, f := AcquireCheck(ctx, dir, 0, time.Second)
+	if f != nil {
+		t.Fatalf("AcquireCheck: %+v", f)
+	}
+	if l, f := s2.TryUpgradeExclusive(ctx); l != nil || f == nil || f.Kind != abstract.ErrQueueTimedOut || !f.Retryable {
+		t.Fatalf("TryUpgradeExclusive with active check = (%v, %+v), want retryable ErrQueueTimedOut", l, f)
+	}
+	_ = chk.Release()
+
+	// Canceled context fails without releasing the session.
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if l, f := s2.TryUpgradeExclusive(canceled); l != nil || f == nil || f.Kind != abstract.ErrCanceled {
+		t.Fatalf("canceled TryUpgradeExclusive = (%v, %+v), want ErrCanceled", l, f)
+	}
+	if excl2, f := s2.TryUpgradeExclusive(ctx); f != nil || excl2 == nil {
+		t.Fatalf("TryUpgradeExclusive after blockers cleared = (%v, %+v), want grant", excl2, f)
+	} else {
+		_ = excl2.Release()
+	}
+
+	var nilSess *Session
+	if l, f := nilSess.TryUpgradeExclusive(ctx); l != nil || f == nil || f.Kind != abstract.ErrInvalidInput {
+		t.Fatalf("nil session TryUpgradeExclusive = (%v, %+v), want ErrInvalidInput", l, f)
+	}
+}
+
 // TestJobSessionPassesQueuedExclusive checks that a session for a memrun job
 // is not blocked by a queued exclusive waiter (which may itself wait on a check
 // that waits for the job's RAM), but still waits for a granted exclusive lease.

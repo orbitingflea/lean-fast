@@ -601,7 +601,7 @@ func spawnSeparateGroupTree(t *testing.T) (leaderCmd *exec.Cmd, leaderPID int, c
 			return
 		default:
 		}
-		_ = killProcessTreeProc(cmd.Process.Pid, os.Getpid(), -1, false)
+		_ = killProcessTreeProc(cmd.Process.Pid, os.Getpid(), -1, false, false)
 		_ = cmd.Process.Kill()
 		select {
 		case <-done:
@@ -992,5 +992,73 @@ func TestKillProcessTreeUnderRealFDExhaustion(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("FD exhaustion helper failed: %v\n%s", err, out)
+	}
+}
+
+func TestKillProcessTreeOpensRootPidfdWithoutWaitingForEmergencyFDLock(t *testing.T) {
+	shortCmd := exec.Command("sleep", "30")
+	procutil.ConfigureChildProc(shortCmd)
+	if err := shortCmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	targetPID := shortCmd.Process.Pid
+	waitDone := make(chan struct{})
+	go func() {
+		_ = shortCmd.Wait()
+		close(waitDone)
+	}()
+	t.Cleanup(func() {
+		_ = syscall.Kill(targetPID, syscall.SIGKILL)
+		<-waitDone
+	})
+
+	// Hold emergencyFDMu.Lock() to simulate another killProcessTreeProc using
+	// emergency FDs concurrently.
+	emergencyFDMu.Lock()
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
+			emergencyFDMu.Unlock()
+		}
+	}
+	defer unlock()
+
+	origOpen := pidfdOpenFn
+	opened := make(chan struct{}, 1)
+	pidfdOpenFn = func(pid int) (int, error) {
+		fd, err := origOpen(pid)
+		if pid == targetPID && err == nil {
+			select {
+			case opened <- struct{}{}:
+			default:
+			}
+		}
+		return fd, err
+	}
+	t.Cleanup(func() { pidfdOpenFn = origOpen })
+
+	killDone := make(chan error, 1)
+	go func() {
+		killDone <- killProcessTree(targetPID)
+	}()
+
+	// Root pidfd MUST open immediately without waiting for emergencyFDMu.Unlock().
+	select {
+	case <-opened:
+	case <-time.After(2 * time.Second):
+		unlock()
+		<-killDone
+		t.Fatal("killProcessTree blocked on emergencyFDMu before opening root pidfd")
+	}
+
+	// Kill and reap the original process while emergencyFDMu is still held.
+	_ = shortCmd.Process.Kill()
+	<-waitDone
+	unlock()
+
+	err := <-killDone
+	if !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("killProcessTree after target exited during lock wait = %v, want ESRCH", err)
 	}
 }

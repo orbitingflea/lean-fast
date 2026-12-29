@@ -322,6 +322,10 @@ func (c checkedModule) resolvedArtifact() workspace.ResolvedModuleArtifact {
 	if len(resp.OleanParts) > 0 {
 		baseOlean = resp.OleanParts[0]
 	}
+	var sourceHash string
+	if pm.SourceHash != (workspace.Hash256{}) {
+		sourceHash = pm.SourceHash.Hex()
+	}
 	return workspace.ResolvedModuleArtifact{
 		Module:               pm.Module,
 		IsModule:             pm.Header.IsModule,
@@ -334,6 +338,7 @@ func (c checkedModule) resolvedArtifact() workspace.ResolvedModuleArtifact {
 		PrivateExportHash:    resp.PrivateExportHash,
 		ModuleAutomationHash: resp.ModuleAutomationHash,
 		AxiomDigest:          resp.AxiomDigest,
+		SourceHash:           sourceHash,
 		Unstubbed:            !c.hasStubbed,
 		BackendCompiled:      pm.NeedsBackendCompile,
 		HasStubbedTheorems:   c.hasStubbed,

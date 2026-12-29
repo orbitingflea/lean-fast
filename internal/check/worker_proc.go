@@ -167,6 +167,8 @@ type workerProc struct {
 	stderr   *tailBuffer
 
 	pid, pgid int
+	reapMu    sync.Mutex
+	reaping   bool // set true in beforeReap, before cmd.Wait reaps pid
 	procDone  chan struct{} // closed once the worker and its group are reaped
 	monExited chan struct{}
 	mon       *memWatchdog
@@ -233,6 +235,9 @@ func startWorkerProc(ctx, runCtx context.Context, spec workerRunSpec, binPath st
 		_ = procutil.WaitAndSweep(cmd, p.pid, p.pgid, func() {
 			close(p.monExited)
 			_, _ = p.mon.stop(false)
+			p.reapMu.Lock()
+			p.reaping = true
+			p.reapMu.Unlock()
 		})
 		close(p.procDone)
 	}()
@@ -330,6 +335,15 @@ func (p *workerProc) closeResp() {
 	}
 }
 
+func (p *workerProc) killTree() {
+	p.reapMu.Lock()
+	defer p.reapMu.Unlock()
+	if p.reaping {
+		return
+	}
+	_ = killPGID(p.pgid, p.pid)
+}
+
 // watchCancel asks the worker to cancel when runCtx ends, kills its group if
 // it does not exit in time, and unblocks the response reader.
 func (p *workerProc) watchCancel() {
@@ -348,13 +362,13 @@ func (p *workerProc) watchCancel() {
 			case <-p.procDone:
 				t.Stop()
 			case <-t.C:
-				_ = killPGID(p.pgid, p.pid)
+				p.killTree()
 			}
 		} else {
 			select {
 			case <-p.procDone:
 			default:
-				_ = killPGID(p.pgid, p.pid)
+				p.killTree()
 			}
 		}
 		_ = p.respR.SetReadDeadline(time.Now())
@@ -374,7 +388,7 @@ func (p *workerProc) reap(graceful bool) {
 		case <-p.procDone:
 			t.Stop()
 		case <-t.C:
-			_ = killPGID(p.pgid, p.pid)
+			p.killTree()
 			<-p.procDone
 		}
 	} else {
@@ -383,7 +397,7 @@ func (p *workerProc) reap(graceful bool) {
 		select {
 		case <-p.procDone:
 		default:
-			_ = killPGID(p.pgid, p.pid)
+			p.killTree()
 			<-p.procDone
 		}
 		p.closeStdin()

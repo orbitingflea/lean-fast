@@ -68,6 +68,12 @@ func refTransitiveAxiomInspectors(w *WorkspaceReverseDeps, rootMod string) []Wor
 	})
 }
 
+func refTransitiveProofPrinters(w *WorkspaceReverseDeps, rootMod string) []WorkspaceModuleNode {
+	return refTransitiveMatchingImporters(w, rootMod, func(cur WorkspaceModuleNode) bool {
+		return w.PrintsProofs[cur.Module]
+	})
+}
+
 // refNextRippleTargets is the brute-force reference implementation of NextRippleTargets.
 func refNextRippleTargets(
 	plan *CheckPlan,
@@ -101,10 +107,14 @@ func refNextRippleTargets(
 			privExp := res.effectivePrivateExportHash()
 			privExpChangedSelf := hasPrev && prev.effectivePrivateExportHash() != privExp
 			axChangedSelf := hasPrev && prev.AxiomDigest != res.AxiomDigest
+			srcHash := effectiveSourceHash(&pm, res)
+			srcChangedSelf := hasPrev && prev.SourceHash != srcHash
+			srcUpgradeSelf := hasPrev && prev.SourceHash == "" && srcHash != ""
 
 			expStaleChild := false
 			privExpStaleChild := false
 			axStaleDesc := false
+			srcStaleDesc := false
 			for _, bMod := range preBaseline {
 				if oldExp := bMod.UpstreamExportHashes[pm.Module]; oldExp != "" {
 					if bMod.PrivateExportDeps[pm.Module] {
@@ -120,12 +130,17 @@ func refNextRippleTargets(
 						axStaleDesc = true
 					}
 				}
-				if expStaleChild && privExpStaleChild && axStaleDesc {
+				if !srcStaleDesc {
+					if oldSrc := bMod.UpstreamSourceHashes[pm.Module]; oldSrc != "" && oldSrc != srcHash {
+						srcStaleDesc = true
+					}
+				}
+				if expStaleChild && privExpStaleChild && axStaleDesc && srcStaleDesc {
 					break
 				}
 			}
 
-			if !unbaselinedSelf && !expChangedSelf && !expStaleChild && !privExpChangedSelf && !privExpStaleChild && !axChangedSelf && !axStaleDesc {
+			if !unbaselinedSelf && !expChangedSelf && !expStaleChild && !privExpChangedSelf && !privExpStaleChild && !axChangedSelf && !axStaleDesc && !srcUpgradeSelf && !srcStaleDesc {
 				continue
 			}
 
@@ -170,6 +185,11 @@ func refNextRippleTargets(
 			if unbaselinedSelf || axChangedSelf || axStaleDesc {
 				promoteDeps(refTransitiveAxiomInspectors(rd, pm.Module), axChangedSelf, res.AxiomDigest, func(b ModuleBaseline) map[string]string {
 					return b.UpstreamAxiomDigests
+				})
+			}
+			if unbaselinedSelf || srcUpgradeSelf || srcStaleDesc {
+				promoteDeps(refTransitiveProofPrinters(rd, pm.Module), srcChangedSelf, srcHash, func(b ModuleBaseline) map[string]string {
+					return b.UpstreamSourceHashes
 				})
 			}
 		}
@@ -535,6 +555,13 @@ func TestNextRippleTargetsRandomizedEquivalence(t *testing.T) {
 		}
 
 		rd := buildTestRevDepsFromHeaders(headers, inspects)
+		prints := make(map[string]bool)
+		for i := 0; i < n; i++ {
+			if rng.Float64() < 0.2 {
+				prints[modNames[i]] = true
+			}
+		}
+		rd.PrintsProofs = prints
 		if mismatchedRev && n >= 3 {
 			// Perturb RevImporters to exercise non-fast fallback path.
 			delete(rd.RevImporters, modNames[0])
@@ -555,6 +582,7 @@ func TestNextRippleTargetsRandomizedEquivalence(t *testing.T) {
 			upExp := make(map[string]string)
 			privDeps := make(map[string]bool)
 			upAx := make(map[string]string)
+			upSrc := make(map[string]string)
 			for j := 0; j < n; j++ {
 				if j == i {
 					continue
@@ -585,14 +613,24 @@ func TestNextRippleTargetsRandomizedEquivalence(t *testing.T) {
 						upAx[d] = "ax-v2-" + d
 					}
 				}
+				if prints[m] && rng.Float64() < 0.3 {
+					d := modNames[j]
+					if rng.Float64() < 0.5 {
+						upSrc[d] = "src-v1-" + d
+					} else {
+						upSrc[d] = "src-v2-" + d
+					}
+				}
 			}
 			preBaseline[m] = ModuleBaseline{
 				OleanExportHash:      "pub-v1-" + m,
 				PrivateExportHash:    "priv-v1-" + m,
 				AxiomDigest:          "ax-v1-" + m,
+				SourceHash:           "src-v1-" + m,
 				PrivateExportDeps:    privDeps,
 				UpstreamExportHashes: upExp,
 				UpstreamAxiomDigests: upAx,
+				UpstreamSourceHashes: upSrc,
 			}
 		}
 
@@ -635,12 +673,19 @@ func TestNextRippleTargetsRandomizedEquivalence(t *testing.T) {
 				} else if rng.Float64() < 0.1 {
 					axH = ""
 				}
+				srcH := "src-v1-" + m
+				if rng.Float64() < 0.3 {
+					srcH = "src-v2-" + m
+				} else if rng.Float64() < 0.1 {
+					srcH = ""
+				}
 				waveResolved[m] = ResolvedModuleArtifact{
 					Module:            m,
 					IsModule:          headers[m].IsModule,
 					OleanExportHash:   pubH,
 					PrivateExportHash: privH,
 					AxiomDigest:       axH,
+					SourceHash:        srcH,
 				}
 			}
 		}

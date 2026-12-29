@@ -11,7 +11,7 @@ Run exhaustive Go-native state-matrix and input-lattice checks directly against 
 
 - **Sync commit:** `f5489b1a68b369fda53a594f47ed8cc7a0baf127`
 - **Covered files and functions:**
-  - `internal/tickets/tickets.go`: `AcquireSession`, `AcquireJobSession`, `Session.AcquireCheck`, `Session.TryAcquireCheck`, `Session.AcquireConcurrencySlot`, `Session.TryAcquireConcurrencySlot`, `AcquireCheck`, `AcquireExclusive`, `TryAcquireExclusive`, `Inspect`, `Lease.Release`, `Session.Release`
+  - `internal/tickets/tickets.go`: `AcquireSession`, `AcquireJobSession`, `Session.TryUpgradeExclusive`, `Session.AcquireCheck`, `Session.TryAcquireCheck`, `Session.AcquireConcurrencySlot`, `Session.TryAcquireConcurrencySlot`, `AcquireCheck`, `AcquireExclusive`, `TryAcquireExclusive`, `Inspect`, `Lease.Release`, `Session.Release`
   - `internal/check/ram_history.go`: `nextRamEstimate`, `computeDynamicClaimMiB`, `decodeRamHistoryJSON`, `recordModuleRamEstimate`, `loadModuleRamEstimate`
   - `internal/check/validate.go`: `validateInputs` (export-dir guards), `validateExportOleanDir`, `validateExportOleanDirWithLayout`, `validateNoLakeOverlap`, `validateNoGitOverlap`, `resolvePathAndSymlinkTargets`, `pathsOverlapWithTargets`, `pathContains`, `pathsOverlap`
   - `internal/workspace/plan.go` — `PlanCheck`, `buildModuleGraph`, `levelModuleGraph`, `propagateRuntimeIR`, `computeModuleKeys`, `classifyCachedOrDonor`
@@ -47,7 +47,7 @@ Normal `go test ./...` omits these files because they carry `//go:build formal`.
 ## Properties verified
 
 1. **I1 — Ticket mutual exclusion and session admission (`TestFormalTicketsAdmissionAndQuotas`):**
-   - *Promise:* An exclusive lease is granted iff no session, check, or exclusive lease is active and no older exclusive waiter is ahead of the caller; no session or check is granted while an exclusive lease is active; `AcquireSession` and standalone `AcquireCheck` wait behind `exec-wait`, while `AcquireJobSession` and in-session slots proceed past `exec-wait` so active sessions drain without deadlocking.
+   - *Promise:* An exclusive lease is granted iff no session, check, or exclusive lease is active and no older exclusive waiter is ahead of the caller; `Session.TryUpgradeExclusive` atomically converts an active session into an exclusive lease iff it is the sole active session with no active checks, exclusive leases, or exclusive waiters (leaving the session intact on denial); no session or check is granted while an exclusive lease is active; `AcquireSession` and standalone `AcquireCheck` wait behind `exec-wait`, while `AcquireJobSession` and in-session slots proceed past `exec-wait` so active sessions drain without deadlocking.
    - *Harm if broken:* Exclusive cache mutations race with active checks, or active check sessions deadlock behind queued exclusive runs.
 
 2. **I2 — Concurrency and RAM quotas (`TestFormalTicketsAdmissionAndQuotas`):**
@@ -86,7 +86,7 @@ Normal `go test ./...` omits these files because they carry `//go:build formal`.
     - Failure digits for A, B and C mean current clean commit (0), prior commit (1) or dirty checkout (2). Even a mismatch on locally overridden B disqualifies the donor.
 
 11. **I11 — Ripple promotion (`TestFormalWorkspaceRipple`)**
-    - Promote direct public consumers, reachable private consumers and transitive axiom inspectors according to the information that changed. Include stale consumers and cold targets' consumers. Skip current and already promoted consumers.
+    - Promote direct public consumers, reachable private consumers, transitive axiom inspectors, and transitive proof printers (`#print`) according to the information that changed (public export, private export, axiom digest, or source hash). Include stale consumers and cold targets' consumers. Skip current and already promoted consumers.
     - Missing a consumer leaves stale checks in place. Extra promotions repeat work.
 
 12. **I12 — Ambient-IO taint and open-namespace lattice (`TestFormalLeanlexAmbientTaint`)**
@@ -107,11 +107,11 @@ Normal `go test ./...` omits these files because they carry `//go:build formal`.
 
 ## Bounds, assumptions, and what is NOT covered
 
-- **Bounds:** `TestFormalTicketsAdmissionAndQuotas` covers 12 real-flock/real-waiter states across `max_concurrent_checks ∈ {0, 1, 2}`, `max_total_ram_mib ∈ {0, 4}`, and claims `{-1, 0, 1, 2, 4, 5}`; `TestFormalTicketsFIFOOrdering` checks 3 real-goroutine FIFO/drain scenarios; `TestFormalTicketsDeadlineAndCleanup` covers all 6 blocking entry points × 5 exit modes plus released-session rejection; `TestFormalDynamicRamLattice` checks `nextRamEstimate` over `[-2..64]` + large values, `computeDynamicClaimMiB` over `2 × 11 × 11 × 13` tuples (`NaN`/`±Inf` included), 10 decode boundaries, and 9 SQLite transitions; `TestFormalExportDirIsolation` tests 3 `validateInputs` guards, 33 forbidden paths, and 4 disjoint allowed paths on a real git-worktree + symlink fixture.
+- **Bounds:** `TestFormalTicketsAdmissionAndQuotas` covers 15 real-flock/real-waiter states across `max_concurrent_checks ∈ {0, 1, 2}`, `max_total_ram_mib ∈ {0, 4}`, and claims `{-1, 0, 1, 2, 4, 5}` (including `Session.TryUpgradeExclusive`); `TestFormalTicketsFIFOOrdering` checks 3 real-goroutine FIFO/drain scenarios; `TestFormalTicketsDeadlineAndCleanup` covers all 6 blocking entry points × 5 exit modes plus released-session rejection; `TestFormalDynamicRamLattice` checks `nextRamEstimate` over `[-2..64]` + large values, `computeDynamicClaimMiB` over `2 × 11 × 11 × 13` tuples (`NaN`/`±Inf` included), 10 decode boundaries, and 9 SQLite transitions; `TestFormalExportDirIsolation` tests 3 `validateInputs` guards, 33 forbidden paths, and 4 disjoint allowed paths on a real git-worktree + symlink fixture.
 - **Workspace bounds**
   - I7 enumerates 65,536 four-node cases with four choices (absent/plain/all/meta) for each of six possible edges and all module flags. I8 checks all eight triples of two paths.
   - I9 enumerates 81 timestamp assignments on one chain with synthetic artifacts. I10 writes 27 three-record histories using Git and a linked worktree.
-  - I11 checks one root on 27 ordered three-node graphs (absent/plain/all), all module, inspector and prior promotion masks, and eight change or history cases. The reference follows import paths directly.
+  - I11 checks one root on 27 ordered three-node graphs (absent/plain/all), all module, inspector, proof-printer, and prior promotion masks, and ten change or history cases. The reference follows import paths directly.
   - The workspace checks exclude cycles, concurrent edits, arbitrary file formats, multiple simultaneous ripple roots and Lean execution.
 - **Leanlex and toolchain bounds:** I12 checks 60 open-namespace forms × 27 call forms, 9 comment/string/raw-string/guillemet/interpolation boundaries, and 6 × 9 source-trait × execution-site combinations. I13 checks 2 × 6 × 11 × 3 prefix/shadow/head contexts, 2 × 9 × 2 × 4 × 8 × 6 pure-allocator forms, 2 × 15 × 6 × 3 unnamed/linter/`addModuleLinter` forms, and 7 attribute forms. I14 checks 59 keys (all 35 baseline, all 15 secret fragments, donor, unsafe, unknown) × 8 `(inEnv, inRef, inExp)` states. I15 checks 2 × 65 `StripUnsafeToolchainEnv` subsets, 8 × 16 sanitize+strip compositions, 4 `nil`-client host states, and 81 non-nil `clientEnv` states on real temp `settings.toml` and executable fixtures (POSIX). Excludes `ScanHeader` grammar, full `Resolve` sysroot hashing, and `elan` subprocess execution.
 - **Assumptions:** Unix `flock`/`O_NOFOLLOW`/`O_CLOEXEC` semantics hold; filesystem symlinks do not race concurrently during validation (post-validation TOCTOU is outside single-process checks); monotonic-enough wall clocks preserve ticket ID order.

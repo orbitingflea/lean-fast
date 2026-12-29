@@ -79,6 +79,7 @@ type PlannedModule struct {
 	IsTarget               bool                         `json:"is_target"`
 	IsVolatile             bool                         `json:"is_volatile"`
 	InspectsAxioms         bool                         `json:"inspects_axioms,omitempty"`
+	PrintsProofs           bool                         `json:"prints_proofs,omitempty"`
 	NeedsFailClosedNoCache bool                         `json:"needs_fail_closed_no_cache,omitempty"`
 	NeedsExclusiveWorker   bool                         `json:"needs_exclusive_worker,omitempty"`
 	HasAnalysis            bool                         `json:"-"`
@@ -332,6 +333,7 @@ func loadPlannedModule(
 		IsTarget:               isTarget,
 		IsVolatile:             dt.volatile,
 		InspectsAxioms:         an.InspectsAxioms,
+		PrintsProofs:           an.PrintsProofs,
 		NeedsFailClosedNoCache: an.NeedsDirectNoCache(),
 		NeedsExclusiveWorker:   an.ExecutesAmbientIO(),
 		HasAnalysis:            true,
@@ -483,6 +485,10 @@ func classifyCachedOrDonor(
 	}
 	mayHaveSilentSorry := oleanPartsMentionSorryAx(oParts) && (!traceInfo.TraceOK || traceInfo.SorryCount == 0)
 	pm.InitialPlan = PlanLinkDonor
+	var donorSourceHash string
+	if pm.SourceHash != (Hash256{}) {
+		donorSourceHash = pm.SourceHash.Hex()
+	}
 	art := ResolvedModuleArtifact{
 		Module:                  pm.Module,
 		IsModule:                pm.Header.IsModule,
@@ -495,6 +501,7 @@ func classifyCachedOrDonor(
 		PrivateExportHash:       expHash,
 		ModuleAutomationHash:    autoHash,
 		AxiomDigest:             expHash,
+		SourceHash:              donorSourceHash,
 		Unstubbed:               !mayHaveSilentSorry,
 		BackendCompiled:         true,
 		DonorTraceLoaded:        traceInfo.TraceOK,

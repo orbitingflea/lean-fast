@@ -116,6 +116,7 @@ type ResolvedModuleArtifact struct {
 	PrivateExportHash       string             `json:"private_export_hash,omitempty"`
 	ModuleAutomationHash    string             `json:"module_automation_hash"`
 	AxiomDigest             string             `json:"axiom_digest,omitempty"`
+	SourceHash              string             `json:"source_hash,omitempty"`
 	Unstubbed               bool               `json:"unstubbed,omitempty"`
 	BackendCompiled         bool               `json:"backend_compiled,omitempty"`
 	HasStubbedTheorems      bool               `json:"has_stubbed_theorems,omitempty"`
@@ -405,6 +406,7 @@ func MatchCASArtifactWithKey(
 		PrivateExportHash:    meta.PrivateExportHash,
 		ModuleAutomationHash: meta.ModuleAutomationHash,
 		AxiomDigest:          meta.AxiomDigest,
+		SourceHash:           meta.SourceHash,
 		Unstubbed:            meta.Unstubbed,
 		BackendCompiled:      meta.BackendCompiled,
 		HasStubbedTheorems:   meta.HasStubbedTheorems,

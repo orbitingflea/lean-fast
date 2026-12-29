@@ -16,13 +16,14 @@ import (
 	"github.com/orbitingflea/lean-fast/internal/workspace"
 )
 
-const leanStampVersion = 5
+const leanStampVersion = 6
 
 type leanStampPayload struct {
 	V              int                    `json:"v"`
 	IsModule       bool                   `json:"is_module,omitempty"`
 	Prelude        bool                   `json:"prelude,omitempty"`
 	InspectsAxioms bool                   `json:"inspects_axioms,omitempty"`
+	PrintsProofs   bool                   `json:"prints_proofs,omitempty"`
 	Imports        []workspace.ImportSpec `json:"imports,omitempty"`
 }
 
@@ -67,6 +68,7 @@ func encodeLeanStampJSON(pm workspace.PlannedModule) (string, bool) {
 		IsModule:       pm.Header.IsModule,
 		Prelude:        pm.Header.Prelude,
 		InspectsAxioms: pm.InspectsAxioms,
+		PrintsProofs:   pm.PrintsProofs,
 		Imports:        pm.Header.Imports,
 	}
 	raw, err := json.Marshal(p)
@@ -200,6 +202,7 @@ func buildWorkspaceReverseDepsCached(
 		return &workspace.WorkspaceReverseDeps{
 			RevImporters:   map[string][]workspace.WorkspaceModuleNode{},
 			InspectsAxioms: map[string]bool{},
+			PrintsProofs:   map[string]bool{},
 			Headers:        map[string]workspace.ParsedHeader{},
 		}, nil
 	}
@@ -226,6 +229,7 @@ func buildWorkspaceReverseDepsCached(
 	rev := make(map[string][]workspace.WorkspaceModuleNode)
 	seenEdge := make(map[string]map[string]bool)
 	inspects := make(map[string]bool, len(cleanFiles))
+	prints := make(map[string]bool, len(cleanFiles))
 	headers := make(map[string]workspace.ParsedHeader, len(cleanFiles))
 	var pending []store.FileStamp
 
@@ -244,6 +248,7 @@ func buildWorkspaceReverseDepsCached(
 
 		var hdr workspace.ParsedHeader
 		var inspectsAx bool
+		var printsPrf bool
 		usedCache := false
 		if prev, ok := existing[clean]; ok && stampMatchesStat(prev, fiBefore) && len(prev.SHA256) == sha256.Size {
 			if dec, decOK := decodeLeanStampJSON(prev.ImportsJSON); decOK {
@@ -253,6 +258,7 @@ func buildWorkspaceReverseDepsCached(
 					Imports:  dec.Imports,
 				}
 				inspectsAx = dec.InspectsAxioms
+				printsPrf = dec.PrintsProofs
 				usedCache = true
 				if metrics != nil {
 					metrics.hits++
@@ -268,6 +274,7 @@ func buildWorkspaceReverseDepsCached(
 			}
 			an := leanlex.AnalyzeSource(src)
 			inspectsAx = an.InspectsAxioms
+			printsPrf = an.PrintsProofs
 			parsed, hErr := leanlex.ScanHeader(src)
 			if hErr != nil {
 				continue
@@ -282,6 +289,7 @@ func buildWorkspaceReverseDepsCached(
 					IsModule:       hdr.IsModule,
 					Prelude:        hdr.Prelude,
 					InspectsAxioms: inspectsAx,
+					PrintsProofs:   printsPrf,
 					Imports:        hdr.Imports,
 				}); mErr == nil {
 					ino := fsutil.StatInode(fiAfter).Ino
@@ -303,6 +311,9 @@ func buildWorkspaceReverseDepsCached(
 
 		if inspectsAx {
 			inspects[mod] = true
+		}
+		if printsPrf {
+			prints[mod] = true
 		}
 		headers[mod] = hdr
 		node := workspace.WorkspaceModuleNode{Module: mod, AbsFile: clean}
@@ -337,6 +348,7 @@ func buildWorkspaceReverseDepsCached(
 	return &workspace.WorkspaceReverseDeps{
 		RevImporters:   rev,
 		InspectsAxioms: inspects,
+		PrintsProofs:   prints,
 		Headers:        headers,
 	}, nil
 }

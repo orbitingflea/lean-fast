@@ -109,6 +109,66 @@ func (s *Session) Release() error {
 	return s.lease.Release()
 }
 
+// TryUpgradeExclusive atomically converts this active Session into an exclusive
+// Lease when no other session, check, exclusive lease, or exclusive waiter is
+// present. On failure the Session remains active and unchanged.
+func (s *Session) TryUpgradeExclusive(ctx context.Context) (*Lease, *abstract.Failure) {
+	if s == nil || s.lease == nil || s.released.Load() {
+		return nil, fail(abstract.ErrInvalidInput, false, "tickets: session is nil or already released")
+	}
+	if ctx == nil {
+		return nil, fail(abstract.ErrInvalidInput, false, "tickets: invalid context")
+	}
+	if _, err := checkDir(s.cacheDir); err != nil {
+		return nil, failErr(err)
+	}
+	if !flockSupported {
+		return nil, fail(abstract.ErrOther, false, "tickets: file locking is unsupported on this OS")
+	}
+	if f := failCtx(ctx); f != nil {
+		return nil, f
+	}
+	s.lease.mu.Lock()
+	defer s.lease.mu.Unlock()
+	if s.lease.released || s.lease.file == nil || s.released.Load() {
+		return nil, fail(abstract.ErrInvalidInput, false, "tickets: session is nil or already released")
+	}
+	dir := s.lease.ticketsDir
+	gate, timedOut, err := lockGateBounded(ctx, dir, modeRWCreate, false, time.Time{}, true)
+	if err != nil {
+		if f := failCtx(ctx); f != nil {
+			return nil, f
+		}
+		return nil, failErr(err)
+	}
+	if timedOut {
+		return nil, queueTimeoutFail(true, 0)
+	}
+	defer gate.Close()
+	if f := failCtx(ctx); f != nil {
+		return nil, f
+	}
+	st, err := scanTickets(dir, true)
+	if err != nil {
+		return nil, failErr(err)
+	}
+	if f := failCtx(ctx); f != nil {
+		return nil, f
+	}
+	if st.sessions != 1 || st.checks != 0 || st.execs != 0 || st.execWaits != 0 {
+		return nil, queueTimeoutFail(true, 0)
+	}
+	lf, _, lp, err := createTicket(dir, "exec", 0)
+	if err != nil {
+		return nil, failErr(err)
+	}
+	oldPath, oldFile := s.lease.path, s.lease.file
+	s.lease.released, s.lease.file = true, nil
+	s.released.Store(true)
+	_ = removeHeld(oldPath, oldFile)
+	return &Lease{ticketsDir: dir, path: lp, file: lf, claimMiB: 0}, nil
+}
+
 // AcquireSession waits while an exclusive lease or waiter is present.
 func AcquireSession(ctx context.Context, cacheDir string, maxQueueWait time.Duration) (*Session, time.Duration, *abstract.Failure) {
 	return acquireSession(ctx, cacheDir, maxQueueWait, false)

@@ -182,7 +182,7 @@ func validateLFPCv5Payload(raw []byte) bool {
 }
 
 func moduleInspectsAxioms(pm *workspace.PlannedModule) bool {
-	return pm.InspectsAxioms || (!pm.HasAnalysis && leanlex.AnalyzeSource(pm.Source).InspectsAxioms)
+	return pm.InspectsAxioms || pm.PrintsProofs || (!pm.HasAnalysis && leanlex.AnalyzeSource(pm.Source).InspectsAxioms)
 }
 
 func buildAxiomArts(pm *workspace.PlannedModule, resolved map[string]workspace.ResolvedModuleArtifact) []workspace.LocalArtSpec {
