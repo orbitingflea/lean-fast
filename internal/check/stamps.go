@@ -292,9 +292,23 @@ func loadRevDepFileStamps(
 		return existing
 	}
 	sort.Strings(prefixDirs)
+	var keptPrefixes []string
+	for _, dir := range prefixDirs {
+		covered := false
+		for _, prev := range keptPrefixes {
+			if strings.HasPrefix(dir, dirPrefixWithSep(prev)) {
+				groups[prev] = append(groups[prev], groups[dir]...)
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			keptPrefixes = append(keptPrefixes, dir)
+		}
+	}
 
 	existing := make(map[string]store.FileStamp, len(cleanFiles))
-	for _, dir := range prefixDirs {
+	for _, dir := range keptPrefixes {
 		if err := st.VisitFileStampsByPrefix(ctx, dir, func(fs store.FileStamp) {
 			if _, ok := seenFile[fs.Path]; ok {
 				existing[fs.Path] = fs

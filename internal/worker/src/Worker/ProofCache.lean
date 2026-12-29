@@ -648,26 +648,26 @@ partial def sortAuxStubsTopo (postEnv : Environment) (auxDecls : Array AuxThmStu
     let mut idxByName : NameMap Nat := {}
     for i in *...sorted.size do
       idxByName := idxByName.insert sorted[i]!.name i
-    let mut state : Array UInt8 := Array.replicate sorted.size 0
+    let mut visited : Array Bool := Array.replicate sorted.size false
     let mut out : Array AuxThmStub := Array.mkEmpty sorted.size
-    let rec visit (i : Nat) (state : Array UInt8) (out : Array AuxThmStub) :
-        Array UInt8 × Array AuxThmStub := Id.run do
-      if state[i]! != 0 then
-        return (state, out)
+    let rec visit (i : Nat) (visited : Array Bool) (out : Array AuxThmStub) :
+        Array Bool × Array AuxThmStub := Id.run do
+      if visited[i]! then
+        return (visited, out)
       let aux := sorted[i]!
-      let mut st := state.set! i 1
+      let mut vis := visited.set! i true
       let mut acc := out
-      let deps := ((dedupSortNames aux.type.getUsedConstants).filterMap idxByName.find?).qsort (· < ·)
+      let deps := (aux.type.getUsedConstants.filterMap idxByName.find?).qsort (· < ·)
       for d in deps do
-        if st[d]! == 0 then
-          let (st', acc') := visit d st acc
-          st := st'
+        if !vis[d]! then
+          let (vis', acc') := visit d vis acc
+          vis := vis'
           acc := acc'
-      return (st.set! i 2, acc.push aux)
+      return (vis, acc.push aux)
     for i in *...sorted.size do
-      if state[i]! == 0 then
-        let (st', out') := visit i state out
-        state := st'
+      if !visited[i]! then
+        let (vis', out') := visit i visited out
+        visited := vis'
         out := out'
     return out
 
