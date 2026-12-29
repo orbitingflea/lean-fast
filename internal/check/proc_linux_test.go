@@ -578,8 +578,8 @@ func spawnSeparateGroupTree(t *testing.T) (leaderCmd *exec.Cmd, leaderPID int, c
 
 	cmd := exec.Command("sh", "-c", `
 		setsid sh -c '
-			sh -c "printf \"%d\n\" \"\$\$\" > \"\$1.tmp\" && mv \"\$1.tmp\" \"\$1\" && exec sleep 30" _ "$2" &
-			printf "%d\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"
+			sh -c "cat /proc/\$\$/stat > \"\$1.tmp\" && mv \"\$1.tmp\" \"\$1\" && exec sleep 30" _ "$2" &
+			cat /proc/$$/stat > "$1.tmp" && mv "$1.tmp" "$1"
 			exec sleep 30
 		' _ "$1" "$2" &
 		while [ ! -f "$1" ] || [ ! -f "$2" ]; do sleep 0.01; done
@@ -601,6 +601,7 @@ func spawnSeparateGroupTree(t *testing.T) (leaderCmd *exec.Cmd, leaderPID int, c
 			return
 		default:
 		}
+		_ = killProcessTreeProc(cmd.Process.Pid, os.Getpid(), -1, false)
 		_ = cmd.Process.Kill()
 		select {
 		case <-done:
@@ -791,5 +792,205 @@ func TestKillProcessTreeBoundedPidfdAndEMFILEFallback(t *testing.T) {
 				t.Fatalf("leaked %d pidfds after EMFILE fallback", got)
 			}
 		})
+	}
+}
+
+func TestPIDGuardCleanupWithoutRecord(t *testing.T) {
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid not available")
+	}
+	pidFile := filepath.Join(t.TempDir(), "detached.pid")
+	guard := registerPIDCleanup(t, pidFile)
+	cmd := exec.Command("setsid", "-f", "sh", "-c", `cat /proc/$$/stat > "$1.tmp" && mv "$1.tmp" "$1" && exec sleep 30`, "_", pidFile)
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("start detached child: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(pidFile); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(pidFile); err != nil {
+		t.Fatalf("detached child did not write pid file")
+	}
+	guard.killBestEffort()
+	guard.assertDead(t)
+}
+
+func TestKillProcessTreeFallbackDoesNotKillReusedPIDAfterRootReap(t *testing.T) {
+	cases := []struct {
+		name              string
+		sendSigErrAtEntry error
+	}{
+		{name: "traversal_emfile_after_open"},
+		{name: "send_signal_enosys_at_entry", sendSigErrAtEntry: syscall.ENOSYS},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			unrelatedCmd, unrelatedPID, childGuard, grandGuard, done := spawnSeparateGroupTree(t)
+
+			shortCmd := exec.Command("true")
+			if err := shortCmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			reapedFD, err := pidfdOpen(shortCmd.Process.Pid)
+			if err != nil {
+				_ = shortCmd.Wait()
+				t.Skipf("pidfd_open unavailable: %v", err)
+			}
+			if err := shortCmd.Wait(); err != nil {
+				_ = syscall.Close(reapedFD)
+				t.Fatal(err)
+			}
+
+			origOpen, origSig, origClose, origKill := pidfdOpenFn, pidfdSendSignalFn, pidfdCloseFn, killPIDFn
+			var openCalls, sigCalls, killCalls atomic.Int32
+			pidfdOpenFn = func(pid int) (int, error) {
+				if openCalls.Add(1) == 1 && pid == unrelatedPID {
+					return reapedFD, nil
+				}
+				return -1, syscall.EMFILE
+			}
+			pidfdSendSignalFn = func(fd int, sig syscall.Signal) error {
+				if tc.sendSigErrAtEntry != nil {
+					return tc.sendSigErrAtEntry
+				}
+				if fd == reapedFD && sig == 0 && sigCalls.Add(1) <= 2 {
+					return nil
+				}
+				return origSig(fd, sig)
+			}
+			pidfdCloseFn = func(fd int) error {
+				return origClose(fd)
+			}
+			killPIDFn = func(pid int, sig syscall.Signal) error {
+				killCalls.Add(1)
+				return origKill(pid, sig)
+			}
+			t.Cleanup(func() {
+				pidfdOpenFn, pidfdSendSignalFn, pidfdCloseFn, killPIDFn = origOpen, origSig, origClose, origKill
+			})
+
+			err = killProcessTree(unrelatedPID)
+			if !errors.Is(err, syscall.ESRCH) {
+				t.Fatalf("killProcessTree(%d) = %v, want ESRCH", unrelatedPID, err)
+			}
+			if got := killCalls.Load(); got != 0 {
+				t.Fatalf("fallback signaled %d processes after root pidfd was reaped", got)
+			}
+			select {
+			case <-done:
+				t.Fatalf("unrelated process %d exited after fallback", unrelatedPID)
+			default:
+			}
+			if !isPIDAlive(unrelatedPID) {
+				t.Fatalf("unrelated process %d was killed", unrelatedPID)
+			}
+			childPID, ok := readPIDFile(childGuard.pidFile)
+			if !ok || !isPIDAlive(childPID) {
+				t.Fatalf("unrelated child %d was killed", childPID)
+			}
+			grandPID, ok := readPIDFile(grandGuard.pidFile)
+			if !ok || !isPIDAlive(grandPID) {
+				t.Fatalf("unrelated grandchild %d was killed", grandPID)
+			}
+			_ = unrelatedCmd
+		})
+	}
+}
+
+func TestKillProcessTreeFallbackPropagatesDescendantKillError(t *testing.T) {
+	_, leaderPID, childGuard, grandGuard, done := spawnSeparateGroupTree(t)
+	childPID, ok := readPIDFile(childGuard.pidFile)
+	if !ok {
+		t.Fatal("missing child pid")
+	}
+
+	origOpen, origKill := pidfdOpenFn, killPIDFn
+	pidfdOpenFn = func(int) (int, error) { return -1, syscall.ENOSYS }
+	killPIDFn = func(pid int, sig syscall.Signal) error {
+		if pid == childPID {
+			return syscall.EPERM
+		}
+		return origKill(pid, sig)
+	}
+	t.Cleanup(func() {
+		pidfdOpenFn, killPIDFn = origOpen, origKill
+	})
+
+	err := killPGID(leaderPID, leaderPID)
+	if !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("killPGID returned %v, want EPERM for unkillable descendant %d", err, childPID)
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("leader %d did not exit", leaderPID)
+	}
+	grandGuard.assertDead(t)
+	if !isPIDAlive(childPID) {
+		t.Fatalf("expected child %d to remain alive when EPERM was injected", childPID)
+	}
+	childGuard.killBestEffort()
+	childGuard.assertDead(t)
+}
+
+func TestKillProcessTreeUnderRealFDExhaustionHelper(t *testing.T) {
+	if os.Getenv("LEAN_FAST_FD_EXHAUST_HELPER") != "1" {
+		return
+	}
+	_, leaderPID, childGuard, grandGuard, done := spawnSeparateGroupTree(t)
+
+	var lim syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim); err != nil {
+		t.Fatalf("getrlimit: %v", err)
+	}
+	target := uint64(64)
+	if lim.Cur > target {
+		lim.Cur = target
+		if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &lim); err != nil {
+			t.Fatalf("setrlimit: %v", err)
+		}
+	}
+	var fillers []int
+	for {
+		fd, err := syscall.Open("/dev/null", syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			if errors.Is(err, syscall.EMFILE) {
+				break
+			}
+			t.Fatalf("fill fds: %v", err)
+		}
+		fillers = append(fillers, fd)
+	}
+
+	killErr := killPGID(0, leaderPID)
+
+	for _, fd := range fillers {
+		_ = syscall.Close(fd)
+	}
+	if killErr != nil {
+		t.Fatalf("killPGID(0, %d) under real EMFILE returned error: %v", leaderPID, killErr)
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("leader %d did not exit under real EMFILE", leaderPID)
+	}
+	grandGuard.assertDead(t)
+	childGuard.assertDead(t)
+}
+
+func TestKillProcessTreeUnderRealFDExhaustion(t *testing.T) {
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid not available")
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestKillProcessTreeUnderRealFDExhaustionHelper$", "-test.v")
+	cmd.Env = append(os.Environ(), "LEAN_FAST_FD_EXHAUST_HELPER=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("FD exhaustion helper failed: %v\n%s", err, out)
 	}
 }

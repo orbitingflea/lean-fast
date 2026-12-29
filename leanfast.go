@@ -51,16 +51,7 @@ func runCheck(ctx context.Context, cfg abstract.Config, req abstract.CheckReques
 	if ctx == nil {
 		return abstract.CheckResult{Failure: invalidInput("context must not be nil")}
 	}
-	if fail := contextFailure(ctx.Err(), "check"); fail != nil {
-		return abstract.CheckResult{Failure: fail}
-	}
-	if fail := validateConfig(ctx, cfg, cfg.ProjectDir, cfg.CacheDir, cfg.DepCacheDir); fail != nil {
-		return abstract.CheckResult{Failure: fail}
-	}
-	if fail := rejectExecCache(cfg.CacheDir); fail != nil {
-		return abstract.CheckResult{Failure: fail}
-	}
-	return check.Check(ctx, cfg, req)
+	return check.Check(ctx, cfg, req, check.WithBeforeSession(rejectExecCache))
 }
 
 func execFail(f *abstract.Failure) abstract.ExecResult {
@@ -339,7 +330,7 @@ func runClean(ctx context.Context, cfg abstract.Config, req abstract.CleanReques
 		if !cacheExists && !depExists {
 			return abstract.CleanResult{}
 		}
-		if fail := rejectExecCache(abstract.DirPath(cacheDir)); fail != nil {
+		if fail := rejectExecCache(cacheDir); fail != nil {
 			return abstract.CleanResult{Failure: fail}
 		}
 		lease, acqFail := acquireCacheExclusive(ctx, cacheDir, cfg.MaxQueueWait)
@@ -451,16 +442,12 @@ func sameExistingDir(a, b string) bool {
 	return err == nil && fb.IsDir() && os.SameFile(fa, fb)
 }
 
-func rejectExecCache(raw abstract.DirPath) *abstract.Failure {
+func rejectExecCache(cacheDir string) *abstract.Failure {
 	locked := os.Getenv(runner.ExecCacheEnvVar)
 	if locked == "" || !inExec() {
 		return nil
 	}
-	requested, err := fsutil.ResolveCacheDir(string(raw))
-	if err != nil {
-		return nil
-	}
-	if sameExistingDir(locked, requested) || sameExistingDir(filepath.Join(locked, "tickets"), filepath.Join(requested, "tickets")) {
+	if sameExistingDir(locked, cacheDir) || sameExistingDir(filepath.Join(locked, "tickets"), filepath.Join(cacheDir, "tickets")) {
 		return &abstract.Failure{Kind: abstract.ErrRecursiveExec, Message: "parent exec holds the exclusive lock on this cache directory"}
 	}
 	return nil

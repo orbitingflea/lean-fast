@@ -2542,12 +2542,7 @@ func readPIDLog(t *testing.T, logPath string) []int {
 	return pids
 }
 
-func readProcStatDetails(pid int) (ppid, pgrp int, startTime string, ok bool) {
-	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-	if err != nil {
-		return 0, 0, "", false
-	}
-	s := string(raw)
+func parseProcStatDetails(s string) (ppid, pgrp int, startTime string, ok bool) {
 	closeParen := strings.LastIndexByte(s, ')')
 	if closeParen < 0 || closeParen+2 >= len(s) {
 		return 0, 0, "", false
@@ -2565,16 +2560,31 @@ func readProcStatDetails(pid int) (ppid, pgrp int, startTime string, ok bool) {
 	return ppid, pgrp, fields[19], ppid > 0 && pgrp > 0
 }
 
+func readProcStatDetails(pid int) (ppid, pgrp int, startTime string, ok bool) {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0, 0, "", false
+	}
+	return parseProcStatDetails(string(raw))
+}
+
 func readPIDFile(pidFile string) (int, bool) {
+	pid, _, ok := readPIDFileWithStart(pidFile)
+	return pid, ok
+}
+
+func readPIDFileWithStart(pidFile string) (int, string, bool) {
 	raw, err := os.ReadFile(pidFile)
 	if err != nil {
-		return 0, false
+		return 0, "", false
 	}
+	s := strings.TrimSpace(string(raw))
 	var pid int
-	if _, err := fmt.Sscanf(strings.TrimSpace(string(raw)), "%d", &pid); err != nil || pid <= 0 {
-		return 0, false
+	if _, err := fmt.Sscanf(s, "%d", &pid); err != nil || pid <= 0 {
+		return 0, "", false
 	}
-	return pid, true
+	_, _, startTime, _ := parseProcStatDetails(s)
+	return pid, startTime, true
 }
 
 type testPIDGuard struct {
@@ -2614,6 +2624,18 @@ func (g *testPIDGuard) killBestEffort() {
 	g.mu.Lock()
 	pid, wantStart := g.pid, g.startTime
 	g.mu.Unlock()
+	if pid <= 0 || wantStart == "" {
+		filePID, fileStart, ok := readPIDFileWithStart(g.pidFile)
+		if !ok {
+			return
+		}
+		if pid <= 0 {
+			pid = filePID
+		}
+		if wantStart == "" {
+			wantStart = fileStart
+		}
+	}
 	if pid <= 0 || wantStart == "" {
 		return
 	}
@@ -2656,7 +2678,7 @@ func TestDynamicLakefileEvalWatchdogKillsSeparateProcessGroupDescendant(t *testi
 
 	descPIDFile := filepath.Join(root, "desc.pid")
 	descGuard := registerPIDCleanup(t, descPIDFile)
-	script := fmt.Sprintf("#!/bin/sh\nsetsid sh -c 'printf \"%%d\\n\" \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\" && exec sleep 30' _ %s &\nexec sleep 30\n", shellSingleQuote(descPIDFile))
+	script := fmt.Sprintf("#!/bin/sh\nsetsid sh -c 'cat /proc/$$/stat > \"$1.tmp\" && mv \"$1.tmp\" \"$1\" && exec sleep 30' _ %s &\nexec sleep 30\n", shellSingleQuote(descPIDFile))
 	if err := os.WriteFile(filepath.Join(tcRoot, "bin", "lean"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -2735,11 +2757,11 @@ func TestKillPGIDKillsSeparateGroupChildAndReparentedGroupMember(t *testing.T) {
 
 	cmd := exec.Command("sh", "-c", `
 		setsid sh -c '
-			sh -c "printf \"%d\n\" \"\$\$\" > \"\$1.tmp\" && mv \"\$1.tmp\" \"\$1\" && exec sleep 30" _ "$2" &
-			printf "%d\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"
+			sh -c "cat /proc/\$\$/stat > \"\$1.tmp\" && mv \"\$1.tmp\" \"\$1\" && exec sleep 30" _ "$2" &
+			cat /proc/$$/stat > "$1.tmp" && mv "$1.tmp" "$1"
 			exec sleep 30
 		' _ "$1" "$2" &
-		sh -c 'sh -c "printf \"%d\n\" \"\$\$\" > \"\$1.tmp\" && mv \"\$1.tmp\" \"\$1\" && exec sleep 30" _ "$1" &' _ "$3"
+		sh -c 'sh -c "cat /proc/\$\$/stat > \"\$1.tmp\" && mv \"\$1.tmp\" \"\$1\" && exec sleep 30" _ "$1" &' _ "$3"
 		while [ ! -f "$1" ] || [ ! -f "$2" ] || [ ! -f "$3" ]; do sleep 0.01; done
 		: > "$4"
 		exec sleep 30
@@ -2762,6 +2784,7 @@ func TestKillPGIDKillsSeparateGroupChildAndReparentedGroupMember(t *testing.T) {
 			return
 		default:
 		}
+		_ = killPGID(pgid, pid)
 		_ = cmd.Process.Kill()
 		select {
 		case <-done:

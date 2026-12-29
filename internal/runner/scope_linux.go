@@ -150,7 +150,11 @@ func systemdRunArgs(p runParams, slice string, caps systemdRunCaps) []string {
 	return append(args, p.args...)
 }
 
-func (r *scopedRun) killTree(pid int) bool {
+func (r *scopedRun) killTree(proc *os.Process) bool {
+	if proc == nil {
+		return false
+	}
+	pid := proc.Pid
 	p, tracker := r.p, r.tracker
 	dir := tracker.resolveDir(pid)
 	if dir != "" {

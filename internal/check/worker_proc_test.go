@@ -20,6 +20,7 @@ func TestModuleTimeoutWithDetachedOutputPipes(t *testing.T) {
 	bin := filepath.Join(proj, "worker")
 	script := `#!/bin/sh
 setsid -f sh -c '
+  echo detached > detached
   i=0
   while test -f worker && test $i -lt 100; do
     sleep 0.05
@@ -39,7 +40,7 @@ exec sleep 30
 	res := Check(ctx,
 		abstract.Config{ProjectDir: abstract.DirPath(proj), CacheDir: abstract.DirPath(cache)},
 		abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/A.lean"}, ModuleTimeout: 50 * time.Millisecond, SkipReverseDeps: true},
-		WithBaseEnv(env), withWorkerBinary(bin), withTimeoutAfterFiles(&firedAt, filepath.Join(proj, "ready")),
+		WithBaseEnv(env), withWorkerBinary(bin), withTimeoutAfterFiles(&firedAt, filepath.Join(proj, "ready"), filepath.Join(proj, "detached")),
 	)
 	elapsed := time.Since(time.Unix(0, firedAt.Load()))
 	if err := os.Remove(bin); err != nil {

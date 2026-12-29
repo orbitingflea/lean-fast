@@ -46,6 +46,7 @@ type checkOptions struct {
 	stampObserver    func(stampMetrics)
 	claimObserver    func(module string, claimMiB abstract.MiB, isRetry bool)
 	moduleTimeoutCtx func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+	beforeSession    func(cacheDir string) *abstract.Failure
 }
 
 // WithNow overrides the wall clock used for cache timestamps and LRU disk budget
@@ -64,6 +65,14 @@ func WithBaseEnv(env []string) Option {
 	return func(o *checkOptions) {
 		o.hasBaseEnv = true
 		o.baseEnv = append([]string(nil), env...)
+	}
+}
+
+// WithBeforeSession runs fn with the canonical cacheDir immediately before
+// acquiring the shared session lock, aborting without waiting on non-nil failure.
+func WithBeforeSession(fn func(cacheDir string) *abstract.Failure) Option {
+	return func(o *checkOptions) {
+		o.beforeSession = fn
 	}
 }
 
@@ -285,6 +294,12 @@ func Check(ctx context.Context, cfg abstract.Config, req abstract.CheckRequest, 
 
 	if f := failureFromContext(ctx); f != nil {
 		return finish(abstract.CheckResult{Failure: f})
+	}
+
+	if o.beforeSession != nil {
+		if f := o.beforeSession(vin.cacheDir); f != nil {
+			return finish(abstract.CheckResult{Failure: f})
+		}
 	}
 
 	qBudget := &queueBudget{maxWait: cfg.MaxQueueWait}

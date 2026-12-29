@@ -1309,3 +1309,60 @@ exit 0
 		t.Fatalf("normal reset-failed count = %d, want 1:\n%s", strings.Count(log, "reset-failed"), log)
 	}
 }
+
+func TestKillUncappedTreeFallbackUsesProcessHandle(t *testing.T) {
+	origKillPG := killProcessGroupFn
+	t.Cleanup(func() { killProcessGroupFn = origKillPG })
+	killProcessGroupFn = func(int) error { return syscall.EPERM }
+
+	t.Run("kills live child when process group signal fails", func(t *testing.T) {
+		cmd := exec.Command("sleep", "30")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		})
+		if !killUncappedTree(cmd.Process) {
+			t.Fatal("expected fallback kill on live child to succeed")
+		}
+		waitDone := make(chan error, 1)
+		go func() { waitDone <- cmd.Wait() }()
+		select {
+		case err := <-waitDone:
+			if err == nil {
+				t.Fatal("expected child to exit from SIGKILL")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("child did not exit after fallback kill")
+		}
+	})
+
+	t.Run("does not signal reused pid after reap", func(t *testing.T) {
+		unrelated := exec.Command("sleep", "30")
+		if err := unrelated.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = unrelated.Process.Kill()
+			_ = unrelated.Wait()
+		})
+
+		reaped := exec.Command("true")
+		if err := reaped.Start(); err != nil {
+			t.Fatal(err)
+		}
+		if err := reaped.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		reaped.Process.Pid = unrelated.Process.Pid
+
+		if killUncappedTree(reaped.Process) {
+			t.Fatal("expected fallback kill on already-reaped process handle to return false")
+		}
+		if err := syscall.Kill(unrelated.Process.Pid, 0); err != nil {
+			t.Fatalf("unrelated process %d was signaled after reap: %v", unrelated.Process.Pid, err)
+		}
+	})
+}

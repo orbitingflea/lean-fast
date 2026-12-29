@@ -1219,19 +1219,40 @@ func TestExecNestedCacheOperations(t *testing.T) {
 			t.Errorf("symlinked-tickets dry run = %+v", f)
 		}
 
-		// Canceled, expired, and invalid-config requests take precedence over ErrRecursiveExec.
-		cCtx, cancel := context.WithCancel(ctx)
-		cancel()
-		if f := leanfast.Check(cCtx, cfg, checkReq).Failure; f == nil || f.Kind != abstract.ErrCanceled {
-			t.Errorf("canceled same-cache check = %+v, want ErrCanceled", f)
-		}
-		dCtx, dCancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
-		defer dCancel()
-		if f := leanfast.Check(dCtx, cfg, checkReq).Failure; f == nil || f.Kind != abstract.ErrTimedOut || !f.Retryable {
-			t.Errorf("expired same-cache check = %+v, want retryable ErrTimedOut", f)
-		}
-		if f := leanfast.Check(ctx, abstract.Config{ProjectDir: ".", MaxQueueWait: -time.Second}, checkReq).Failure; f == nil || f.Kind != abstract.ErrInvalidInput {
-			t.Errorf("negative queue wait same-cache check = %+v, want ErrInvalidInput", f)
+		// Canceled, expired, and invalid-input requests take precedence over ErrRecursiveExec.
+		for _, tc := range []struct {
+			name string
+			cfg  abstract.Config
+		}{
+			{name: "same-cache", cfg: cfg},
+			{name: "symlinked-tickets", cfg: sharedTicketsCfg},
+		} {
+			cCtx, cancel := context.WithCancel(ctx)
+			cancel()
+			if f := leanfast.Check(cCtx, tc.cfg, checkReq).Failure; f == nil || f.Kind != abstract.ErrCanceled {
+				t.Errorf("canceled %s check = %+v, want ErrCanceled", tc.name, f)
+			}
+			dCtx, dCancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+			if f := leanfast.Check(dCtx, tc.cfg, checkReq).Failure; f == nil || f.Kind != abstract.ErrTimedOut || !f.Retryable {
+				t.Errorf("expired %s check = %+v, want retryable ErrTimedOut", tc.name, f)
+			}
+			dCancel()
+			negQueueCfg := tc.cfg
+			negQueueCfg.MaxQueueWait = -time.Second
+			if f := leanfast.Check(ctx, negQueueCfg, checkReq).Failure; f == nil || f.Kind != abstract.ErrInvalidInput {
+				t.Errorf("negative queue wait %s check = %+v, want ErrInvalidInput", tc.name, f)
+			}
+			missingProjCfg := tc.cfg
+			missingProjCfg.ProjectDir = ""
+			if f := leanfast.Check(ctx, missingProjCfg, checkReq).Failure; f == nil || f.Kind != abstract.ErrInvalidInput {
+				t.Errorf("missing project_dir %s check = %+v, want ErrInvalidInput", tc.name, f)
+			}
+			if f := leanfast.Check(ctx, tc.cfg, abstract.CheckRequest{CheckAll: true, ModuleTimeout: -time.Second}).Failure; f == nil || f.Kind != abstract.ErrInvalidInput {
+				t.Errorf("negative module_timeout %s check = %+v, want ErrInvalidInput", tc.name, f)
+			}
+			if f := leanfast.Check(ctx, tc.cfg, abstract.CheckRequest{}).Failure; f == nil || f.Kind != abstract.ErrInvalidInput {
+				t.Errorf("empty targets %s check = %+v, want ErrInvalidInput", tc.name, f)
+			}
 		}
 
 		cfg.CacheDir = "other"

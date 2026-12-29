@@ -39,7 +39,7 @@ type superviseConfig struct {
 	params      runParams
 	beforeStart func()
 	onStart     func(pid int) (stop func())
-	killTree    func(pid int) bool
+	killTree    func(proc *os.Process) bool
 }
 
 func checkExecutablePerm(path string, info os.FileInfo) error {
@@ -122,15 +122,20 @@ func killProcessGroup(pgid int) error {
 	return err
 }
 
-func killUncappedTree(pid int) bool {
-	err := killProcessGroup(pid)
+var killProcessGroupFn = killProcessGroup
+
+func killUncappedTree(proc *os.Process) bool {
+	if proc == nil {
+		return false
+	}
+	err := killProcessGroupFn(proc.Pid)
 	if err == nil {
 		return true
 	}
 	if errors.Is(err, os.ErrProcessDone) {
 		return false
 	}
-	return syscall.Kill(pid, syscall.SIGKILL) == nil
+	return proc.Kill() == nil
 }
 
 func attachStdio(cmd *exec.Cmd, p runParams) (stdoutBuf, stderrBuf *limitedBuffer) {
@@ -172,7 +177,7 @@ func superviseUnix(ctx context.Context, sc superviseConfig) (procExit, error) {
 		cmd = exec.CommandContext(killCtx, sc.bin, sc.args...)
 		cmd.WaitDelay = pipeWaitDelay
 		cmd.Cancel = func() error {
-			if sc.killTree(cmd.Process.Pid) {
+			if sc.killTree(cmd.Process) {
 				killInvoked.Store(true)
 				return nil
 			}
@@ -214,7 +219,7 @@ func superviseUnix(ctx context.Context, sc superviseConfig) (procExit, error) {
 	return exit, nil
 }
 
-func waitWithJobControl(ctx context.Context, timeout time.Duration, cmd *exec.Cmd, ttyFile *os.File, ownPGID int, killTree func(int) bool, reason *atomic.Int32, killInvoked *atomic.Bool) procExit {
+func waitWithJobControl(ctx context.Context, timeout time.Duration, cmd *exec.Cmd, ttyFile *os.File, ownPGID int, killTree func(*os.Process) bool, reason *atomic.Int32, killInvoked *atomic.Bool) procExit {
 	pid := cmd.Process.Pid
 	defer func() { _ = cmd.Process.Release() }()
 	restoreTTY := handoffForegroundTTY(ttyFile, ownPGID, pid)
@@ -229,7 +234,7 @@ func waitWithJobControl(ctx context.Context, timeout time.Duration, cmd *exec.Cm
 		if reaped {
 			return
 		}
-		if killTree(pid) {
+		if killTree(cmd.Process) {
 			killInvoked.Store(true)
 		}
 	})
