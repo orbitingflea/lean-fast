@@ -622,34 +622,15 @@ func TestResolveRefreshesCoreFileMetadataAfterWalk(t *testing.T) {
 			}
 
 			// Replace the target file during the walk/prefetch window (after pre-walk checks,
-			// before prefetchWG.Wait completes).
+			// before prefetchWG.Wait completes). The replacement changes the byte length,
+			// so StrictFileStamp changes on the first write.
 			var hookErr error
 			cache.onPrefetchDir = func(string) {
-				var prev fsutil.StrictFileStamp
-				havePrev := false
-				if info, sErr := os.Stat(targetPath); sErr == nil {
-					prev, havePrev = fsutil.StrictStampFromStat(info)
+				if wErr := os.WriteFile(targetPath, tc.v2, tc.mode); wErr != nil {
+					hookErr = wErr
+					return
 				}
-				for range 50 {
-					if wErr := os.WriteFile(targetPath, tc.v2, tc.mode); wErr != nil {
-						hookErr = wErr
-						return
-					}
-					if cErr := os.Chmod(targetPath, tc.mode); cErr != nil {
-						hookErr = cErr
-						return
-					}
-					if !havePrev {
-						return
-					}
-					if info, sErr := os.Stat(targetPath); sErr == nil {
-						if st, ok := fsutil.StrictStampFromStat(info); ok && st != prev {
-							return
-						}
-					}
-					time.Sleep(2 * time.Millisecond)
-				}
-				hookErr = os.ErrDeadlineExceeded
+				hookErr = os.Chmod(targetPath, tc.mode)
 			}
 			tc2, err := Resolve(context.Background(), proj, ResolveOptions{ClientEnv: env, DigestCache: cache})
 			if hookErr != nil {

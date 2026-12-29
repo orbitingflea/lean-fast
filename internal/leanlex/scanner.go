@@ -330,12 +330,9 @@ func SlashPathToModule(slashNoExt string) string {
 	return FormatModuleSegments(strings.Split(slashNoExt, "/"))
 }
 
-func isIdentStartRune(r rune) bool {
-	return r == '_' || unicode.IsLetter(r) || (0x2100 <= r && r <= 0x214f)
-}
-
 func isIdentRune(r rune) bool {
-	return isIdentStartRune(r) || r == '\'' || r == '!' || r == '?' || unicode.IsNumber(r)
+	return r == '_' || r == '\'' || r == '!' || r == '?' || unicode.IsLetter(r) || unicode.IsNumber(r) ||
+		(0x2100 <= r && r <= 0x214f)
 }
 
 func isHashCmdRune(r rune) bool {
@@ -345,6 +342,15 @@ func isHashCmdRune(r rune) bool {
 func scanHashCmdEnd(s string, start int) int {
 	if start < 0 || start >= len(s) || s[start] != '#' {
 		return start
+	}
+	rem := s[start:]
+	switch {
+	case strings.HasPrefix(rem, "#eval!"):
+		return start + len("#eval!")
+	case strings.HasPrefix(rem, "#eval") && (len(rem) == len("#eval") || rem[len("#eval")] != '_'):
+		return start + len("#eval")
+	case strings.HasPrefix(rem, "#guard") && (len(rem) == len("#guard") || rem[len("#guard")] != '_'):
+		return start + len("#guard")
 	}
 	end := start + 1
 	for end < len(s) {
@@ -356,9 +362,6 @@ func scanHashCmdEnd(s string, start int) int {
 	}
 	if end == start+1 {
 		return start
-	}
-	if s[start:end] == "#eval" && end < len(s) && s[end] == '!' {
-		end++
 	}
 	return end
 }
@@ -386,39 +389,35 @@ func containsEvalHashCmd(s string) bool {
 	return false
 }
 
+func hasEvalOrGuardPrefixAtEnd(s string, i int) bool {
+	return strings.HasSuffix(s[:i], "#eval!") ||
+		strings.HasSuffix(s[:i], "#eval") ||
+		strings.HasSuffix(s[:i], "#guard")
+}
+
 func prevContinuesIdent(s string, i int) bool {
-	if i <= 0 {
+	if i <= 0 || hasEvalOrGuardPrefixAtEnd(s, i) {
 		return false
 	}
-	r, sz := utf8.DecodeLastRuneInString(s[:i])
+	r, _ := utf8.DecodeLastRuneInString(s[:i])
 	if r == '.' {
 		return true
 	}
 	if !isIdentRune(r) {
 		return false
 	}
-	j := i - sz
-	hasStart := isIdentStartRune(r)
-	for j > 0 {
-		pr, psz := utf8.DecodeLastRuneInString(s[:j])
-		if !isIdentRune(pr) {
-			if pr == '#' {
-				cmdEnd := scanHashCmdEnd(s, j-psz)
-				if cmdEnd > i {
-					return true
-				}
-				if cmdEnd > j-psz {
-					return prevContinuesIdent(s[cmdEnd:], i-cmdEnd)
-				}
-			}
-			break
-		}
-		if isIdentStartRune(pr) {
-			hasStart = true
-		}
-		j -= psz
+	if r != '!' && r != '?' {
+		return true
 	}
-	return hasStart
+	j := i
+	for j > 0 && (s[j-1] == '!' || s[j-1] == '?') {
+		j--
+	}
+	if j == 0 || hasEvalOrGuardPrefixAtEnd(s, j) {
+		return false
+	}
+	pr, _ := utf8.DecodeLastRuneInString(s[:j])
+	return isIdentRune(pr)
 }
 
 func nextContinuesIdent(s string, i int) bool {
