@@ -45,14 +45,15 @@ func TestLeanIdentifierBoundaries(t *testing.T) {
 	if a := AnalyzeSource([]byte("αrun_cmd native_decide' IO.FS.readFileα IO.getEnv' k")); a.HasEvalOrRunCmd || a.HasNativeDecide || a.HasUnkeyedAmbientIO() {
 		t.Errorf("matched part of an identifier: %+v", a)
 	}
-	if a := AnalyzeSource([]byte("#eval_unsafe\n#print_macro\n#my_attribute [init f] x\n#eval_msgs\n")); a.HasEvalOrRunCmd || a.HasUnsafeOrExtern || a.DefinesMetaprogram || a.HasImpureInit {
-		t.Errorf("hash command name leaked inner keyword or matched extended command: %+v", a)
+	if a := AnalyzeSource([]byte("#eval_unsafe\n#print_macro\n#my_attribute [init f] x\n")); a.HasUnsafeOrExtern || a.DefinesMetaprogram || a.HasImpureInit {
+		t.Errorf("hash command name leaked inner keyword: %+v", a)
 	}
 	for _, cmd := range []string{
 		"#eval! 1",
 		`#eval!IO.FS.readFile "input.txt"`,
 		"#eval1 + 2",
 		"#evalIO.monoMsNow",
+		"#eval_readColor",
 		"#guard!false",
 		"#guard.true",
 		"#guard'a' == 'a'",
@@ -64,7 +65,7 @@ func TestLeanIdentifierBoundaries(t *testing.T) {
 			t.Errorf("missed evaluation in %q: %+v", cmd, a)
 		}
 	}
-	for _, cmd := range []string{"#guard_msgs in #check 1", "#guard_expr 1 = 1", "#guard_panic in #check 1", "#eval_msgs 1"} {
+	for _, cmd := range []string{"#guard_msgs in #check 1", "#guard_expr 1 = 1", "#guard_panic in #check 1"} {
 		if a := AnalyzeSource([]byte(cmd)); a.HasEvalOrRunCmd {
 			t.Errorf("false positive HasEvalOrRunCmd in %q: %+v", cmd, a)
 		}

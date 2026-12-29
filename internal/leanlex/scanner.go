@@ -347,7 +347,7 @@ func scanHashCmdEnd(s string, start int) int {
 	switch {
 	case strings.HasPrefix(rem, "#eval!"):
 		return start + len("#eval!")
-	case strings.HasPrefix(rem, "#eval") && (len(rem) == len("#eval") || rem[len("#eval")] != '_'):
+	case strings.HasPrefix(rem, "#eval"):
 		return start + len("#eval")
 	case strings.HasPrefix(rem, "#guard") && (len(rem) == len("#guard") || rem[len("#guard")] != '_'):
 		return start + len("#guard")
