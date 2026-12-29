@@ -108,9 +108,10 @@ func TestResolveMockToolchainStrictTree(t *testing.T) {
 }
 
 type mockToolchainCache struct {
-	mu           sync.Mutex
-	prefetchDirs []string
-	data         map[string]struct {
+	mu            sync.Mutex
+	prefetchDirs  []string
+	onPrefetchDir func(dir string)
+	data          map[string]struct {
 		stamp fsutil.StrictFileStamp
 		sum   fsutil.Hash256
 	}
@@ -131,7 +132,12 @@ func newMockToolchainCache() *mockToolchainCache {
 func (m *mockToolchainCache) PrefetchDir(dir string) {
 	m.mu.Lock()
 	m.prefetchDirs = append(m.prefetchDirs, dir)
+	fn := m.onPrefetchDir
+	m.onPrefetchDir = nil
 	m.mu.Unlock()
+	if fn != nil {
+		fn(dir)
+	}
 }
 
 func (m *mockToolchainCache) PrefetchPaths([]string) {}
@@ -562,5 +568,103 @@ func TestResolveToolchainSummaryCache(t *testing.T) {
 	if raceCache.summaryHits != beforeSumHits || raceCache.summaryMisses != beforeSumMisses ||
 		raceCache.summaryStores != beforeSumStores || len(raceCache.prefetchDirs) != beforePrefetch {
 		t.Fatalf("BypassCache touched summary cache unexpectedly")
+	}
+}
+
+func TestResolveRefreshesCoreFileMetadataAfterWalk(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("StrictFileStamp requires linux or darwin")
+	}
+	for _, tc := range []struct {
+		name string
+		rel  string
+		mode os.FileMode
+		v1   []byte
+		v2   []byte
+	}{
+		{name: "leanc", rel: filepath.Join("bin", "leanc"), mode: 0o755, v1: []byte("#!/bin/sh\n# leanc-v1\n"), v2: []byte("#!/bin/sh\n# leanc-v2-replaced\n")},
+		{name: "lean", rel: filepath.Join("bin", "lean"), mode: 0o755, v1: []byte("#!/bin/sh\n# lean-v1\n"), v2: []byte("#!/bin/sh\n# lean-v2-replaced\n")},
+		{name: "init_olean", rel: filepath.Join("lib", "lean", "Init.olean"), mode: 0o644, v1: []byte("init-v1"), v2: []byte("init-v2-replaced")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeElan := t.TempDir()
+			mockID := "leanprover/lean4:v4.36.0-replace-" + tc.name
+			sys := filepath.Join(fakeElan, "toolchains", SanitizeToolchainID(mockID))
+			for _, sub := range []string{"bin", filepath.Join("lib", "lean")} {
+				if err := os.MkdirAll(filepath.Join(sys, sub), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, exe := range []string{"lean", "leanc"} {
+				if err := os.WriteFile(filepath.Join(sys, "bin", exe), []byte("#!/bin/sh\n# "+exe+"-v1\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(sys, "lib", "lean", "Init.olean"), []byte("init-v1"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			targetPath := filepath.Join(sys, tc.rel)
+			if err := os.WriteFile(targetPath, tc.v1, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+
+			proj := t.TempDir()
+			if err := os.WriteFile(filepath.Join(proj, "lean-toolchain"), []byte(mockID+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			env := map[string]string{"ELAN_HOME": fakeElan}
+			cache := newMockToolchainCache()
+
+			// Warm the per-file digest cache with the initial executable/file stamps.
+			tc1, err := Resolve(context.Background(), proj, ResolveOptions{ClientEnv: env, DigestCache: cache})
+			if err != nil {
+				t.Fatalf("Resolve(warm): %v", err)
+			}
+
+			// Replace the target file during the walk/prefetch window (after pre-walk checks,
+			// before prefetchWG.Wait completes).
+			var hookErr error
+			cache.onPrefetchDir = func(string) {
+				var prev fsutil.StrictFileStamp
+				havePrev := false
+				if info, sErr := os.Stat(targetPath); sErr == nil {
+					prev, havePrev = fsutil.StrictStampFromStat(info)
+				}
+				for range 50 {
+					if wErr := os.WriteFile(targetPath, tc.v2, tc.mode); wErr != nil {
+						hookErr = wErr
+						return
+					}
+					if cErr := os.Chmod(targetPath, tc.mode); cErr != nil {
+						hookErr = cErr
+						return
+					}
+					if !havePrev {
+						return
+					}
+					if info, sErr := os.Stat(targetPath); sErr == nil {
+						if st, ok := fsutil.StrictStampFromStat(info); ok && st != prev {
+							return
+						}
+					}
+					time.Sleep(2 * time.Millisecond)
+				}
+				hookErr = os.ErrDeadlineExceeded
+			}
+			tc2, err := Resolve(context.Background(), proj, ResolveOptions{ClientEnv: env, DigestCache: cache})
+			if hookErr != nil {
+				t.Fatalf("replace %s during walk: %v", tc.name, hookErr)
+			}
+			if err != nil {
+				t.Fatalf("Resolve(after replace): %v", err)
+			}
+			raw2, err := Resolve(context.Background(), proj, ResolveOptions{ClientEnv: env, BypassCache: true})
+			if err != nil {
+				t.Fatalf("Resolve(raw2): %v", err)
+			}
+			if tc2.Digest != raw2.Digest || tc2.Digest == tc1.Digest {
+				t.Fatalf("stale cached digest after %s replaced during walk: got %s, want %s (old %s)", tc.name, tc2.Digest.Hex(), raw2.Digest.Hex(), tc1.Digest.Hex())
+			}
+		})
 	}
 }

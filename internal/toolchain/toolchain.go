@@ -127,22 +127,29 @@ func canReuseToolchainDigest(rawID, realSys string, reuse *Toolchain) bool {
 	return err == nil && reuseReal == realSys
 }
 
+func statCoreToolchainFiles(rawID, leanBin, leancBin, initOlean string) (leanInfo, leancInfo, initInfo fs.FileInfo, err error) {
+	leanInfo, err = verifyExecutable(leanBin)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("toolchain %q missing lean binary: %w", rawID, err)
+	}
+	leancInfo, err = verifyExecutable(leancBin)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("toolchain %q missing leanc binary: %w", rawID, err)
+	}
+	initInfo, err = os.Stat(initOlean)
+	if err != nil || initInfo.IsDir() {
+		return nil, nil, nil, fmt.Errorf("toolchain %q missing %s", rawID, initOlean)
+	}
+	return leanInfo, leancInfo, initInfo, nil
+}
+
 func computeToolchainDigest(rawID, realSys string, sys SysrootDir, hashOpts fsutil.HashOptions) (fsutil.Hash256, error) {
 	libLeanDir := string(sys.LibLeanDir())
 
 	leanBin, leancBin := sys.BinLean(), sys.BinLeanc()
-	leanInfo, err := verifyExecutable(leanBin)
-	if err != nil {
-		return fsutil.Hash256{}, fmt.Errorf("toolchain %q missing lean binary: %w", rawID, err)
-	}
-	leancInfo, err := verifyExecutable(leancBin)
-	if err != nil {
-		return fsutil.Hash256{}, fmt.Errorf("toolchain %q missing leanc binary: %w", rawID, err)
-	}
 	initOlean := filepath.Join(libLeanDir, "Init.olean")
-	initInfo, err := os.Stat(initOlean)
-	if err != nil || initInfo.IsDir() {
-		return fsutil.Hash256{}, fmt.Errorf("toolchain %q missing %s", rawID, initOlean)
+	if _, _, _, err := statCoreToolchainFiles(rawID, leanBin, leancBin, initOlean); err != nil {
+		return fsutil.Hash256{}, err
 	}
 
 	var summaryCache ToolchainDigestSummaryCache
@@ -164,6 +171,11 @@ func computeToolchainDigest(rawID, realSys string, sys SysrootDir, hashOpts fsut
 	prefetchWG.Wait()
 	if err != nil {
 		return fsutil.Hash256{}, fmt.Errorf("walk toolchain lib dir %s: %w", libLeanDir, err)
+	}
+
+	leanInfo, leancInfo, initInfo, err := statCoreToolchainFiles(rawID, leanBin, leancBin, initOlean)
+	if err != nil {
+		return fsutil.Hash256{}, err
 	}
 
 	extraBins := []namedToolchainFile{{name: filepath.Base(leancBin), path: leancBin, info: leancInfo}}
