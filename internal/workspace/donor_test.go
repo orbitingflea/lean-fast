@@ -1471,4 +1471,20 @@ func TestChooseDonorSkipsIncompatibleManifestBaseline(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("installed_packages_mismatched_rev_falls_back_to_compatible_primary", func(t *testing.T) {
+		mustWriteFile(t, filepath.Join(recorded, "lake-manifest.json"), manifestRev2)
+		mustWriteFile(t, filepath.Join(recorded, ".lake", "packages", "dep", ".lake", "build", "lib", "lean", "Dep.olean"), "old-dep")
+		primaryDepLib := filepath.Join(primary, ".lake", "packages", "dep", ".lake", "build", "lib", "lean")
+		mustWriteFile(t, filepath.Join(primaryDepLib, "Dep.olean"), "new-dep")
+
+		got, dirs, _, ol, missing, err := resolveDonorAndPackages(t.Context(), cache, wt, wt, Toolchain{RawID: "tc"}, wtManifest, "", "", recorded, primary)
+		if err != nil || got != mustEvalSymlinks(t, primary) || ol != primaryLib || len(missing) != 0 {
+			t.Fatalf("donor=%q ol=%q missing=%v err=%v, want donor=%q ol=%q missing=[]", got, ol, missing, err, primary, primaryLib)
+		}
+		wantDepLib := mustEvalSymlinks(t, primaryDepLib)
+		if len(dirs) != 1 || string(dirs[0]) != wantDepLib {
+			t.Fatalf("PackageSearchDirs = %v, want [%s]", dirs, wantDepLib)
+		}
+	})
 }

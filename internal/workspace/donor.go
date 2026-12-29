@@ -196,6 +196,8 @@ func chooseDonor(
 		manifestOK bool
 	}
 	var fallbacks []fallback
+	var incompatibleDonor string
+	var incompatibleManifest *manifestInfo
 	seenCand := make(map[string]bool)
 	for _, c := range cands {
 		realD, err := toolchain.CanonicalPathAllowMissingTail(c.path)
@@ -233,8 +235,18 @@ func chooseDonor(
 		manifestOK := dmErr == nil || errors.Is(dmErr, os.ErrNotExist)
 		pkgsDir := resolvePackagesDirPath(realD, dm)
 		localBuild := filepath.Join(realD, ".lake", "build", "lib", "lean")
-		if isDir(pkgsDir) || isDir(localBuild) || c.strict {
+		if c.strict {
 			return realD, dm, nil
+		}
+		if isDir(pkgsDir) || isDir(localBuild) {
+			if projRoot == "" || (manifestOK && donorManifestMatchesWorktree(projRoot, realD, wtManifest, dm)) {
+				return realD, dm, nil
+			}
+			if incompatibleDonor == "" {
+				incompatibleDonor = realD
+				incompatibleManifest = dm
+			}
+			continue
 		}
 		candOvDir, _, _, ovErr := overlayPaths(cacheRoot, realD)
 		if ovErr == nil && realD != canonicalWT && hasDonorBaseline(candOvDir) {
@@ -254,6 +266,9 @@ func chooseDonor(
 				return f.root, f.manifest, nil
 			}
 		}
+	}
+	if incompatibleDonor != "" {
+		return incompatibleDonor, incompatibleManifest, nil
 	}
 	return "", nil, nil
 }
