@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/orbitingflea/lean-fast/internal/fsutil"
@@ -917,6 +918,15 @@ func nextEpoch(gen *uint32, stamp []uint32) uint32 {
 	return *gen
 }
 
+type scannedRevDepFile struct {
+	clean          string
+	mod            string
+	hdr            ParsedHeader
+	hasHeader      bool
+	inspectsAxioms bool
+	printsProofs   bool
+}
+
 // buildWorkspaceReverseDeps scans all workspace Lean files to construct reverse importer edges.
 func buildWorkspaceReverseDeps(layout *ProjectLayout) (*WorkspaceReverseDeps, error) {
 	if layout == nil || layout.ProjectRoot == "" || (layout.PackageName == "" && len(layout.Libs) == 0) {
@@ -931,36 +941,69 @@ func buildWorkspaceReverseDeps(layout *ProjectLayout) (*WorkspaceReverseDeps, er
 	if err != nil {
 		return nil, err
 	}
+	results := make([]scannedRevDepFile, len(files))
+	if len(files) > 0 {
+		workers := min(walkLeanWorkers(), len(files))
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for {
+					i := int(nextIdx.Add(1) - 1)
+					if i >= len(files) {
+						return
+					}
+					clean := filepath.Clean(files[i])
+					src, rErr := os.ReadFile(clean)
+					if rErr != nil {
+						continue
+					}
+					mod, _ := MapFileToModule(layout, clean)
+					if mod == "" {
+						continue
+					}
+					an := leanlex.AnalyzeSource(src)
+					res := scannedRevDepFile{
+						clean:          clean,
+						mod:            mod,
+						inspectsAxioms: an.InspectsAxioms,
+						printsProofs:   an.PrintsProofs,
+					}
+					if hdr, hErr := leanlex.ScanHeader(src); hErr == nil {
+						res.hdr = hdr
+						res.hasHeader = true
+					}
+					results[i] = res
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
 	rev := make(map[string][]WorkspaceModuleNode)
 	seenEdge := make(map[string]map[string]bool)
 	inspects := make(map[string]bool, len(files))
 	prints := make(map[string]bool, len(files))
 	headers := make(map[string]ParsedHeader, len(files))
-	for _, f := range files {
-		clean := filepath.Clean(f)
-		src, rErr := os.ReadFile(clean)
-		if rErr != nil {
+	for _, r := range results {
+		if r.mod == "" {
 			continue
 		}
-		mod, _ := MapFileToModule(layout, clean)
-		if mod == "" {
+		if r.inspectsAxioms {
+			inspects[r.mod] = true
+		}
+		if r.printsProofs {
+			prints[r.mod] = true
+		}
+		if !r.hasHeader {
 			continue
 		}
-		an := leanlex.AnalyzeSource(src)
-		if an.InspectsAxioms {
-			inspects[mod] = true
-		}
-		if an.PrintsProofs {
-			prints[mod] = true
-		}
-		hdr, hErr := leanlex.ScanHeader(src)
-		if hErr != nil {
-			continue
-		}
-		headers[mod] = hdr
-		node := WorkspaceModuleNode{Module: mod, AbsFile: clean}
-		for _, imp := range hdr.Imports {
-			if imp.Module == "" || imp.Module == mod {
+		headers[r.mod] = r.hdr
+		node := WorkspaceModuleNode{Module: r.mod, AbsFile: r.clean}
+		for _, imp := range r.hdr.Imports {
+			if imp.Module == "" || imp.Module == r.mod {
 				continue
 			}
 			mSeen := seenEdge[imp.Module]
@@ -968,8 +1011,8 @@ func buildWorkspaceReverseDeps(layout *ProjectLayout) (*WorkspaceReverseDeps, er
 				mSeen = make(map[string]bool)
 				seenEdge[imp.Module] = mSeen
 			}
-			if !mSeen[mod] {
-				mSeen[mod] = true
+			if !mSeen[r.mod] {
+				mSeen[r.mod] = true
 				rev[imp.Module] = append(rev[imp.Module], node)
 			}
 		}

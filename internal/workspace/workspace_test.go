@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1511,5 +1513,89 @@ func TestPrintRequiresUnstubbedImports(t *testing.T) {
 		if !planModuleByName(t, plan, mod).RequireUnstubbed {
 			t.Errorf("#print needs unstubbed %s", mod)
 		}
+	}
+}
+
+func TestParallelWalkAndReverseDepsDeterministic(t *testing.T) {
+	ws := t.TempDir()
+	mustWriteFile(t, filepath.Join(ws, "lakefile.lean"), "-- skip me\n")
+	mustWriteFile(t, filepath.Join(ws, ".git", "Skip.lean"), "def skip := 0\n")
+	mustWriteFile(t, filepath.Join(ws, ".lake", "Skip.lean"), "def skip := 0\n")
+	mustWriteFile(t, filepath.Join(ws, ".worktrees", "Skip.lean"), "def skip := 0\n")
+	mustWriteFile(t, filepath.Join(ws, ".github", "Skip.lean"), "def skip := 0\n")
+	mustWriteFile(t, filepath.Join(ws, "Demo", "README.txt"), "ignore\n")
+	mustWriteFile(t, filepath.Join(ws, "Demo", "Base.lean"), "theorem foo : True := trivial\n")
+
+	const dirCount = 8
+	const perDir = 20
+	wantCount := 1 + dirCount*perDir
+	for d := range dirCount {
+		for f := range perDir {
+			rel := filepath.Join("Demo", fmt.Sprintf("Sub%02d", d), fmt.Sprintf("M%02d.lean", f))
+			var body strings.Builder
+			body.WriteString("import Demo.Base\n")
+			if f == 0 {
+				body.WriteString("#print axioms foo\n")
+			}
+			if f == 1 {
+				body.WriteString("#print foo\n")
+			}
+			body.WriteString("def x : Nat := 1\n")
+			mustWriteFile(t, filepath.Join(ws, rel), body.String())
+		}
+	}
+
+	got1, err := walkLeanDir(ws)
+	if err != nil {
+		t.Fatalf("walkLeanDir(ws): %v", err)
+	}
+	got2, err := walkLeanDir(ws)
+	if err != nil {
+		t.Fatalf("walkLeanDir(ws) repeat: %v", err)
+	}
+	if len(got1) != wantCount {
+		t.Fatalf("walkLeanDir len = %d, want %d", len(got1), wantCount)
+	}
+	if !slices.Equal(got1, got2) || !slices.IsSorted(got1) {
+		t.Fatalf("walkLeanDir output must be sorted and deterministic")
+	}
+
+	singleFile := filepath.Join(ws, "Demo", "Base.lean")
+	single, err := walkLeanDir(singleFile)
+	if err != nil || len(single) != 1 || single[0] != singleFile {
+		t.Fatalf("walkLeanDir(singleFile) = (%v, %v), want [%s]", single, err, singleFile)
+	}
+	if _, err := walkLeanDir(filepath.Join(ws, "does-not-exist")); err == nil {
+		t.Fatal("walkLeanDir(nonexistent) must return an error")
+	}
+
+	layout := &ProjectLayout{
+		ProjectRoot: ws,
+		PackageName: "demo",
+		SrcDirs:     []string{ws},
+		Libs:        []LibTargetSpec{{Name: "Demo", SrcDir: ws, Roots: []string{"Demo"}}},
+	}
+	rd1, err := buildWorkspaceReverseDeps(layout)
+	if err != nil {
+		t.Fatalf("buildWorkspaceReverseDeps: %v", err)
+	}
+	rd2, err := buildWorkspaceReverseDeps(layout)
+	if err != nil {
+		t.Fatalf("buildWorkspaceReverseDeps repeat: %v", err)
+	}
+	if len(rd1.Headers) != wantCount {
+		t.Fatalf("headers = %d, want %d", len(rd1.Headers), wantCount)
+	}
+	if len(rd1.RevImporters["Demo.Base"]) != dirCount*perDir {
+		t.Fatalf("rev importers of Demo.Base = %d, want %d", len(rd1.RevImporters["Demo.Base"]), dirCount*perDir)
+	}
+	if !slices.Equal(rd1.RevImporters["Demo.Base"], rd2.RevImporters["Demo.Base"]) {
+		t.Fatal("RevImporters order was not deterministic")
+	}
+	if len(rd1.InspectsAxioms) != 2*dirCount || !rd1.InspectsAxioms["Demo.Sub00.M00"] || !rd1.InspectsAxioms["Demo.Sub00.M01"] {
+		t.Fatalf("InspectsAxioms = %d, want %d", len(rd1.InspectsAxioms), 2*dirCount)
+	}
+	if len(rd1.PrintsProofs) != dirCount || !rd1.PrintsProofs["Demo.Sub00.M01"] || rd1.PrintsProofs["Demo.Sub00.M00"] {
+		t.Fatalf("PrintsProofs = %d, want %d", len(rd1.PrintsProofs), dirCount)
 	}
 }

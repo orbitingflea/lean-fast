@@ -7,8 +7,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/orbitingflea/lean-fast/internal/fsutil"
 	"github.com/orbitingflea/lean-fast/internal/leanlex"
@@ -16,7 +19,10 @@ import (
 	"github.com/orbitingflea/lean-fast/internal/workspace"
 )
 
-const leanStampVersion = 6
+const (
+	leanStampVersion          = 6
+	revDepPrefixScanThreshold = 128
+)
 
 type leanStampPayload struct {
 	V              int                    `json:"v"`
@@ -189,6 +195,81 @@ func syncPlanFileStamps(ctx context.Context, st *store.Store, plan *workspace.Ch
 	flushPendingStamps(ctx, st, pending, metrics)
 }
 
+func revDepScanWorkers() int {
+	n := runtime.GOMAXPROCS(0)
+	if n < 1 {
+		return 1
+	}
+	if n > 16 {
+		return 16
+	}
+	return n
+}
+
+func loadRevDepFileStamps(
+	ctx context.Context,
+	st *store.Store,
+	projectRoot string,
+	cleanFiles []string,
+	seenFile map[string]struct{},
+) map[string]store.FileStamp {
+	if st == nil || len(cleanFiles) == 0 || ctx.Err() != nil {
+		return nil
+	}
+	if len(cleanFiles) < revDepPrefixScanThreshold || projectRoot == "" {
+		existing, _ := st.LoadFileStamps(ctx, cleanFiles)
+		return existing
+	}
+
+	rootPrefix := filepath.Clean(projectRoot)
+	sep := string(filepath.Separator)
+	if !strings.HasSuffix(rootPrefix, sep) {
+		rootPrefix += sep
+	}
+
+	var outside []string
+	for _, p := range cleanFiles {
+		if !strings.HasPrefix(p, rootPrefix) {
+			outside = append(outside, p)
+		}
+	}
+	if len(outside) == len(cleanFiles) {
+		existing, _ := st.LoadFileStamps(ctx, outside)
+		return existing
+	}
+
+	existing := make(map[string]store.FileStamp, len(cleanFiles))
+	if err := st.VisitFileStampsByPrefix(ctx, projectRoot, func(fs store.FileStamp) {
+		if _, ok := seenFile[fs.Path]; ok {
+			existing[fs.Path] = fs
+		}
+	}); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		fallback, _ := st.LoadFileStamps(ctx, cleanFiles)
+		return fallback
+	}
+	if len(outside) > 0 {
+		_ = st.VisitFileStamps(ctx, outside, func(fs store.FileStamp) {
+			existing[fs.Path] = fs
+		})
+	}
+	return existing
+}
+
+type revDepCachedFileResult struct {
+	clean          string
+	mod            string
+	hdr            workspace.ParsedHeader
+	valid          bool
+	inspectsAxioms bool
+	printsProofs   bool
+	hit            bool
+	miss           bool
+	pending        *store.FileStamp
+}
+
 // buildWorkspaceReverseDepsCached constructs WorkspaceReverseDeps while reusing
 // cached headers and axiom-inspection flags from SQLite file_stamps when each
 // file's (size, mtime_ns, ino) tuple is unchanged across daemonless runs.
@@ -221,9 +302,104 @@ func buildWorkspaceReverseDepsCached(
 		cleanFiles = append(cleanFiles, clean)
 	}
 
-	var existing map[string]store.FileStamp
-	if st != nil && len(cleanFiles) > 0 && ctx.Err() == nil {
-		existing, _ = st.LoadFileStamps(ctx, cleanFiles)
+	existing := loadRevDepFileStamps(ctx, st, layout.ProjectRoot, cleanFiles, seenFile)
+
+	results := make([]revDepCachedFileResult, len(cleanFiles))
+	if len(cleanFiles) > 0 {
+		workers := min(revDepScanWorkers(), len(cleanFiles))
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for {
+					if ctx.Err() != nil {
+						return
+					}
+					i := int(nextIdx.Add(1) - 1)
+					if i >= len(cleanFiles) {
+						return
+					}
+					clean := cleanFiles[i]
+					mod, _ := workspace.MapFileToModule(layout, clean)
+					if mod == "" {
+						continue
+					}
+					fiBefore, sErr := os.Stat(clean)
+					if sErr != nil || fiBefore.IsDir() {
+						continue
+					}
+
+					if prev, ok := existing[clean]; ok && stampMatchesStat(prev, fiBefore) && len(prev.SHA256) == sha256.Size {
+						if dec, decOK := decodeLeanStampJSON(prev.ImportsJSON); decOK {
+							results[i] = revDepCachedFileResult{
+								clean: clean,
+								mod:   mod,
+								hdr: workspace.ParsedHeader{
+									IsModule: dec.IsModule,
+									Prelude:  dec.Prelude,
+									Imports:  dec.Imports,
+								},
+								valid:          true,
+								inspectsAxioms: dec.InspectsAxioms,
+								printsProofs:   dec.PrintsProofs,
+								hit:            true,
+							}
+							continue
+						}
+					}
+
+					src, rErr := os.ReadFile(clean)
+					if rErr != nil {
+						continue
+					}
+					an := leanlex.AnalyzeSource(src)
+					parsed, hErr := leanlex.ScanHeader(src)
+					if hErr != nil {
+						continue
+					}
+
+					var pendingStamp *store.FileStamp
+					if fiAfter, aErr := os.Stat(clean); aErr == nil && sameFileStat(fiBefore, fiAfter) && int64(len(src)) == fiAfter.Size() {
+						sum := sha256.Sum256(src)
+						if rawJSON, mErr := json.Marshal(leanStampPayload{
+							V:              leanStampVersion,
+							IsModule:       parsed.IsModule,
+							Prelude:        parsed.Prelude,
+							InspectsAxioms: an.InspectsAxioms,
+							PrintsProofs:   an.PrintsProofs,
+							Imports:        parsed.Imports,
+						}); mErr == nil {
+							ino := fsutil.StatInode(fiAfter).Ino
+							pendingStamp = &store.FileStamp{
+								Path:        clean,
+								SizeBytes:   fiAfter.Size(),
+								MtimeNS:     fiAfter.ModTime().UnixNano(),
+								Ino:         ino,
+								SHA256:      sum[:],
+								ImportsJSON: string(rawJSON),
+							}
+						}
+					}
+					results[i] = revDepCachedFileResult{
+						clean:          clean,
+						mod:            mod,
+						hdr:            parsed,
+						valid:          true,
+						inspectsAxioms: an.InspectsAxioms,
+						printsProofs:   an.PrintsProofs,
+						miss:           true,
+						pending:        pendingStamp,
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	rev := make(map[string][]workspace.WorkspaceModuleNode)
@@ -233,92 +409,32 @@ func buildWorkspaceReverseDepsCached(
 	headers := make(map[string]workspace.ParsedHeader, len(cleanFiles))
 	var pending []store.FileStamp
 
-	for _, clean := range cleanFiles {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		mod, _ := workspace.MapFileToModule(layout, clean)
-		if mod == "" {
+	for _, r := range results {
+		if !r.valid {
 			continue
 		}
-		fiBefore, sErr := os.Stat(clean)
-		if sErr != nil || fiBefore.IsDir() {
-			continue
-		}
-
-		var hdr workspace.ParsedHeader
-		var inspectsAx bool
-		var printsPrf bool
-		usedCache := false
-		if prev, ok := existing[clean]; ok && stampMatchesStat(prev, fiBefore) && len(prev.SHA256) == sha256.Size {
-			if dec, decOK := decodeLeanStampJSON(prev.ImportsJSON); decOK {
-				hdr = workspace.ParsedHeader{
-					IsModule: dec.IsModule,
-					Prelude:  dec.Prelude,
-					Imports:  dec.Imports,
-				}
-				inspectsAx = dec.InspectsAxioms
-				printsPrf = dec.PrintsProofs
-				usedCache = true
-				if metrics != nil {
-					metrics.hits++
-					metrics.leanHits++
-				}
-			}
-		}
-
-		if !usedCache {
-			src, rErr := os.ReadFile(clean)
-			if rErr != nil {
-				continue
-			}
-			an := leanlex.AnalyzeSource(src)
-			inspectsAx = an.InspectsAxioms
-			printsPrf = an.PrintsProofs
-			parsed, hErr := leanlex.ScanHeader(src)
-			if hErr != nil {
-				continue
-			}
-			hdr = parsed
-			// Only persist the file_stamps row when pre- and post-read stats match
-			// so concurrent edits cannot cache stale imports under a new tuple.
-			if fiAfter, aErr := os.Stat(clean); aErr == nil && sameFileStat(fiBefore, fiAfter) && int64(len(src)) == fiAfter.Size() {
-				sum := sha256.Sum256(src)
-				if rawJSON, mErr := json.Marshal(leanStampPayload{
-					V:              leanStampVersion,
-					IsModule:       hdr.IsModule,
-					Prelude:        hdr.Prelude,
-					InspectsAxioms: inspectsAx,
-					PrintsProofs:   printsPrf,
-					Imports:        hdr.Imports,
-				}); mErr == nil {
-					ino := fsutil.StatInode(fiAfter).Ino
-					pending = append(pending, store.FileStamp{
-						Path:        clean,
-						SizeBytes:   fiAfter.Size(),
-						MtimeNS:     fiAfter.ModTime().UnixNano(),
-						Ino:         ino,
-						SHA256:      sum[:],
-						ImportsJSON: string(rawJSON),
-					})
-				}
-			}
-			if metrics != nil {
+		if metrics != nil {
+			if r.hit {
+				metrics.hits++
+				metrics.leanHits++
+			} else if r.miss {
 				metrics.misses++
 				metrics.leanMisses++
 			}
 		}
-
-		if inspectsAx {
-			inspects[mod] = true
+		if r.pending != nil {
+			pending = append(pending, *r.pending)
 		}
-		if printsPrf {
-			prints[mod] = true
+		if r.inspectsAxioms {
+			inspects[r.mod] = true
 		}
-		headers[mod] = hdr
-		node := workspace.WorkspaceModuleNode{Module: mod, AbsFile: clean}
-		for _, imp := range hdr.Imports {
-			if imp.Module == "" || imp.Module == mod {
+		if r.printsProofs {
+			prints[r.mod] = true
+		}
+		headers[r.mod] = r.hdr
+		node := workspace.WorkspaceModuleNode{Module: r.mod, AbsFile: r.clean}
+		for _, imp := range r.hdr.Imports {
+			if imp.Module == "" || imp.Module == r.mod {
 				continue
 			}
 			mSeen := seenEdge[imp.Module]
@@ -326,8 +442,8 @@ func buildWorkspaceReverseDepsCached(
 				mSeen = make(map[string]bool)
 				seenEdge[imp.Module] = mSeen
 			}
-			if !mSeen[mod] {
-				mSeen[mod] = true
+			if !mSeen[r.mod] {
+				mSeen[r.mod] = true
 				rev[imp.Module] = append(rev[imp.Module], node)
 			}
 		}

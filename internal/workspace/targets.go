@@ -5,12 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/orbitingflea/lean-fast/internal/lakefile"
 	"github.com/orbitingflea/lean-fast/internal/leanlex"
@@ -338,24 +339,111 @@ func shouldSkipWorkspaceDir(name string) bool {
 	return name == ".git" || name == ".lake" || name == ".worktrees" || name == ".github"
 }
 
+func walkLeanWorkers() int {
+	n := runtime.GOMAXPROCS(0)
+	if n < 1 {
+		return 1
+	}
+	if n > 16 {
+		return 16
+	}
+	return n
+}
+
 func walkLeanDir(root string) ([]string, error) {
-	var files []string
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	st, err := os.Lstat(root)
+	if err != nil {
+		return nil, err
+	}
+	if !st.IsDir() {
+		if filepath.Ext(st.Name()) == ".lean" && st.Name() != "lakefile.lean" {
+			return []string{root}, nil
 		}
-		if d.IsDir() {
-			if path != root && shouldSkipWorkspaceDir(d.Name()) {
-				return filepath.SkipDir
+		return nil, nil
+	}
+
+	var (
+		mu       sync.Mutex
+		cond     = sync.NewCond(&mu)
+		queue    = []string{root}
+		active   int
+		firstErr error
+		files    []string
+	)
+
+	workers := walkLeanWorkers()
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				mu.Lock()
+				for len(queue) == 0 && active > 0 && firstErr == nil {
+					cond.Wait()
+				}
+				if firstErr != nil || (len(queue) == 0 && active == 0) {
+					cond.Broadcast()
+					mu.Unlock()
+					return
+				}
+				dir := queue[len(queue)-1]
+				queue = queue[:len(queue)-1]
+				active++
+				mu.Unlock()
+
+				entries, readErr := os.ReadDir(dir)
+				if readErr != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = readErr
+					}
+					active--
+					cond.Broadcast()
+					mu.Unlock()
+					return
+				}
+
+				var localDirs []string
+				var localFiles []string
+				for _, d := range entries {
+					name := d.Name()
+					if d.IsDir() {
+						if shouldSkipWorkspaceDir(name) {
+							continue
+						}
+						localDirs = append(localDirs, filepath.Join(dir, name))
+						continue
+					}
+					if filepath.Ext(name) == ".lean" && name != "lakefile.lean" {
+						localFiles = append(localFiles, filepath.Join(dir, name))
+					}
+				}
+
+				mu.Lock()
+				if firstErr == nil {
+					if len(localDirs) > 0 {
+						queue = append(queue, localDirs...)
+					}
+					if len(localFiles) > 0 {
+						files = append(files, localFiles...)
+					}
+				}
+				active--
+				if len(localDirs) > 0 || (len(queue) == 0 && active == 0) {
+					cond.Broadcast()
+				}
+				mu.Unlock()
 			}
-			return nil
-		}
-		if filepath.Ext(d.Name()) == ".lean" && d.Name() != "lakefile.lean" {
-			files = append(files, path)
-		}
-		return nil
-	})
-	return files, err
+		}()
+	}
+	wg.Wait()
+
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	sort.Strings(files)
+	return files, nil
 }
 
 func isIgnoredGitStatusPath(slash string) bool {

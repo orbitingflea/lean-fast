@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -4320,5 +4321,113 @@ func TestProofOnlyEditRipplesToTransitivePrintsProofsConsumer(t *testing.T) {
 	}
 	if gotMods["Demo.Plain"] {
 		t.Fatalf("expected unrelated consumer Demo.Plain not to ripple on proof-only edit, got modules=%+v", rippled.Modules)
+	}
+}
+
+func TestBuildWorkspaceReverseDepsCachedPrefixAndPrintsProofs(t *testing.T) {
+	projDir := t.TempDir()
+	extSrcDir := t.TempDir()
+	cacheDir := t.TempDir()
+
+	st, err := store.Open(cacheDir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	writeFile := func(p, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeFile(filepath.Join(projDir, "Demo", "Base.lean"), "theorem foo : True := trivial\n")
+	const insideCount = 135
+	for i := range insideCount {
+		var body strings.Builder
+		body.WriteString("import Demo.Base\n")
+		if i%15 == 0 {
+			body.WriteString("#print axioms foo\n")
+		}
+		if i%15 == 1 {
+			body.WriteString("#print foo\n")
+		}
+		body.WriteString("def v : Nat := 1\n")
+		writeFile(filepath.Join(projDir, "Demo", fmt.Sprintf("Grp%02d", i/20), fmt.Sprintf("M%03d.lean", i)), body.String())
+	}
+	writeFile(filepath.Join(extSrcDir, "Ext", "OutPrinter.lean"), "import Demo.Base\n#print foo\n")
+	writeFile(filepath.Join(extSrcDir, "Ext", "OutAxiom.lean"), "import Demo.Base\n#print axioms foo\n")
+
+	if err := st.UpsertFileStamps(context.Background(), []store.FileStamp{{
+		Path:        filepath.Join(projDir, ".lake", "build", "lib", "lean", "Demo", "Base.olean"),
+		SizeBytes:   16,
+		MtimeNS:     1,
+		Ino:         1,
+		SHA256:      make([]byte, 32),
+		ImportsJSON: `[]`,
+	}}); err != nil {
+		t.Fatalf("seed unrelated stamp: %v", err)
+	}
+
+	layout := &workspace.ProjectLayout{
+		ProjectRoot: projDir,
+		PackageName: "demo",
+		SrcDirs:     []string{projDir, extSrcDir},
+		Libs: []workspace.LibTargetSpec{
+			{Name: "Demo", SrcDir: projDir, Roots: []string{"Demo"}},
+			{Name: "Ext", SrcDir: extSrcDir, Roots: []string{"Ext"}},
+		},
+	}
+	totalFiles := 1 + insideCount + 2
+	wantInspects := 18 + 2
+	wantPrints := 9 + 1
+
+	var coldMetrics stampMetrics
+	rdCold, err := buildWorkspaceReverseDepsCached(context.Background(), st, layout, &coldMetrics)
+	if err != nil {
+		t.Fatalf("cold buildWorkspaceReverseDepsCached: %v", err)
+	}
+	if coldMetrics.leanMisses != totalFiles || coldMetrics.leanHits != 0 || coldMetrics.writes != totalFiles {
+		t.Fatalf("cold metrics = %+v, want misses=%d hits=0 writes=%d", coldMetrics, totalFiles, totalFiles)
+	}
+	if len(rdCold.Headers) != totalFiles || len(rdCold.RevImporters["Demo.Base"]) != totalFiles-1 {
+		t.Fatalf("cold graph counts: headers=%d rev=%d", len(rdCold.Headers), len(rdCold.RevImporters["Demo.Base"]))
+	}
+	if len(rdCold.InspectsAxioms) != wantInspects || !rdCold.InspectsAxioms["Ext.OutAxiom"] {
+		t.Fatalf("cold InspectsAxioms = %d (Ext.OutAxiom=%v), want %d", len(rdCold.InspectsAxioms), rdCold.InspectsAxioms["Ext.OutAxiom"], wantInspects)
+	}
+	if len(rdCold.PrintsProofs) != wantPrints || !rdCold.PrintsProofs["Ext.OutPrinter"] {
+		t.Fatalf("cold PrintsProofs = %d (Ext.OutPrinter=%v), want %d", len(rdCold.PrintsProofs), rdCold.PrintsProofs["Ext.OutPrinter"], wantPrints)
+	}
+
+	var warmMetrics stampMetrics
+	rdWarm, err := buildWorkspaceReverseDepsCached(context.Background(), st, layout, &warmMetrics)
+	if err != nil {
+		t.Fatalf("warm buildWorkspaceReverseDepsCached: %v", err)
+	}
+	if warmMetrics.leanHits != totalFiles || warmMetrics.leanMisses != 0 || warmMetrics.writes != 0 {
+		t.Fatalf("warm metrics = %+v, want hits=%d misses=0 writes=0", warmMetrics, totalFiles)
+	}
+	if !reflect.DeepEqual(rdCold.RevImporters, rdWarm.RevImporters) ||
+		!reflect.DeepEqual(rdCold.InspectsAxioms, rdWarm.InspectsAxioms) ||
+		!reflect.DeepEqual(rdCold.PrintsProofs, rdWarm.PrintsProofs) ||
+		len(rdCold.Headers) != len(rdWarm.Headers) {
+		t.Fatal("warm cached reverse-deps graph diverged from cold scan")
+	}
+	for mod, coldHdr := range rdCold.Headers {
+		warmHdr, ok := rdWarm.Headers[mod]
+		if !ok || coldHdr.IsModule != warmHdr.IsModule || coldHdr.Prelude != warmHdr.Prelude || !slices.Equal(coldHdr.Imports, warmHdr.Imports) {
+			t.Fatalf("header mismatch for %s: cold=%+v warm=%+v", mod, coldHdr, warmHdr)
+		}
+	}
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := buildWorkspaceReverseDepsCached(cancelCtx, st, layout, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
