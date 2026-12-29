@@ -206,52 +206,108 @@ func revDepScanWorkers() int {
 	return n
 }
 
+func revDepPrefixBases(projectRoot string, srcDirs []string) []string {
+	cleanRoot := filepath.Clean(projectRoot)
+	rootPrefix := dirPrefixWithSep(cleanRoot)
+	seen := map[string]struct{}{cleanRoot: {}}
+	bases := []string{cleanRoot}
+	for _, sd := range srcDirs {
+		if sd == "" {
+			continue
+		}
+		clean := filepath.Clean(sd)
+		if !strings.HasPrefix(clean, rootPrefix) {
+			continue
+		}
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		bases = append(bases, clean)
+	}
+	sort.Slice(bases, func(i, j int) bool {
+		if len(bases[i]) != len(bases[j]) {
+			return len(bases[i]) > len(bases[j])
+		}
+		return bases[i] < bases[j]
+	})
+	return bases
+}
+
 func loadRevDepFileStamps(
 	ctx context.Context,
 	st *store.Store,
-	projectRoot string,
+	layout *workspace.ProjectLayout,
 	cleanFiles []string,
 	seenFile map[string]struct{},
 ) map[string]store.FileStamp {
 	if st == nil || len(cleanFiles) == 0 || ctx.Err() != nil {
 		return nil
 	}
-	if len(cleanFiles) < revDepPrefixScanThreshold || projectRoot == "" {
+	if len(cleanFiles) < revDepPrefixScanThreshold || layout.ProjectRoot == "" {
 		existing, _ := st.LoadFileStamps(ctx, cleanFiles)
 		return existing
 	}
 
-	rootPrefix := filepath.Clean(projectRoot)
-	sep := string(filepath.Separator)
-	if !strings.HasSuffix(rootPrefix, sep) {
-		rootPrefix += sep
+	bases := revDepPrefixBases(layout.ProjectRoot, layout.SrcDirs)
+	basePrefixes := make([]string, len(bases))
+	for i, b := range bases {
+		basePrefixes[i] = dirPrefixWithSep(b)
 	}
+	sep := string(filepath.Separator)
 
-	var outside []string
+	groups := make(map[string][]string)
+	var exact []string
 	for _, p := range cleanFiles {
-		if !strings.HasPrefix(p, rootPrefix) {
-			outside = append(outside, p)
+		matched := false
+		for i, bp := range basePrefixes {
+			if !strings.HasPrefix(p, bp) {
+				continue
+			}
+			matched = true
+			rest := p[len(bp):]
+			if sub, _, hasSub := strings.Cut(rest, sep); hasSub && sub != "" {
+				dir := filepath.Join(bases[i], sub)
+				groups[dir] = append(groups[dir], p)
+			} else {
+				exact = append(exact, p)
+			}
+			break
+		}
+		if !matched {
+			exact = append(exact, p)
 		}
 	}
-	if len(outside) == len(cleanFiles) {
-		existing, _ := st.LoadFileStamps(ctx, outside)
+
+	var prefixDirs []string
+	for dir, members := range groups {
+		if len(members) >= revDepPrefixScanThreshold {
+			prefixDirs = append(prefixDirs, dir)
+		} else {
+			exact = append(exact, members...)
+		}
+	}
+	if len(prefixDirs) == 0 {
+		existing, _ := st.LoadFileStamps(ctx, cleanFiles)
 		return existing
 	}
+	sort.Strings(prefixDirs)
 
 	existing := make(map[string]store.FileStamp, len(cleanFiles))
-	if err := st.VisitFileStampsByPrefix(ctx, projectRoot, func(fs store.FileStamp) {
-		if _, ok := seenFile[fs.Path]; ok {
-			existing[fs.Path] = fs
+	for _, dir := range prefixDirs {
+		if err := st.VisitFileStampsByPrefix(ctx, dir, func(fs store.FileStamp) {
+			if _, ok := seenFile[fs.Path]; ok {
+				existing[fs.Path] = fs
+			}
+		}); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			exact = append(exact, groups[dir]...)
 		}
-	}); err != nil {
-		if ctx.Err() != nil {
-			return nil
-		}
-		fallback, _ := st.LoadFileStamps(ctx, cleanFiles)
-		return fallback
 	}
-	if len(outside) > 0 {
-		_ = st.VisitFileStamps(ctx, outside, func(fs store.FileStamp) {
+	if len(exact) > 0 {
+		_ = st.VisitFileStamps(ctx, exact, func(fs store.FileStamp) {
 			existing[fs.Path] = fs
 		})
 	}
@@ -302,7 +358,7 @@ func buildWorkspaceReverseDepsCached(
 		cleanFiles = append(cleanFiles, clean)
 	}
 
-	existing := loadRevDepFileStamps(ctx, st, layout.ProjectRoot, cleanFiles, seenFile)
+	existing := loadRevDepFileStamps(ctx, st, layout, cleanFiles, seenFile)
 
 	results := make([]revDepCachedFileResult, len(cleanFiles))
 	if len(cleanFiles) > 0 {
@@ -410,6 +466,9 @@ func buildWorkspaceReverseDepsCached(
 	var pending []store.FileStamp
 
 	for _, r := range results {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !r.valid {
 			continue
 		}

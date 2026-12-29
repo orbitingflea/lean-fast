@@ -363,12 +363,13 @@ func walkLeanDir(root string) ([]string, error) {
 	}
 
 	var (
-		mu       sync.Mutex
-		cond     = sync.NewCond(&mu)
-		queue    = []string{root}
-		active   int
-		firstErr error
-		files    []string
+		mu           sync.Mutex
+		cond         = sync.NewCond(&mu)
+		queue        = []string{root}
+		active       int
+		firstErr     error
+		firstErrPath string
+		files        []string
 	)
 
 	workers := walkLeanWorkers()
@@ -395,8 +396,9 @@ func walkLeanDir(root string) ([]string, error) {
 				entries, readErr := os.ReadDir(dir)
 				if readErr != nil {
 					mu.Lock()
-					if firstErr == nil {
+					if firstErr == nil || dir < firstErrPath {
 						firstErr = readErr
+						firstErrPath = dir
 					}
 					active--
 					cond.Broadcast()
