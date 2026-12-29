@@ -1240,3 +1240,97 @@ func TestBaselineGitCancellation(t *testing.T) {
 		t.Fatalf("canceled Git lookup returned %q", head)
 	}
 }
+
+func TestBaselineCleanCommitMatchesTrackedAssets(t *testing.T) {
+	repo := t.TempDir()
+	root := filepath.Join(repo, "project")
+	subDir := filepath.Join(root, "Sub")
+	strFile := filepath.Join(root, "data.txt")
+	binFile := filepath.Join(root, "blob.bin")
+	parentFile := filepath.Join(repo, "shared.txt")
+	modStr := filepath.Join(root, "StrMod.lean")
+	modBin := filepath.Join(root, "BinMod.lean")
+	modParent := filepath.Join(subDir, "ParentMod.lean")
+	modDyn := filepath.Join(root, "DynMod.lean")
+
+	mustWriteFile(t, strFile, "clean-str\n")
+	if err := os.WriteFile(binFile, []byte{0x00, 0x01, '\n', 0xff}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteFile(t, parentFile, "clean-parent\n")
+	mustWriteFile(t, modStr, "def s := include_str \"data.txt\"\n")
+	mustWriteFile(t, modBin, "def b := include_bin \"blob.bin\"\n")
+	mustWriteFile(t, modParent, "def p := include_str \"../../shared.txt\"\n")
+	mustWriteFile(t, modDyn, "def d (p : System.FilePath) := include_str p\n")
+
+	runGit(t, repo, "init")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "seed")
+	head := runGit(t, repo, "rev-parse", "HEAD")
+
+	planFor := func(mod, absFile string) *CheckPlan {
+		t.Helper()
+		layout := &ProjectLayout{ProjectRoot: root}
+		pm, err := loadPlannedModule(layout, discoveredTarget{mod: mod, absFile: absFile}, true, nil, nil)
+		if err != nil {
+			t.Fatalf("loadPlannedModule(%s): %v", mod, err)
+		}
+		return &CheckPlan{Levels: [][]PlannedModule{{*pm}}}
+	}
+	saveHead := func(mod string, plan *CheckPlan) string {
+		t.Helper()
+		layout := &ProjectLayout{ProjectRoot: root, OverlayRoot: OverlayDir(t.TempDir())}
+		store := NewBaselineStore()
+		store.Update(layout, plan, map[string]bool{mod: true}, map[string]ResolvedModuleArtifact{
+			mod: {OleanExportHash: "h"},
+		})
+		return store.Load(layout)[mod].CleanGitHead
+	}
+
+	t.Run("clean_tracked_assets", func(t *testing.T) {
+		if got := saveHead("StrMod", planFor("StrMod", modStr)); got != head {
+			t.Fatalf("clean include_str head = %q, want %q", got, head)
+		}
+		if got := saveHead("BinMod", planFor("BinMod", modBin)); got != head {
+			t.Fatalf("clean include_bin head = %q, want %q", got, head)
+		}
+		if got := saveHead("Sub.ParentMod", planFor("Sub.ParentMod", modParent)); got != head {
+			t.Fatalf("clean parent include_str head = %q, want %q", got, head)
+		}
+	})
+
+	t.Run("non_literal_include_rejected", func(t *testing.T) {
+		if got := saveHead("DynMod", planFor("DynMod", modDyn)); got != "" {
+			t.Fatalf("non-literal include head = %q, want empty", got)
+		}
+	})
+
+	t.Run("restored_include_str_rejected", func(t *testing.T) {
+		mustWriteFile(t, strFile, "dirty-str\n")
+		dirtyStrPlan := planFor("StrMod", modStr)
+		runGit(t, repo, "restore", "project/data.txt")
+		if got := saveHead("StrMod", dirtyStrPlan); got != "" {
+			t.Fatalf("restored include_str head = %q, want empty", got)
+		}
+	})
+
+	t.Run("restored_include_bin_rejected", func(t *testing.T) {
+		if err := os.WriteFile(binFile, []byte{0x09, 0x08, '\n', 0x07}, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		dirtyBinPlan := planFor("BinMod", modBin)
+		runGit(t, repo, "restore", "project/blob.bin")
+		if got := saveHead("BinMod", dirtyBinPlan); got != "" {
+			t.Fatalf("restored include_bin head = %q, want empty", got)
+		}
+	})
+
+	t.Run("restored_parent_include_str_rejected", func(t *testing.T) {
+		mustWriteFile(t, parentFile, "dirty-parent\n")
+		dirtyParentPlan := planFor("Sub.ParentMod", modParent)
+		runGit(t, repo, "restore", "shared.txt")
+		if got := saveHead("Sub.ParentMod", dirtyParentPlan); got != "" {
+			t.Fatalf("restored parent include_str head = %q, want empty", got)
+		}
+	})
+}

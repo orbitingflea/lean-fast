@@ -1138,6 +1138,41 @@ func TestDonorTransitiveFreshness(t *testing.T) {
 			t.Fatalf("expected Demo.Base PlanElaborate when ExtA.olean.hash is newer, got %v", pm.InitialPlan)
 		}
 	})
+
+	t.Run("restored_native_static_lib_hash_rejects_stale_donor_and_fallback", func(t *testing.T) {
+		newerNat := tMid.Add(5 * time.Second)
+		parentLib := filepath.Dir(extLib)
+		natLib := filepath.Join(parentLib, "libdep.a")
+		natHash := natLib + ".hash"
+		mustWriteFile(t, natLib, "fake-static-lib")
+		mustWriteFile(t, natHash, "0123456789abcdef\n")
+		defer func() {
+			_ = os.Remove(natLib)
+			_ = os.Remove(natHash)
+		}()
+		_ = os.Chtimes(natLib, tExt, tExt)
+		_ = os.Chtimes(natHash, newerNat, newerNat)
+
+		plan, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{WorktreeDir: wt, Targets: []string{clientPath}})
+		if err != nil {
+			t.Fatalf("PlanCheck native lib .hash: %v", err)
+		}
+		if pm := planModuleByName(t, plan, "Demo.Base"); pm.InitialPlan != PlanElaborate {
+			t.Fatalf("expected Demo.Base PlanElaborate when libdep.a.hash is newer, got %v", pm.InitialPlan)
+		}
+
+		_, fallbackMTime, err := computePkgSearchTreeHashAndMTime(extLib, fsutil.HashOptions{NoCache: true})
+		if err != nil {
+			t.Fatalf("computePkgSearchTreeHashAndMTime: %v", err)
+		}
+		natHashSt, err := os.Stat(natHash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fallbackMTime.Before(natHashSt.ModTime()) {
+			t.Fatalf("fallback maxMTime = %v, want >= libdep.a.hash mtime %v", fallbackMTime, natHashSt.ModTime())
+		}
+	})
 }
 
 func TestDonorBaselineInheritedWithoutLibLean(t *testing.T) {
@@ -1308,6 +1343,131 @@ func TestChooseDonorSkipsUnusableRecordedBaseline(t *testing.T) {
 			got, _, _, _, _, err := resolveDonorAndPackages(t.Context(), cache, wt, wt, Toolchain{RawID: "tc"}, nil, "", "", recorded, primary)
 			if err != nil || got != mustEvalSymlinks(t, tc.want) {
 				t.Fatalf("donor = %q, %v, want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestStandaloneFileSelectsRecordedBaselineDonor(t *testing.T) {
+	tcID := mockTestToolchain(t)
+	cache := t.TempDir()
+	root := t.TempDir()
+	donor := filepath.Join(root, "donor")
+	pathDep := filepath.Join(root, "pathdep")
+	standalone := filepath.Join(root, "standalone")
+
+	mustWriteFile(t, filepath.Join(donor, "lean-toolchain"), tcID+"\n")
+	mustWriteFile(t, filepath.Join(donor, ProjectConfigFileName), `{"max_private_mb": 2048}`+"\n")
+	mustWriteFile(t, filepath.Join(donor, "lake-manifest.json"), `{
+		"version": "1.3.0",
+		"packagesDir": ".lake/packages",
+		"packages": [{
+			"name": "pathdep",
+			"type": "path",
+			"dir": "../pathdep",
+			"copy": false,
+			"inherited": false,
+			"configFile": "lakefile.toml"
+		}]
+	}`)
+	pathDepLib := filepath.Join(pathDep, ".lake", "build", "lib", "lean")
+	mustWriteFile(t, filepath.Join(pathDepLib, "PathDep.olean"), "pathdep")
+
+	donorOv, _, _, err := overlayPaths(cache, donor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWriteFile(t, filepath.Join(string(donorOv), "last_hashes.json"), `{"Donor.A":{"olean_export_hash":"a"}}`)
+
+	scratchFile := filepath.Join(standalone, "Scratch.lean")
+	mustWriteFile(t, scratchFile, "def x : Nat := 1\n")
+	writeTestDonorRecord(t, cache, standalone, donor)
+
+	layout, err := discoverProject(t.Context(), cache, scratchFile, "")
+	if err != nil {
+		t.Fatalf("discoverProject standalone: %v", err)
+	}
+	if layout.ProjectRoot != "" {
+		t.Fatalf("ProjectRoot = %q, want empty for standalone file", layout.ProjectRoot)
+	}
+	wantDonor := mustEvalSymlinks(t, donor)
+	if layout.DonorRoot != wantDonor {
+		t.Fatalf("DonorRoot = %q, want %q", layout.DonorRoot, wantDonor)
+	}
+	if layout.MaxInstanceMB != 2048 {
+		t.Fatalf("MaxInstanceMB = %d, want 2048 from recorded donor", layout.MaxInstanceMB)
+	}
+	if layout.DonorOverlayLib != "" {
+		t.Fatalf("DonorOverlayLib = %q, want empty for standalone file", layout.DonorOverlayLib)
+	}
+	wantLib := mustEvalSymlinks(t, pathDepLib)
+	if len(layout.PackageSearchDirs) != 1 || string(layout.PackageSearchDirs[0]) != wantLib {
+		t.Fatalf("PackageSearchDirs = %v, want [%s]", layout.PackageSearchDirs, wantLib)
+	}
+}
+
+func TestChooseDonorSkipsIncompatibleManifestBaseline(t *testing.T) {
+	cache, primary, recorded := t.TempDir(), t.TempDir(), t.TempDir()
+	const manifestRev1 = `{"version":"1.1.0","name":"demo","packagesDir":".lake/packages","packages":[{"name":"dep","type":"git","url":"https://example.invalid/dep","rev":"1111111111111111111111111111111111111111"}]}`
+	const manifestRev2 = `{"version":"1.1.0","name":"demo","packagesDir":".lake/packages","packages":[{"name":"dep","type":"git","url":"https://example.invalid/dep","rev":"2222222222222222222222222222222222222222"}]}`
+
+	for _, dir := range []string{primary, recorded} {
+		mustWriteFile(t, filepath.Join(dir, "lean-toolchain"), "tc\n")
+	}
+	mustWriteFile(t, filepath.Join(primary, "lake-manifest.json"), manifestRev1)
+	runGit(t, primary, "init")
+	runGit(t, primary, "add", ".")
+	runGit(t, primary, "commit", "-m", "seed")
+
+	wt := filepath.Join(t.TempDir(), "child")
+	runGit(t, primary, "worktree", "add", "--detach", wt)
+	head := runGit(t, wt, "rev-parse", "HEAD")
+	valid := fmt.Sprintf(`{"A":{"olean_export_hash":"a","clean_git_head":%q}}`, head)
+
+	overlayOf := func(root string) (OverlayDir, OverlayLibDir) {
+		ov, lib, _, err := overlayPaths(cache, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ov, lib
+	}
+	primaryOv, primaryLib := overlayOf(primary)
+	recordedOv, recordedLib := overlayOf(recorded)
+	mustWriteFile(t, filepath.Join(string(primaryOv), "last_hashes.json"), valid)
+	mustWriteFile(t, filepath.Join(string(recordedOv), "last_hashes.json"), valid)
+
+	wtManifest, err := lakefile.ReadManifest(wt)
+	if err != nil {
+		t.Fatalf("ReadManifest(wt): %v", err)
+	}
+
+	for _, tc := range []struct {
+		name        string
+		wtMan       *manifestInfo
+		recManifest string
+		wantDonor   string
+		wantOvLib   OverlayLibDir
+	}{
+		{"mismatched_rev", wtManifest, manifestRev2, primary, primaryLib},
+		{"missing_manifest", wtManifest, "", primary, primaryLib},
+		{"extra_donor_package", nil, manifestRev1, primary, primaryLib},
+		{"matching_manifest", wtManifest, manifestRev1, recorded, recordedLib},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recManPath := filepath.Join(recorded, "lake-manifest.json")
+			if tc.recManifest == "" {
+				_ = os.Remove(recManPath)
+			} else {
+				mustWriteFile(t, recManPath, tc.recManifest)
+			}
+			primManPath := filepath.Join(primary, "lake-manifest.json")
+			if tc.wtMan == nil {
+				_ = os.Remove(primManPath)
+				defer mustWriteFile(t, primManPath, manifestRev1)
+			}
+			got, _, _, ol, _, err := resolveDonorAndPackages(t.Context(), cache, wt, wt, Toolchain{RawID: "tc"}, tc.wtMan, "", "", recorded, primary)
+			if err != nil || got != mustEvalSymlinks(t, tc.wantDonor) || ol != tc.wantOvLib {
+				t.Fatalf("donor=%q ol=%q err=%v, want donor=%q ol=%q", got, ol, err, tc.wantDonor, tc.wantOvLib)
 			}
 		})
 	}
