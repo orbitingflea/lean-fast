@@ -81,6 +81,7 @@ type ModuleResult struct {
 	Module         ModuleName
 	File           FilePath
 	Passed         bool
+	Skipped        bool
 	ModuleCacheHit bool
 	TheoremsTotal  int
 	TheoremsReused int

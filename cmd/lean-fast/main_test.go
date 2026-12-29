@@ -636,3 +636,54 @@ func TestCleanCLI(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckDependencySkips(t *testing.T) {
+	const msg = "skipped because an upstream dependency failed"
+	diag := []abstract.Diagnostic{{Line: 1, Severity: abstract.SeverityError, Message: msg}}
+	res := abstract.CheckResult{Modules: []abstract.ModuleResult{
+		{Module: "A", File: "A.lean", Diagnostics: diag},
+		{Module: "B", File: "B.lean", Skipped: true, Diagnostics: diag},
+		{Module: "C", File: "C.lean", Skipped: true, Diagnostics: diag},
+		{Module: "D", File: "D.lean", Passed: true},
+	}}
+	api := cliAPI{
+		check: func(context.Context, abstract.Config, abstract.CheckRequest) abstract.CheckResult {
+			return res
+		},
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := runWithAPI(context.Background(), api, []string{"check", "--all"}, nil, &out, &errBuf); code != 1 {
+		t.Fatalf("human exit = %d, want 1", code)
+	}
+	want := "A.lean:1:0: error: " + msg + "\n" +
+		"lean-fast: skipped 2 module(s) because an upstream dependency failed\n" +
+		"fail: 1/2 module(s) failed (0s)\n"
+	if out.Len() != 0 || errBuf.String() != want {
+		t.Fatalf("unexpected human output: stdout=%q stderr=%q", out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runWithAPI(context.Background(), api, []string{"check", "--all", "--json"}, nil, &out, &errBuf); code != 1 {
+		t.Fatalf("json exit = %d, want 1", code)
+	}
+	if errBuf.Len() != 0 {
+		t.Fatalf("unexpected stderr in json mode: %q", errBuf.String())
+	}
+	var result checkResultJSON
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Modules) != 4 || strings.Count(out.String(), msg) != 3 {
+		t.Fatalf("missing per-module diagnostics in JSON: %s", out.String())
+	}
+	wantSkipped := []bool{false, true, true, false}
+	wantPassed := []bool{false, false, false, true}
+	for i, m := range result.Modules {
+		if m.Skipped != wantSkipped[i] || m.Passed != wantPassed[i] {
+			t.Fatalf("module %d (%s): got passed=%v skipped=%v, want passed=%v skipped=%v",
+				i, m.Module, m.Passed, m.Skipped, wantPassed[i], wantSkipped[i])
+		}
+	}
+}

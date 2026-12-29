@@ -435,8 +435,11 @@ func TestExecutePlan_MidDAGDivergenceFailedDepAndAxiomUnstubbed(t *testing.T) {
 		if _, hasA := gotRes["Demo.A"]; !hasA {
 			t.Fatalf("expected Demo.A resolved")
 		}
+		if mods[0].Skipped {
+			t.Fatalf("expected Demo.A not skipped, got %+v", mods[0])
+		}
 		for _, idx := range []int{1, 2, 3} {
-			if mods[idx].Passed || len(mods[idx].Diagnostics) != 1 ||
+			if mods[idx].Passed || !mods[idx].Skipped || len(mods[idx].Diagnostics) != 1 ||
 				mods[idx].Diagnostics[0].Message != "skipped because an upstream dependency failed" {
 				t.Fatalf("module %s: expected upstream-skip diagnostic, got %+v", mods[idx].Module, mods[idx])
 			}
