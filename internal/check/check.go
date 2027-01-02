@@ -45,8 +45,9 @@ type checkOptions struct {
 	memSampleFn      func(pid, pgid int) int64
 	stampObserver    func(stampMetrics)
 	claimObserver    func(module string, claimMiB abstract.MiB, isRetry bool)
-	moduleTimeoutCtx func(context.Context, time.Duration) (context.Context, context.CancelFunc)
-	beforeSession    func(cacheDir string) *abstract.Failure
+	moduleTimeoutCtx   func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+	workerBuildTimeout time.Duration
+	beforeSession      func(cacheDir string) *abstract.Failure
 }
 
 // WithNow overrides the wall clock used for cache timestamps and LRU disk budget
@@ -109,6 +110,12 @@ func withClaimObserver(fn func(module string, claimMiB abstract.MiB, isRetry boo
 func withModuleTimeoutCtx(fn func(context.Context, time.Duration) (context.Context, context.CancelFunc)) Option {
 	return func(o *checkOptions) {
 		o.moduleTimeoutCtx = fn
+	}
+}
+
+func withWorkerBuildTimeout(d time.Duration) Option {
+	return func(o *checkOptions) {
+		o.workerBuildTimeout = d
 	}
 }
 
@@ -1376,6 +1383,7 @@ func (m *moduleJob) workerSpec() (workerRunSpec, *abstract.Failure) {
 		WriteIR:                 pm.NeedsRuntimeIR || pm.NeedsBackendCompile,
 		EmitOleanBase:           m.emitBase,
 		Timeout:                 m.w.req.ModuleTimeout,
+		BuildTimeout:            m.w.opts.workerBuildTimeout,
 		TimeoutCtxFn:            m.w.opts.moduleTimeoutCtx,
 		SampleInterval:          m.w.opts.sampleInterval,
 		MemSampleFn:             m.w.opts.memSampleFn,
@@ -1554,7 +1562,9 @@ func (m *moduleJob) finishWorker(ctx context.Context, att workerAttempt) moduleO
 		return m.failed(makeFailure(abstract.ErrCanceled, false, "module %s canceled", pmName), peakMiB, elapsed, false)
 	case outcome.TimedOut:
 		msg := fmt.Sprintf("module %s timed out", pmName)
-		if m.w.req.ModuleTimeout > 0 && ctx.Err() == nil {
+		if outcome.BuildTimedOut {
+			msg = fmt.Sprintf("worker binary build for %s timed out after %s", pmName, outcome.BuildTimeout)
+		} else if m.w.req.ModuleTimeout > 0 && ctx.Err() == nil {
 			msg = fmt.Sprintf("module %s timed out after %s", pmName, m.w.req.ModuleTimeout)
 		}
 		return m.failed(makeFailure(abstract.ErrTimedOut, true, "%s", msg), peakMiB, elapsed, true)
