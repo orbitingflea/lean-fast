@@ -179,14 +179,14 @@ func (s *Store) EnforceBudgetWithOptions(ctx context.Context, maxDiskBytes int64
 				return report, err
 			}
 			report.VacuumPagesReclaimed += reclaimed
-			dbBytes, modBytes, err = s.measureLiveDiskSplit()
-			if err != nil {
-				return report, err
-			}
-			curBytes = dbBytes + modBytes
-			if curBytes <= maxDiskBytes {
-				return finishUnderBudget(walBusy)
-			}
+		}
+		dbBytes, modBytes, err = s.measureLiveDiskSplit()
+		if err != nil {
+			return report, err
+		}
+		curBytes = dbBytes + modBytes
+		if curBytes <= maxDiskBytes {
+			return finishUnderBudget(walBusy)
 		}
 	}
 
