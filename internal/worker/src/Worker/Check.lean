@@ -319,8 +319,7 @@ def runCheck
         let addedAll := collectAllAddedLocalDecls preEnv cstate.env
         addedTop? := some (filterPrincipalDecls addedAll)
         let mut targetNames := addedAll.map (·.name) ++ raw.syncInfoConsts
-        if let some fbStx := surfaceFallbackSyntax? cmdStx sc then
-          targetNames := targetNames ++ (computeIdentResolutionHashAndSurfaceConsts cstate.env sc fbStx).2
+        targetNames := targetNames ++ computeMutatorFallbackSurfaceConsts cstate.env sc cmdStx
         let mut hb := HashBuf.putStr HashBuf.empty "LFMUTAUTOv3"
         hb := HashBuf.putRaw32 hb fileAutoDigest
         hb := HashBuf.putRaw32 hb scopeFp
