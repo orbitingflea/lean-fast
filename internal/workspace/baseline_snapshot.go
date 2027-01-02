@@ -1309,56 +1309,123 @@ func propagateChannelObs(
 		}
 
 		g := gens[gIdx]
-		revNodes := make(map[int][]int)
-		revConsumers := make(map[int][]int)
-		for cIdx, rec := range consumers {
-			deps, _ := seedFn(rec)
-			for _, d := range deps {
-				if dID, ok := modToID[d]; ok {
-					revConsumers[dID] = append(revConsumers[dID], cIdx)
-				}
+		modToLocal := make([]int, len(idToMod))
+		var activeToMod []int
+		for uID := range idToMod {
+			if ovReach[uID*words+w]&m != 0 {
+				modToLocal[uID] = len(activeToMod)
+				activeToMod = append(activeToMod, uID)
+			} else {
+				modToLocal[uID] = -1
 			}
 		}
-		for uID, uMod := range idToMod {
-			if ovReach[uID*words+w]&m == 0 {
-				continue
-			}
-			ld, _, impAll := depsAtGen(f.Modules[uMod], g)
+		nActive := len(activeToMod)
+		adj := make([][]int, nActive)
+		inDeg := make([]int, nActive)
+		for uLocal, uID := range activeToMod {
+			ld, _, impAll := depsAtGen(f.Modules[idToMod[uID]], g)
 			nextDeps := ld
 			if useImportAll {
 				nextDeps = impAll
 			}
 			for _, d := range nextDeps {
 				if dID, ok := modToID[d]; ok {
-					revNodes[dID] = append(revNodes[dID], uID)
+					if dLocal := modToLocal[dID]; dLocal >= 0 {
+						adj[uLocal] = append(adj[uLocal], dLocal)
+						inDeg[dLocal]++
+					}
 				}
 			}
 		}
 
-		visited := make([]int, len(idToMod))
-		var queue []int
-		for stamp, d := range partial {
+		cWords := (len(consumers) + 63) / 64
+		cReach := make([]uint64, nActive*cWords)
+		partialIdx := make(map[string]int, len(partial))
+		for pIdx, d := range partial {
+			partialIdx[d] = pIdx
+		}
+		ovMasks := make([]uint64, len(partial)*cWords)
+		for cIdx, rec := range consumers {
+			cw := cIdx / 64
+			cm := uint64(1) << (cIdx % 64)
+			deps, _ := seedFn(rec)
+			for _, d := range deps {
+				if dID, ok := modToID[d]; ok {
+					if dLocal := modToLocal[dID]; dLocal >= 0 {
+						cReach[dLocal*cWords+cw] |= cm
+					}
+				}
+			}
+			for d, val := range overrideFn(rec) {
+				if val == "" {
+					continue
+				}
+				if pIdx, ok := partialIdx[d]; ok {
+					ovMasks[pIdx*cWords+cw] |= cm
+				}
+			}
+		}
+
+		topoQueue := make([]int, 0, nActive)
+		for a := 0; a < nActive; a++ {
+			if inDeg[a] == 0 {
+				topoQueue = append(topoQueue, a)
+			}
+		}
+		for head := 0; head < len(topoQueue); head++ {
+			u := topoQueue[head]
+			uBase := u * cWords
+			for _, v := range adj[u] {
+				vBase := v * cWords
+				for cw := 0; cw < cWords; cw++ {
+					cReach[vBase+cw] |= cReach[uBase+cw]
+				}
+				inDeg[v]--
+				if inDeg[v] == 0 {
+					topoQueue = append(topoQueue, v)
+				}
+			}
+		}
+		if len(topoQueue) < nActive {
+			inWork := make([]bool, nActive)
+			var work []int
+			for a := 0; a < nActive; a++ {
+				if inDeg[a] > 0 {
+					inWork[a] = true
+					work = append(work, a)
+				}
+			}
+			for head := 0; head < len(work); head++ {
+				u := work[head]
+				inWork[u] = false
+				uBase := u * cWords
+				for _, v := range adj[u] {
+					vBase := v * cWords
+					changed := false
+					for cw := 0; cw < cWords; cw++ {
+						if add := cReach[uBase+cw] &^ cReach[vBase+cw]; add != 0 {
+							cReach[vBase+cw] |= add
+							changed = true
+						}
+					}
+					if changed && !inWork[v] {
+						inWork[v] = true
+						work = append(work, v)
+					}
+				}
+			}
+		}
+
+		for pIdx, d := range partial {
 			dID := modToID[d]
-			mark := stamp + 1
-			visited[dID] = mark
-			queue = append(queue[:0], dID)
+			dLocal := modToLocal[dID]
 			observedByNonOverrider := false
-			for head := 0; head < len(queue) && !observedByNonOverrider; head++ {
-				cur := queue[head]
-				for _, cIdx := range revConsumers[cur] {
-					if overrideFn(consumers[cIdx])[d] == "" {
-						observedByNonOverrider = true
-						break
-					}
-				}
-				if observedByNonOverrider {
+			rBase := dLocal * cWords
+			oBase := pIdx * cWords
+			for cw := 0; cw < cWords; cw++ {
+				if cReach[rBase+cw]&^ovMasks[oBase+cw] != 0 {
+					observedByNonOverrider = true
 					break
-				}
-				for _, parent := range revNodes[cur] {
-					if visited[parent] != mark {
-						visited[parent] = mark
-						queue = append(queue, parent)
-					}
 				}
 			}
 			if !observedByNonOverrider {

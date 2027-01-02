@@ -482,11 +482,24 @@ type plannedBaselineInfo struct {
 }
 
 func classifyBaselinePrivateDeps(pm *PlannedModule, canonLocalDeps []string) (allPriv bool, importAllDeps []string, irregularPriv bool) {
-	if len(pm.Header.Imports) > 0 && len(canonLocalDeps) > 0 {
+	if len(pm.Header.Imports) > 0 && (len(canonLocalDeps) > 0 || len(pm.TransitiveDeps) > 0) {
 		var impAll []string
+		var canonTrans []string
+		hasCanonTrans := false
 		for _, imp := range pm.Header.Imports {
-			if imp.ImportAll {
-				if _, ok := slices.BinarySearch(canonLocalDeps, imp.Module); ok {
+			if !imp.ImportAll {
+				continue
+			}
+			if _, ok := slices.BinarySearch(canonLocalDeps, imp.Module); ok {
+				impAll = append(impAll, imp.Module)
+				continue
+			}
+			if len(pm.TransitiveDeps) > 0 {
+				if !hasCanonTrans {
+					canonTrans = canonicalUniqueStrings(pm.TransitiveDeps)
+					hasCanonTrans = true
+				}
+				if _, ok := slices.BinarySearch(canonTrans, imp.Module); ok {
 					impAll = append(impAll, imp.Module)
 				}
 			}
@@ -601,6 +614,11 @@ func collectReachableDeps(info plannedBaselineInfo, infos map[string]plannedBase
 		if dInfo, ok := infos[out[head]]; ok {
 			for _, d := range dInfo.localDeps {
 				add(d)
+			}
+			if dInfo.pm != nil {
+				for _, d := range dInfo.pm.TransitiveDeps {
+					add(d)
+				}
 			}
 		}
 	}
@@ -907,13 +925,21 @@ func snapshotMatchesModule(
 	} else {
 		wantAxCount := 0
 		for _, td := range reachable {
-			if r, ok := resolved[td]; ok && r.AxiomDigest != "" {
-				gotAx, okAx := obsAx(td)
-				if !okAx || gotAx != r.AxiomDigest {
+			wantAx := ""
+			if r, ok := resolved[td]; ok {
+				wantAx = r.AxiomDigest
+			}
+			gotAx, okAx := obsAx(td)
+			if wantAx == "" {
+				if okAx {
 					return false
 				}
-				wantAxCount++
+				continue
 			}
+			if !okAx || gotAx != wantAx {
+				return false
+			}
+			wantAxCount++
 		}
 		if prev.CheckedGen == 0 && len(prev.UpstreamAxiomDigests) != wantAxCount {
 			return false
@@ -925,15 +951,21 @@ func snapshotMatchesModule(
 	}
 	wantSrcCount := 0
 	for _, td := range reachable {
+		wantSrc := ""
 		if r, ok := resolved[td]; ok {
-			if srcHash := resolvedDepSourceHash(infos, td, r); srcHash != "" {
-				gotSrc, okSrc := obsSrc(td)
-				if !okSrc || gotSrc != srcHash {
-					return false
-				}
-				wantSrcCount++
-			}
+			wantSrc = resolvedDepSourceHash(infos, td, r)
 		}
+		gotSrc, okSrc := obsSrc(td)
+		if wantSrc == "" {
+			if okSrc {
+				return false
+			}
+			continue
+		}
+		if !okSrc || gotSrc != wantSrc {
+			return false
+		}
+		wantSrcCount++
 	}
 	if prev.CheckedGen == 0 && len(prev.UpstreamSourceHashes) != wantSrcCount {
 		return false
@@ -1092,6 +1124,14 @@ func (b *BaselineStore) Update(
 				if !completePlan[td] {
 					ok = false
 					break
+				}
+			}
+			if ok {
+				for _, d := range info.importAllDeps {
+					if _, inLocal := slices.BinarySearch(info.localDeps, d); !inLocal {
+						ok = false
+						break
+					}
 				}
 			}
 			if ok {
