@@ -824,8 +824,12 @@ func TestEnforceBudgetUnderBudgetDoesNotUpgradeExclusive(t *testing.T) {
 	_ = peer.Release()
 
 	bigPayload := make([]byte, 2*mibBytes)
+	state := uint64(0x9e3779b97f4a7c15)
 	for i := range bigPayload {
-		bigPayload[i] = byte('a' + (i % 26))
+		state ^= state << 13
+		state ^= state >> 7
+		state ^= state << 17
+		bigPayload[i] = byte(state)
 	}
 	if err := st.PutProof(ctx, "big-proof", bigPayload); err != nil {
 		t.Fatal(err)
