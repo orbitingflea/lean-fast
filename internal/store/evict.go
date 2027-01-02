@@ -449,7 +449,14 @@ func (s *Store) tryBudgetFastPath(ctx context.Context, maxDiskBytes, nowUnix int
 		if qerr != nil {
 			return 0, false, false, qerr
 		}
-		return v, tag == "SKIP", tag == "WALK" && v != 0, nil
+		switch tag {
+		case "SKIP":
+			return v, true, false, nil
+		case "WALK":
+			return v, false, v != 0, nil
+		default:
+			return 0, false, false, fmt.Errorf("store: unexpected policy EF reply %q", tag)
+		}
 	}
 	if _, _, rec, ferr := ask(false, 0, 0, 0); ferr != nil || !rec {
 		return 0, false, false, ferr

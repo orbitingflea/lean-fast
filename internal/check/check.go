@@ -391,7 +391,7 @@ func finalizeCheckResult(res abstract.CheckResult, start time.Time) abstract.Che
 // resolveCheckRamBudget resolves the per-file RAM claim. When memgated admits
 // RAM and nothing else sets the claim, it uses memgated's max_claim.
 func resolveCheckRamBudget(ctx context.Context, vin validatedInputs, reqMaxMiB abstract.MiB, mg *memgate.Client) (resolvedRamBudget, *abstract.Failure) {
-	budget, f := resolveRamBudget(vin.cacheDir, vin.canonProj, vin.canonSharedDeps, reqMaxMiB, mg != nil)
+	budget, f := resolveRamBudget(ctx, vin.cacheDir, vin.canonProj, vin.canonSharedDeps, reqMaxMiB, mg != nil)
 	if f != nil || mg == nil || budget.claimMiB != 0 {
 		return budget, f
 	}

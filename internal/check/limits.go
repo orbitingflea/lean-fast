@@ -1,6 +1,7 @@
 package check
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -40,9 +41,18 @@ type resolvedRamBudget struct {
 // with abstract.ErrTotalRamExceeded (Retryable: false). It never silently clamps.
 // When hostRamLifted is true, step 3 and the host check are skipped and a
 // zero claim is left for the caller to fill from memgated.
-func resolveRamBudget(cacheDir, canonProj, canonSharedDeps string, reqMaxMiB abstract.MiB, hostRamLifted bool) (resolvedRamBudget, *abstract.Failure) {
-	hostCfg, err := tickets.LoadHostConfig(cacheDir)
+func resolveRamBudget(ctx context.Context, cacheDir, canonProj, canonSharedDeps string, reqMaxMiB abstract.MiB, hostRamLifted bool) (resolvedRamBudget, *abstract.Failure) {
+	hostCfg, err := tickets.LoadHostConfigContext(ctx, cacheDir)
 	if err != nil {
+		if f := failureFromContext(ctx); f != nil {
+			return resolvedRamBudget{}, f
+		}
+		if errors.Is(err, context.Canceled) {
+			return resolvedRamBudget{}, makeFailure(abstract.ErrCanceled, false, "check canceled: %v", err)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return resolvedRamBudget{}, makeFailure(abstract.ErrTimedOut, true, "check timed out: %v", err)
+		}
 		if errors.Is(err, tickets.ErrInvalidInput) {
 			return resolvedRamBudget{}, makeFailure(abstract.ErrInvalidInput, false, "%s", err.Error())
 		}
