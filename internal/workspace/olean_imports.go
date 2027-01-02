@@ -1542,3 +1542,318 @@ func collectExternalSeedsForModule(pm *PlannedModule, nodes map[string]*PlannedM
 	}
 	return seeds
 }
+
+type seedSetInterner struct {
+	sets        [][]string
+	hasNodeSeed []bool
+	digestDone  []bool
+	digestVal   []Hash256
+	digestMTime []time.Time
+	byKey       map[string]int
+}
+
+func newSeedSetInterner() *seedSetInterner {
+	return &seedSetInterner{
+		sets:        [][]string{nil},
+		hasNodeSeed: []bool{false},
+		digestDone:  []bool{false},
+		digestVal:   []Hash256{{}},
+		digestMTime: []time.Time{{}},
+		byKey:       make(map[string]int, 8),
+	}
+}
+
+func (si *seedSetInterner) internSorted(sorted []string, nodes map[string]*PlannedModule) int {
+	if len(sorted) == 0 {
+		return 0
+	}
+	var key string
+	if len(sorted) == 1 {
+		key = sorted[0]
+	} else {
+		key = strings.Join(sorted, "\x00")
+	}
+	if id, ok := si.byKey[key]; ok {
+		return id
+	}
+	cp := make([]string, len(sorted))
+	copy(cp, sorted)
+	hasNode := false
+	for _, s := range cp {
+		if _, ok := nodes[s]; ok {
+			hasNode = true
+			break
+		}
+	}
+	id := len(si.sets)
+	si.sets = append(si.sets, cp)
+	si.hasNodeSeed = append(si.hasNodeSeed, hasNode)
+	si.digestDone = append(si.digestDone, false)
+	si.digestVal = append(si.digestVal, Hash256{})
+	si.digestMTime = append(si.digestMTime, time.Time{})
+	si.byKey[key] = id
+	return id
+}
+
+func allSeedsInSorted(direct, sorted []string) bool {
+	if len(direct) == 0 {
+		return true
+	}
+	if len(direct) == 1 && len(sorted) == 1 {
+		return direct[0] == sorted[0]
+	}
+	for _, s := range direct {
+		if _, ok := slices.BinarySearch(sorted, s); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func buildModLocalMap(transDeps []string) map[string]bool {
+	if len(transDeps) == 0 {
+		return nil
+	}
+	modLocal := make(map[string]bool, len(transDeps))
+	for _, td := range transDeps {
+		modLocal[td] = true
+	}
+	return modLocal
+}
+
+// computePlanExternalDigests computes ExternalEnvDigest and optional max external mtime
+// for every module in levelNames in O(V + E) when headers match LocalDeps and no local
+// module name collides with an external module, falling back to exact per-module modLocal otherwise.
+func (c *externalImportCache) computePlanExternalDigests(
+	tc Toolchain,
+	nodes map[string]*PlannedModule,
+	levelNames [][]string,
+) (map[string]time.Time, error) {
+	n := len(nodes)
+	if n == 0 {
+		return nil, nil
+	}
+	var extMaxMTime map[string]time.Time
+	recordMTime := func(mod string, mt time.Time) {
+		if mt.IsZero() {
+			return
+		}
+		if extMaxMTime == nil {
+			extMaxMTime = make(map[string]time.Time, n)
+		}
+		extMaxMTime[mod] = mt
+	}
+
+	idByMod := make(map[string]int, n)
+	nodeByID := make([]*PlannedModule, 0, n)
+	for _, names := range levelNames {
+		for _, mod := range names {
+			pm, ok := nodes[mod]
+			if !ok {
+				continue
+			}
+			idByMod[mod] = len(nodeByID)
+			nodeByID = append(nodeByID, pm)
+		}
+	}
+
+	// Verify O(V+E) inductive invariant: every header import present in nodes is in LocalDeps.
+	inductiveOK := len(nodeByID) == n
+	if inductiveOK {
+		localStamp := make([]int, len(nodeByID))
+		for uid, pm := range nodeByID {
+			step := uid + 1
+			for _, d := range pm.LocalDeps {
+				did, ok := idByMod[d]
+				if !ok || did >= uid {
+					inductiveOK = false
+					break
+				}
+				localStamp[did] = step
+			}
+			if !inductiveOK {
+				break
+			}
+			for _, imp := range pm.Header.Imports {
+				if imp.Module == "" {
+					continue
+				}
+				if vid, isNode := idByMod[imp.Module]; isNode && localStamp[vid] != step {
+					inductiveOK = false
+					break
+				}
+			}
+			if !inductiveOK {
+				break
+			}
+		}
+	}
+
+	if !inductiveOK {
+		for _, names := range levelNames {
+			for _, mod := range names {
+				pm := nodes[mod]
+				modLocal := buildModLocalMap(pm.TransitiveDeps)
+				seeds := collectExternalSeedsForModule(pm, nodes, modLocal)
+				extDig, extMTime, err := c.computeDigestWithMTime(tc, seeds, modLocal)
+				if err != nil {
+					return nil, fmt.Errorf("%s: external import hash: %w", pm.AbsFile, err)
+				}
+				pm.ExternalEnvDigest = extDig
+				recordMTime(mod, extMTime)
+			}
+		}
+		return extMaxMTime, nil
+	}
+
+	interner := newSeedSetInterner()
+	seedSetID := make([]int, len(nodeByID))
+	var directBuf []string
+	var mergeBuf []string
+	var seenSID map[int]struct{}
+
+	checkedModCount := 0
+	nodesCollided := false
+	hasAnyNodeCollision := func() bool {
+		if nodesCollided {
+			return true
+		}
+		if len(c.mods) == checkedModCount {
+			return false
+		}
+		if len(c.mods) <= len(nodes) {
+			for m := range c.mods {
+				if _, ok := nodes[m]; ok {
+					nodesCollided = true
+					break
+				}
+			}
+		} else {
+			for m := range nodes {
+				if _, ok := c.mods[m]; ok {
+					nodesCollided = true
+					break
+				}
+			}
+		}
+		checkedModCount = len(c.mods)
+		return nodesCollided
+	}
+
+	for _, names := range levelNames {
+		for _, mod := range names {
+			uid := idByMod[mod]
+			pm := nodeByID[uid]
+
+			directBuf = directBuf[:0]
+			if !pm.Header.Prelude {
+				directBuf = append(directBuf, "Init")
+			}
+			for _, imp := range pm.Header.Imports {
+				if imp.Module == "" {
+					continue
+				}
+				if _, isNode := idByMod[imp.Module]; isNode {
+					continue
+				}
+				directBuf = append(directBuf, imp.Module)
+			}
+
+			singleChildSID := 0
+			multipleChildSIDs := false
+			for _, d := range pm.LocalDeps {
+				did, ok := idByMod[d]
+				if !ok {
+					continue
+				}
+				csid := seedSetID[did]
+				if csid == 0 {
+					continue
+				}
+				if singleChildSID == 0 {
+					singleChildSID = csid
+				} else if singleChildSID != csid {
+					multipleChildSIDs = true
+					break
+				}
+			}
+
+			var sid int
+			if !multipleChildSIDs && singleChildSID != 0 && allSeedsInSorted(directBuf, interner.sets[singleChildSID]) {
+				sid = singleChildSID
+			} else if !multipleChildSIDs && singleChildSID == 0 {
+				if len(directBuf) > 1 {
+					slices.Sort(directBuf)
+					directBuf = slices.Compact(directBuf)
+				}
+				sid = interner.internSorted(directBuf, nodes)
+			} else {
+				mergeBuf = append(mergeBuf[:0], directBuf...)
+				if !multipleChildSIDs {
+					if singleChildSID != 0 {
+						mergeBuf = append(mergeBuf, interner.sets[singleChildSID]...)
+					}
+				} else {
+					if seenSID == nil {
+						seenSID = make(map[int]struct{}, 8)
+					} else {
+						clear(seenSID)
+					}
+					for _, d := range pm.LocalDeps {
+						did, ok := idByMod[d]
+						if !ok {
+							continue
+						}
+						csid := seedSetID[did]
+						if csid == 0 {
+							continue
+						}
+						if _, dup := seenSID[csid]; dup {
+							continue
+						}
+						seenSID[csid] = struct{}{}
+						mergeBuf = append(mergeBuf, interner.sets[csid]...)
+					}
+				}
+				slices.Sort(mergeBuf)
+				mergeBuf = slices.Compact(mergeBuf)
+				sid = interner.internSorted(mergeBuf, nodes)
+			}
+			seedSetID[uid] = sid
+
+			var (
+				extDig   Hash256
+				extMTime time.Time
+				err      error
+				usedFast bool
+			)
+			if !interner.hasNodeSeed[sid] && !hasAnyNodeCollision() {
+				if interner.digestDone[sid] {
+					extDig = interner.digestVal[sid]
+					extMTime = interner.digestMTime[sid]
+					usedFast = true
+				} else {
+					extDig, extMTime, err = c.computeDigestWithMTime(tc, interner.sets[sid], nil)
+					if err == nil && !hasAnyNodeCollision() {
+						interner.digestDone[sid] = true
+						interner.digestVal[sid] = extDig
+						interner.digestMTime[sid] = extMTime
+						usedFast = true
+					} else if err != nil && len(pm.TransitiveDeps) == 0 {
+						return nil, fmt.Errorf("%s: external import hash: %w", pm.AbsFile, err)
+					}
+				}
+			}
+			if !usedFast {
+				modLocal := buildModLocalMap(pm.TransitiveDeps)
+				extDig, extMTime, err = c.computeDigestWithMTime(tc, interner.sets[sid], modLocal)
+				if err != nil {
+					return nil, fmt.Errorf("%s: external import hash: %w", pm.AbsFile, err)
+				}
+			}
+			pm.ExternalEnvDigest = extDig
+			recordMTime(mod, extMTime)
+		}
+	}
+	return extMaxMTime, nil
+}

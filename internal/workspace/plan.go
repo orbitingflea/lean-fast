@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -289,7 +290,7 @@ func PlanCheck(ctx context.Context, cacheRoot string, in CheckPlanInput) (*Check
 		return nil, err
 	}
 	propagateRuntimeIR(nodes, levelNames)
-	propagateAmbientTaint(nodes, in.RequireUnstubbed)
+	propagateAmbientTaint(nodes, levelNames, in.RequireUnstubbed)
 
 	if !in.NoCache {
 		resolved := make(map[string]ResolvedModuleArtifact)
@@ -490,31 +491,32 @@ func computeModuleKeys(
 	levelNames [][]string,
 	extCache *externalImportCache,
 ) (map[string]time.Time, error) {
-	extMaxMTime := make(map[string]time.Time, len(nodes))
+	extMaxMTime, err := extCache.computePlanExternalDigests(layout.Toolchain, nodes, levelNames)
+	if err != nil {
+		return nil, err
+	}
+	var (
+		hasLastOpts bool
+		lastOpts    []LeanOption
+		lastExtDig  Hash256
+		lastOHash   Hash256
+	)
 	for _, names := range levelNames {
 		for _, mod := range names {
 			pm := nodes[mod]
-			var modLocal map[string]bool
-			if len(pm.TransitiveDeps) > 0 {
-				modLocal = make(map[string]bool, len(pm.TransitiveDeps))
-				for _, td := range pm.TransitiveDeps {
-					modLocal[td] = true
-				}
+			if hasLastOpts && pm.ExternalEnvDigest == lastExtDig && slices.Equal(pm.SemanticOpts, lastOpts) {
+				pm.OptsHash = lastOHash
+				continue
 			}
-			seeds := collectExternalSeedsForModule(pm, nodes, modLocal)
-			extDig, extMTime, eErr := extCache.computeDigestWithMTime(layout.Toolchain, seeds, modLocal)
-			if eErr != nil {
-				return nil, fmt.Errorf("%s: external import hash: %w", pm.AbsFile, eErr)
-			}
-			pm.ExternalEnvDigest = extDig
-			if !extMTime.IsZero() {
-				extMaxMTime[mod] = extMTime
-			}
-			oHash, oErr := lakefile.SemanticOptionsHash(pm.SemanticOpts, extDig)
+			oHash, oErr := lakefile.SemanticOptionsHash(pm.SemanticOpts, pm.ExternalEnvDigest)
 			if oErr != nil {
 				return nil, fmt.Errorf("%s: %w", pm.AbsFile, oErr)
 			}
 			pm.OptsHash = oHash
+			hasLastOpts = true
+			lastOpts = pm.SemanticOpts
+			lastExtDig = pm.ExternalEnvDigest
+			lastOHash = oHash
 		}
 	}
 	return extMaxMTime, nil
