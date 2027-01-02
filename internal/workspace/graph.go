@@ -316,98 +316,111 @@ func propagateRuntimeIR(nodes map[string]*PlannedModule, levelNames [][]string) 
 	}
 }
 
-func propagateAmbientTaint(nodes map[string]*PlannedModule, requireUnstubbed bool) {
-	hasAmbientSrc := make(map[string]bool, len(nodes))
-	hasTrackedInput := make(map[string]bool, len(nodes))
-	definesIOMeta := make(map[string]bool, len(nodes))
-	hasEvalOrCmd := make(map[string]bool, len(nodes))
-	hasNativeDec := make(map[string]bool, len(nodes))
-	hasPureInit := make(map[string]bool, len(nodes))
-	hasOpaqueInit := make(map[string]bool, len(nodes))
-	shadowsInit := make(map[string]bool, len(nodes))
-	for mod, pm := range nodes {
-		an := pm.Analysis
-		if !pm.HasAnalysis {
-			an = leanlex.AnalyzeSource(pm.Source)
-		}
-		hasAmbientSrc[mod] = an.HasAmbientSource()
-		hasTrackedInput[mod] = len(an.LiteralGetEnvKeys) > 0 || len(an.LiteralIncludePaths) > 0
-		definesIOMeta[mod] = an.DefinesIOMetaprogram
-		hasEvalOrCmd[mod] = an.HasEvalOrRunCmd
-		hasNativeDec[mod] = an.HasNativeDecide
-		hasPureInit[mod] = an.HasPureInit
-		hasOpaqueInit[mod] = an.HasOpaqueInit
-		shadowsInit[mod] = an.ShadowsInitAlloc
+const (
+	taintShadowsInit uint8 = 1 << iota
+	taintAmbientSrc
+	taintTrackedInput
+	taintAmbientMacroDep
+	taintExecMacroDep
+)
+
+func propagateAmbientTaint(nodes map[string]*PlannedModule, levelNames [][]string, requireUnstubbed bool) {
+	n := len(nodes)
+	if n == 0 {
+		return
 	}
-	for mod, pm := range nodes {
-		if !hasPureInit[mod] || hasOpaqueInit[mod] {
-			continue
+	idByMod := make(map[string]int, n)
+	nodeByID := make([]*PlannedModule, 0, n)
+	for _, names := range levelNames {
+		for _, mod := range names {
+			pm, ok := nodes[mod]
+			if !ok {
+				continue
+			}
+			idByMod[mod] = len(nodeByID)
+			nodeByID = append(nodeByID, pm)
 		}
-		for _, td := range pm.TransitiveDeps {
-			if shadowsInit[td] {
-				hasOpaqueInit[mod] = true
+	}
+	sub := make([]uint8, len(nodeByID))
+	for _, names := range levelNames {
+		for _, mod := range names {
+			uid, ok := idByMod[mod]
+			if !ok {
+				continue
+			}
+			pm := nodeByID[uid]
+			an := pm.Analysis
+			if !pm.HasAnalysis {
+				an = leanlex.AnalyzeSource(pm.Source)
+			}
+			var depMask uint8
+			for _, d := range pm.LocalDeps {
+				if did, ok := idByMod[d]; ok {
+					depMask |= sub[did]
+				}
+			}
+			hasAmbientSrc := an.HasAmbientSource()
+			hasTrackedInput := len(an.LiteralGetEnvKeys) > 0 || len(an.LiteralIncludePaths) > 0
+			definesIOMeta := an.DefinesIOMetaprogram
+			hasEvalOrCmd := an.HasEvalOrRunCmd
+			hasNativeDec := an.HasNativeDecide
+			hasOpaqueInit := an.HasOpaqueInit
+
+			if an.HasPureInit && !hasOpaqueInit && depMask&taintShadowsInit != 0 {
+				hasOpaqueInit = true
 				pm.NeedsFailClosedNoCache = true
 				pm.NeedsExclusiveWorker = true
-				break
 			}
-		}
-	}
-	ambientMacroDep := make(map[string]bool, len(nodes))
-	execMacroDep := make(map[string]bool, len(nodes))
-	for mod, pm := range nodes {
-		if hasOpaqueInit[mod] {
-			ambientMacroDep[mod] = true
-			continue
-		}
-		if !definesIOMeta[mod] {
-			continue
-		}
-		if hasAmbientSrc[mod] {
-			ambientMacroDep[mod] = true
-			continue
-		}
-		for _, td := range pm.TransitiveDeps {
-			if hasAmbientSrc[td] {
-				ambientMacroDep[mod] = true
-				break
-			}
-		}
-		if ambientMacroDep[mod] {
-			continue
-		}
-		if hasEvalOrCmd[mod] || hasTrackedInput[mod] {
-			execMacroDep[mod] = true
-			continue
-		}
-		for _, td := range pm.TransitiveDeps {
-			if hasTrackedInput[td] {
-				execMacroDep[mod] = true
-				break
-			}
-		}
-	}
-	reqUnstub := make(map[string]bool)
-	for _, pm := range nodes {
-		if pm.InspectsAxioms || pm.PrintsProofs {
-			for _, td := range pm.TransitiveDeps {
-				reqUnstub[td] = true
-			}
-		}
-		canRunDep := definesIOMeta[pm.Module] || hasEvalOrCmd[pm.Module] || hasNativeDec[pm.Module]
-		for _, td := range pm.TransitiveDeps {
-			if ambientMacroDep[td] || (canRunDep && hasAmbientSrc[td]) {
+
+			ambientMacroDep := hasOpaqueInit || (definesIOMeta && (hasAmbientSrc || depMask&taintAmbientSrc != 0))
+			execMacroDep := !ambientMacroDep && definesIOMeta && (hasEvalOrCmd || hasTrackedInput || depMask&taintTrackedInput != 0)
+
+			canRunDep := definesIOMeta || hasEvalOrCmd || hasNativeDec
+			if depMask&taintAmbientMacroDep != 0 || (canRunDep && depMask&taintAmbientSrc != 0) {
 				pm.NeedsFailClosedNoCache = true
 				pm.NeedsExclusiveWorker = true
-				break
-			}
-			if execMacroDep[td] || (definesIOMeta[pm.Module] && hasTrackedInput[td]) {
+			} else if depMask&taintExecMacroDep != 0 || (definesIOMeta && depMask&taintTrackedInput != 0) {
 				pm.NeedsFailClosedNoCache = true
 			}
+
+			ownMask := depMask
+			if an.ShadowsInitAlloc {
+				ownMask |= taintShadowsInit
+			}
+			if hasAmbientSrc {
+				ownMask |= taintAmbientSrc
+			}
+			if hasTrackedInput {
+				ownMask |= taintTrackedInput
+			}
+			if ambientMacroDep {
+				ownMask |= taintAmbientMacroDep
+			}
+			if execMacroDep {
+				ownMask |= taintExecMacroDep
+			}
+			sub[uid] = ownMask
 		}
 	}
-	for mod, pm := range nodes {
-		pm.RequireUnstubbed = requireUnstubbed || reqUnstub[mod]
-		pm.NeedsBackendCompile = true
+
+	reqUnstub := make([]bool, len(nodeByID))
+	for lv := len(levelNames) - 1; lv >= 0; lv-- {
+		for _, mod := range levelNames[lv] {
+			uid, ok := idByMod[mod]
+			if !ok {
+				continue
+			}
+			pm := nodeByID[uid]
+			pm.RequireUnstubbed = requireUnstubbed || reqUnstub[uid]
+			pm.NeedsBackendCompile = true
+			if pm.InspectsAxioms || pm.PrintsProofs || reqUnstub[uid] {
+				for _, d := range pm.LocalDeps {
+					if did, ok := idByMod[d]; ok {
+						reqUnstub[did] = true
+					}
+				}
+			}
+		}
 	}
 }
 
