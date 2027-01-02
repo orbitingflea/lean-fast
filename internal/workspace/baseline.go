@@ -301,8 +301,11 @@ type cachedBaselineFile struct {
 // serially); Update serializes concurrent writers to the same baseline file
 // across stores and processes via an advisory file lock.
 type BaselineStore struct {
-	ctx   context.Context
-	files map[string]cachedBaselineFile
+	ctx             context.Context
+	files           map[string]cachedBaselineFile
+	loadedDonorRoot string
+	loadedDonorHead string
+	loadedDonor     map[string]ModuleBaseline
 }
 
 var (
@@ -388,6 +391,13 @@ func (b *BaselineStore) donorBaseline(root, head string) map[string]ModuleBaseli
 	return data
 }
 
+func localBaselineMatchesHead(mb ModuleBaseline, projectRoot, head string) bool {
+	if head != "" {
+		return mb.effectiveGitHead() == head
+	}
+	return projectRoot == "" || mb.effectiveGitHead() == ""
+}
+
 // Load merges the donor worktree baseline (if compatible) with the current worktree's baseline.
 // In git repositories, local worktree records are scoped to the current HEAD commit so entries
 // written on another commit cannot suppress ripples after switching branches or commits.
@@ -419,15 +429,20 @@ func (b *BaselineStore) Load(layout *ProjectLayout) map[string]ModuleBaseline {
 	var donor map[string]ModuleBaseline
 	if donorRoot != "" {
 		donor = b.donorBaseline(donorRoot, head)
+		if len(donor) > 0 {
+			b.loadedDonorRoot = donorRoot
+			b.loadedDonorHead = head
+			b.loadedDonor = donor
+		} else if b.loadedDonorRoot != donorRoot || b.loadedDonorHead != head {
+			b.loadedDonorRoot = ""
+			b.loadedDonorHead = ""
+			b.loadedDonor = nil
+		}
 	}
 	out := make(map[string]ModuleBaseline, max(len(donor), len(wt)))
 	maps.Copy(out, donor)
 	for mod, mb := range wt {
-		if head != "" {
-			if mb.GitHead != head {
-				continue
-			}
-		} else if layout.ProjectRoot != "" && mb.effectiveGitHead() != "" {
+		if !localBaselineMatchesHead(mb, layout.ProjectRoot, head) {
 			continue
 		}
 		out[mod] = mb
@@ -577,11 +592,24 @@ func (b *BaselineStore) Update(
 	}
 	defer unlock()
 
-	existing, existed := b.readPath(p)
-	if !existed {
-		existing = make(map[string]ModuleBaseline)
-	}
+	rawExisting, existed := b.readPath(p)
+	existing := make(map[string]ModuleBaseline, len(rawExisting)+len(okMods))
 	dirty := false
+	pruned := false
+	for mod, mb := range rawExisting {
+		if !localBaselineMatchesHead(mb, layout.ProjectRoot, head) {
+			dirty = true
+			pruned = true
+			continue
+		}
+		existing[mod] = mb
+	}
+	if pruned && !plan.All {
+		cleanHead = ""
+	}
+	if dirty {
+		delete(b.files, p)
+	}
 	var updated map[string]bool
 	for _, lvl := range plan.Levels {
 		for _, pm := range lvl {
@@ -670,11 +698,13 @@ func (b *BaselineStore) Update(
 	if !dirty {
 		return
 	}
-	// Materialize eligible donor records for HEAD alongside local updates so a
-	// coherent commit snapshot (including importers) survives later donor churn.
 	if head != "" && layout.DonorOverlayLib != "" {
 		if donorRoot := filepath.Dir(filepath.Dir(string(layout.DonorOverlayLib))); donorRoot != wtRootDir {
-			if donor := b.donorBaseline(donorRoot, head); len(donor) > 0 {
+			donor := b.donorBaseline(donorRoot, head)
+			if len(donor) == 0 && b.loadedDonorRoot == donorRoot && b.loadedDonorHead == head {
+				donor = b.loadedDonor
+			}
+			if len(donor) > 0 {
 				materializedCleanHead := ""
 				if cleanHead == head {
 					materializedCleanHead = head
@@ -683,7 +713,7 @@ func (b *BaselineStore) Update(
 					if updated[mod] {
 						continue
 					}
-					if prev, hasPrev := existing[mod]; hasPrev && prev.GitHead == head {
+					if _, hasPrev := existing[mod]; hasPrev {
 						continue
 					}
 					cloned := cloneModuleBaseline(dmb)

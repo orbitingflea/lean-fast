@@ -2006,6 +2006,63 @@ func TestIssue87BaselineDonorIneligibleDoesNotHideBrokenImporter(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("branch_switch_c0_c1_c0_does_not_tear_local_baseline", func(t *testing.T) {
+		projDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{
+			"Demo/A.lean": "theorem a : True := trivial\n",
+			"Demo/B.lean": "import Demo.A\n#guard_msgs in #print a\n",
+		})
+		runGit(t, projDir, "init")
+		runGit(t, projDir, "add", ".")
+		runGit(t, projDir, "commit", "-m", "c0")
+		runGit(t, projDir, "branch", "-M", "base-c0")
+
+		cfg := abstract.Config{ProjectDir: abstract.DirPath(projDir), CacheDir: abstract.DirPath(cacheDir)}
+		okBin := makeFakeWorker(t, fakeWorkerSpec{
+			ExportHashByMod: map[string]string{"Demo.A": "exp-a-stable", "Demo.B": "exp-b-v1"},
+		})
+		if r := Check(context.Background(), cfg, abstract.CheckRequest{CheckAll: true},
+			WithBaseEnv(baseEnv), withWorkerBinary(okBin)); !r.Passed {
+			t.Fatalf("c0 CheckAll failed: %+v", r)
+		}
+
+		runGit(t, projDir, "checkout", "-b", "feat")
+		if err := os.WriteFile(filepath.Join(projDir, "Demo", "B.lean"), []byte("import Demo.A\n#guard_msgs in #print a\ndef helper : Nat := 1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, projDir, "add", ".")
+		runGit(t, projDir, "commit", "-m", "c1")
+		if r := Check(context.Background(), cfg, abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/B.lean"}},
+			WithBaseEnv(baseEnv), withWorkerBinary(okBin)); !r.Passed {
+			t.Fatalf("c1 check B failed: %+v", r)
+		}
+
+		runGit(t, projDir, "checkout", "--force", "base-c0")
+		if err := os.WriteFile(filepath.Join(projDir, "Demo", "A.lean"), []byte("theorem a : True := by exact id trivial\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		breakBBin := makeFakeWorker(t, fakeWorkerSpec{
+			ExportHashByMod: map[string]string{"Demo.A": "exp-a-stable"},
+			FailModules:     map[string]bool{"Demo.B": true},
+			DiagsByMod: map[string][]workerDiagJSON{
+				"Demo.B": {{File: "Demo/B.lean", Line: 2, Col: 0, Severity: "error", Message: "proof print changed"}},
+			},
+		})
+		res := Check(context.Background(), cfg, abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/A.lean"}},
+			WithBaseEnv(baseEnv), withWorkerBinary(breakBBin))
+		if res.Passed || res.Failure != nil {
+			t.Fatalf("expected proof-only edit on c0 after c0->c1->c0 to ripple to #print consumer B, got %+v", res)
+		}
+		var sawBFail bool
+		for _, m := range res.Modules {
+			if m.Module == "Demo.B" && !m.Passed {
+				sawBFail = true
+			}
+		}
+		if !sawBFail {
+			t.Fatalf("expected Demo.B failure, got modules=%+v", res.Modules)
+		}
+	})
 }
 
 func TestLaterWaveDependencyChangePreservesEarlierWaveBaseline(t *testing.T) {

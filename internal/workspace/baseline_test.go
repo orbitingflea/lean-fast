@@ -1541,3 +1541,77 @@ func TestBaselineStoreCommitScopingAndDonorMaterialization(t *testing.T) {
 		t.Fatalf("expected canceled Load to return empty baseline, got %+v", got)
 	}
 }
+
+func TestBaselineStorePrunesStaleCommitAndKeepsLoadedDonorSnapshot(t *testing.T) {
+	repo := t.TempDir()
+	mustWriteFile(t, filepath.Join(repo, "A.lean"), "theorem a : True := trivial\n")
+	mustWriteFile(t, filepath.Join(repo, "B.lean"), "import A\n#print a\n")
+	runGit(t, repo, "init")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "c0")
+	c0 := runGit(t, repo, "rev-parse", "HEAD")
+
+	repoLayout := &ProjectLayout{ProjectRoot: repo, OverlayRoot: OverlayDir(t.TempDir())}
+	fullPlan := &CheckPlan{Levels: [][]PlannedModule{
+		{{Module: "A", HasAnalysis: true}},
+		{{Module: "B", HasAnalysis: true, PrintsProofs: true, LocalDeps: []string{"A"}, TransitiveDeps: []string{"A"}}},
+	}}
+	bPlan := &CheckPlan{Levels: [][]PlannedModule{
+		{{Module: "B", HasAnalysis: true, PrintsProofs: true, LocalDeps: []string{"A"}, TransitiveDeps: []string{"A"}}},
+	}}
+	store := NewBaselineStore()
+	store.Update(repoLayout, fullPlan, map[string]bool{"A": true, "B": true}, map[string]ResolvedModuleArtifact{
+		"A": {OleanExportHash: "a-c0", SourceHash: "src-a-c0"},
+		"B": {OleanExportHash: "b-c0", SourceHash: "src-b-c0"},
+	})
+
+	mustWriteFile(t, filepath.Join(repo, "B.lean"), "import A\n#print a\ndef helper := 1\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "c1")
+	c1 := runGit(t, repo, "rev-parse", "HEAD")
+	store.Update(repoLayout, bPlan, map[string]bool{"B": true}, map[string]ResolvedModuleArtifact{
+		"A": {OleanExportHash: "a-c0", SourceHash: "src-a-c0"},
+		"B": {OleanExportHash: "b-c1", SourceHash: "src-b-c1"},
+	})
+	rawAtC1, ok := store.readPath(filepath.Join(string(repoLayout.OverlayRoot), "last_hashes.json"))
+	if !ok || len(rawAtC1) != 1 || rawAtC1["B"].GitHead != c1 {
+		t.Fatalf("expected Update at c1 to prune c0 entry A, got %+v", rawAtC1)
+	}
+
+	runGit(t, repo, "checkout", "--force", c0)
+	if got := store.Load(repoLayout); len(got) != 0 {
+		t.Fatalf("expected empty baseline after switching back to c0 (no torn A without B), got %+v", got)
+	}
+
+	runGit(t, repo, "checkout", "--force", c1)
+	store.Update(repoLayout, fullPlan, map[string]bool{"A": true, "B": true}, map[string]ResolvedModuleArtifact{
+		"A": {OleanExportHash: "a-c1", SourceHash: "src-a-c1"},
+		"B": {OleanExportHash: "b-c1", SourceHash: "src-b-c1"},
+	})
+
+	wt := filepath.Join(t.TempDir(), "wt")
+	runGit(t, repo, "worktree", "add", "--detach", wt, c1)
+	wtLayout := &ProjectLayout{
+		ProjectRoot:     wt,
+		OverlayRoot:     OverlayDir(t.TempDir()),
+		DonorOverlayLib: OverlayLibDir(filepath.Join(string(repoLayout.OverlayRoot), "lib", "lean")),
+	}
+	wtStore := NewBaselineStore()
+	if loaded := wtStore.Load(wtLayout); loaded["A"].OleanExportHash != "a-c1" || loaded["B"].UpstreamSourceHashes["A"] != "src-a-c1" {
+		t.Fatalf("expected clean donor baseline at c1, got %+v", loaded)
+	}
+
+	mustWriteFile(t, filepath.Join(repo, "Dirty.lean"), "def dirty := 1\n")
+	store.Update(repoLayout, &CheckPlan{Levels: [][]PlannedModule{{{Module: "Dirty", HasAnalysis: true}}}}, map[string]bool{"Dirty": true}, map[string]ResolvedModuleArtifact{
+		"Dirty": {OleanExportHash: "dirty-1"},
+	})
+
+	aPlan := &CheckPlan{Levels: [][]PlannedModule{{{Module: "A", HasAnalysis: true}}}}
+	wtStore.Update(wtLayout, aPlan, map[string]bool{"A": true}, map[string]ResolvedModuleArtifact{
+		"A": {OleanExportHash: "a-c1", SourceHash: "src-a-c1"},
+	})
+	after := NewBaselineStore().Load(wtLayout)
+	if after["A"].OleanExportHash != "a-c1" || after["B"].UpstreamSourceHashes["A"] != "src-a-c1" || after["B"].GitHead != c1 {
+		t.Fatalf("expected Update to materialize B from loaded donor snapshot after mid-check donor dirtying, got %+v", after)
+	}
+}
