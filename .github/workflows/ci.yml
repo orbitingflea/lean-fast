@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -56,11 +56,6 @@ jobs:
       - run: go test -count=1 ./...
         env:
           LEAN_FAST_REQUIRE_LEAN_TESTS: "1"
-      - if: matrix.os == 'ubuntu-latest'
-        name: Cross-compile darwin/arm64 and freebsd/amd64
-        run: |
-          GOOS=darwin GOARCH=arm64 go build ./...
-          GOOS=freebsd GOARCH=amd64 go build ./...
 
   lean-438:
     runs-on: ubuntu-latest

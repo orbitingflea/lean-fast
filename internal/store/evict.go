@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/orbitingflea/lean-fast/internal/fsutil"
+	"github.com/orbitingflea/lean-fast/internal/rattlepolicy"
 )
 
 // EvictionReport describes the outcome of an EnforceBudget pass.
@@ -70,9 +71,13 @@ type lruCandidate struct {
 
 const (
 	evictTxBatchLimit        = 256
-	evictionFlushBatchLimit  = 4096
 	freelistCheckInterval    = 32
 	fileStampEvictBatchLimit = 512
+
+	phaseAfterExactMeasure   = 0
+	phaseAfterInitialReclaim = 1
+	phaseAfterUpgradeReclaim = 2
+	phaseAfterOrphanSweep    = 3
 )
 
 // EnforceBudget enforces an upper disk budget on live cache bytes (cache.sqlite,
@@ -143,8 +148,8 @@ func (s *Store) EnforceBudgetWithOptions(ctx context.Context, maxDiskBytes int64
 	if err != nil {
 		return report, err
 	}
-	finishUnderBudget := func(busy bool) (EvictionReport, error) {
-		if recordWalk && !busy {
+	finishUnderBudget := func(shouldRecord bool) (EvictionReport, error) {
+		if shouldRecord {
 			if err := s.recordExactWalk(ctx, nowUnix, true); err != nil {
 				return report, err
 			}
@@ -156,96 +161,107 @@ func (s *Store) EnforceBudgetWithOptions(ctx context.Context, maxDiskBytes int64
 		report.DiskBytesAfter = dbBytes + modBytes
 		return report, nil
 	}
+	trackerFresh := func(qctx context.Context) bool {
+		return tracker != nil && tracker.valid && dataVerOK && s.dataVersionMatches(qctx, baseDataVersion)
+	}
 	curBytes := dbBytes + modBytes
-	if curBytes <= maxDiskBytes {
-		return finishUnderBudget(false)
-	}
-
-	reclaimed, walBusy, err := s.reclaimFreelistAndWAL(ctx)
-	if err != nil {
-		return report, err
-	}
-	report.VacuumPagesReclaimed += reclaimed
-	dbBytes, err = s.dbDiskBytes()
-	if err != nil {
-		return report, err
-	}
-	curBytes = dbBytes + modBytes
-	if curBytes <= maxDiskBytes {
-		return finishUnderBudget(walBusy)
-	}
-
+	walBusy := false
 	skipModules := opts.SkipModules
-	if !skipModules && opts.PrepareModuleEviction != nil {
-		if !opts.PrepareModuleEviction(ctx) {
-			skipModules = true
+	hasPrepareCB := opts.PrepareModuleEviction != nil
+	phase := phaseAfterExactMeasure
+
+	for {
+		var phaseRecord bool
+		action, perr := rattlepolicy.Query(ctx, fmt.Sprintf("EP %d %d %d %s %s %s",
+			phase, maxDiskBytes, curBytes,
+			rattlepolicy.BoolArg(walBusy), rattlepolicy.BoolArg(skipModules), rattlepolicy.BoolArg(hasPrepareCB)), &phaseRecord)
+		if perr != nil {
+			return report, perr
 		}
-		if cerr := ctx.Err(); cerr != nil {
+		switch action {
+		case "NOOP":
+			return EvictionReport{}, nil
+		case "UNDER":
+			return finishUnderBudget(recordWalk && phaseRecord)
+		case "WAL_BUSY":
 			report.DiskBytesAfter = curBytes
-			return report, cerr
-		}
-		if !skipModules || !walBusy {
+			return report, nil
+		case "RECLAIM":
+			var reclaimed int
 			reclaimed, walBusy, err = s.reclaimFreelistAndWAL(ctx)
 			if err != nil {
 				return report, err
 			}
 			report.VacuumPagesReclaimed += reclaimed
-		}
-		if !skipModules {
-			baseDataVersion, dataVerOK = s.queryDataVersion(ctx)
-		} else {
-			dataVerOK = false
-		}
-		dbBytes, modBytes, tracker, err = s.measureLiveDiskSplitTracked(!skipModules)
-		if err != nil {
-			return report, err
-		}
-		curBytes = dbBytes + modBytes
-		if curBytes <= maxDiskBytes {
-			return finishUnderBudget(walBusy)
-		}
-	}
-
-	trackerFresh := func(qctx context.Context) bool {
-		return tracker != nil && tracker.valid && dataVerOK && s.dataVersionMatches(qctx, baseDataVersion)
-	}
-
-	if !skipModules {
-		dirTreeOK := trackerFresh(ctx)
-		if !dirTreeOK && tracker != nil {
-			tracker.valid = false
-		}
-		sweptOrphans, serr := s.sweepUnregisteredModulesLocked(ctx, now, tracker, dirTreeOK)
-		if serr != nil {
-			return report, serr
-		}
-		if sweptOrphans {
-			if trackerFresh(ctx) {
-				dbBytes, err = s.dbDiskBytes()
-				if err != nil {
-					return report, err
-				}
-				modBytes = tracker.modBytes
-			} else {
-				if tracker != nil {
-					tracker.valid = false
-				}
-				dbBytes, modBytes, err = s.measureLiveDiskSplit()
-				if err != nil {
-					return report, err
-				}
+			dbBytes, err = s.dbDiskBytes()
+			if err != nil {
+				return report, err
 			}
 			curBytes = dbBytes + modBytes
-			if curBytes <= maxDiskBytes {
-				return finishUnderBudget(walBusy)
+			phase = phaseAfterInitialReclaim
+		case "UPGRADE":
+			if !opts.PrepareModuleEviction(ctx) {
+				skipModules = true
 			}
+			if cerr := ctx.Err(); cerr != nil {
+				report.DiskBytesAfter = curBytes
+				return report, cerr
+			}
+			if !skipModules || !walBusy {
+				var reclaimed int
+				reclaimed, walBusy, err = s.reclaimFreelistAndWAL(ctx)
+				if err != nil {
+					return report, err
+				}
+				report.VacuumPagesReclaimed += reclaimed
+			}
+			if !skipModules {
+				baseDataVersion, dataVerOK = s.queryDataVersion(ctx)
+			} else {
+				dataVerOK = false
+			}
+			dbBytes, modBytes, tracker, err = s.measureLiveDiskSplitTracked(!skipModules)
+			if err != nil {
+				return report, err
+			}
+			curBytes = dbBytes + modBytes
+			phase = phaseAfterUpgradeReclaim
+		case "ORPHANS":
+			dirTreeOK := trackerFresh(ctx)
+			if !dirTreeOK && tracker != nil {
+				tracker.valid = false
+			}
+			sweptOrphans, serr := s.sweepUnregisteredModulesLocked(ctx, now, tracker, dirTreeOK)
+			if serr != nil {
+				return report, serr
+			}
+			if sweptOrphans {
+				if trackerFresh(ctx) {
+					dbBytes, err = s.dbDiskBytes()
+					if err != nil {
+						return report, err
+					}
+					modBytes = tracker.modBytes
+				} else {
+					if tracker != nil {
+						tracker.valid = false
+					}
+					dbBytes, modBytes, err = s.measureLiveDiskSplit()
+					if err != nil {
+						return report, err
+					}
+				}
+				curBytes = dbBytes + modBytes
+			}
+			phase = phaseAfterOrphanSweep
+		case "EVICT":
+			goto evictLoop
+		default:
+			return report, fmt.Errorf("store: unexpected budget action %q", action)
 		}
 	}
 
-	if walBusy {
-		report.DiskBytesAfter = curBytes
-		return report, nil
-	}
+evictLoop:
 
 	var pageSize int64
 	if err := s.writeDB.QueryRowContext(ctx, `PRAGMA page_size;`).Scan(&pageSize); err != nil {
@@ -317,8 +333,11 @@ func (s *Store) EnforceBudgetWithOptions(ctx context.Context, maxDiskBytes int64
 			break
 		}
 
-		targetFree := max(min(estimatedBytes, curBytes-modulesFreed-lastFreelist)-maxDiskBytes, 1)
-		freelistStop := curBytes - modulesFreed - maxDiskBytes
+		var targetFree, freelistStop int64
+		if berr := rattlepolicy.QueryOK(ctx, fmt.Sprintf("EB %d %d %d %d %d", curBytes, estimatedBytes, modulesFreed, lastFreelist, maxDiskBytes), &targetFree, &freelistStop); berr != nil {
+			loopErr = berr
+			break
+		}
 		batch, serr := s.evictCandidatesBatchTx(ctx, nowUnix, evictTxBatchLimit, fileStampEvictBatchLimit, targetFree, pageSize, freelistStop, skipModules)
 		if serr != nil {
 			loopErr = serr
@@ -357,9 +376,12 @@ func (s *Store) EnforceBudgetWithOptions(ctx context.Context, maxDiskBytes int64
 		}
 
 		lastFreelist = s.freelistBytes(ctx, pageSize)
-		if estimatedBytes <= maxDiskBytes ||
-			curBytes-modulesFreed-lastFreelist <= maxDiskBytes ||
-			pendingDeletes >= evictionFlushBatchLimit {
+		var flush bool
+		if flerr := rattlepolicy.QueryOK(ctx, fmt.Sprintf("EL %d %d %d %d %d %d", estimatedBytes, curBytes, modulesFreed, lastFreelist, maxDiskBytes, pendingDeletes), &flush); flerr != nil {
+			loopErr = flerr
+			break
+		}
+		if flush {
 			busy, ferr := flushAndMeasure()
 			if ferr != nil {
 				loopErr = ferr
@@ -420,41 +442,39 @@ func (s *Store) EnforceBudgetWithOptions(ctx context.Context, maxDiskBytes int64
 }
 
 func (s *Store) tryBudgetFastPath(ctx context.Context, maxDiskBytes, nowUnix int64) (estBytes int64, ok, recordWalk bool, err error) {
-	if s.exactWalkInterval <= 0 {
-		return 0, false, false, nil
+	ask := func(hasLast bool, lastWalk, dbBytes, sqlMod int64) (int64, bool, bool, error) {
+		var v int64
+		tag, qerr := rattlepolicy.Query(ctx, fmt.Sprintf("EF %d %d %s %d %d %d %d",
+			maxDiskBytes, int64(s.exactWalkInterval), rattlepolicy.BoolArg(hasLast), lastWalk, nowUnix, dbBytes, sqlMod), &v)
+		if qerr != nil {
+			return 0, false, false, qerr
+		}
+		return v, tag == "SKIP", tag == "WALK" && v != 0, nil
+	}
+	if _, _, rec, ferr := ask(false, 0, 0, 0); ferr != nil || !rec {
+		return 0, false, false, ferr
 	}
 	var lastWalk sql.NullInt64
-	err = s.writeDB.QueryRowContext(ctx,
-		`SELECT last_exact_walk_unix FROM eviction_counters WHERE id = 1`,
-	).Scan(&lastWalk)
-	if errors.Is(err, sql.ErrNoRows) {
+	if err = s.writeDB.QueryRowContext(ctx, `SELECT last_exact_walk_unix FROM eviction_counters WHERE id = 1`).Scan(&lastWalk); errors.Is(err, sql.ErrNoRows) {
 		return 0, false, true, nil
-	}
-	if err != nil {
+	} else if err != nil {
 		return 0, false, false, err
 	}
-	if !lastWalk.Valid || exactWalkDue(nowUnix, lastWalk.Int64, s.exactWalkInterval) {
-		return 0, false, true, nil
+	if _, skip, rec, ferr := ask(lastWalk.Valid, lastWalk.Int64, 0, 0); ferr != nil || !skip {
+		return 0, false, rec, ferr
 	}
-
 	dbBytes, err := s.dbDiskBytes()
 	if err != nil {
 		return 0, false, false, err
 	}
-	if dbBytes > maxDiskBytes {
-		return 0, false, false, nil
+	if _, skip, rec, ferr := ask(true, lastWalk.Int64, dbBytes, 0); ferr != nil || !skip {
+		return 0, false, rec, ferr
 	}
-
 	var sqlModBytes int64
-	if err := s.writeDB.QueryRowContext(ctx,
-		`SELECT COALESCE(SUM(alloc_bytes), 0) FROM modules`,
-	).Scan(&sqlModBytes); err != nil {
+	if err := s.writeDB.QueryRowContext(ctx, `SELECT COALESCE(SUM(alloc_bytes), 0) FROM modules`).Scan(&sqlModBytes); err != nil {
 		return 0, false, false, err
 	}
-	if sqlModBytes < 0 || sqlModBytes > maxDiskBytes-dbBytes {
-		return 0, false, false, nil
-	}
-	return dbBytes + sqlModBytes, true, false, nil
+	return ask(true, lastWalk.Int64, dbBytes, sqlModBytes)
 }
 
 func (s *Store) recordExactWalk(ctx context.Context, nowUnix int64, checkpoint bool) error {
@@ -678,17 +698,6 @@ func (s *Store) collectUnregisteredModuleOrphans(
 		*out = append(*out, orphanModuleCandidate{rel: rel, abs: abs})
 	}
 	return nil
-}
-
-func exactWalkDue(nowUnix, lastWalkUnix int64, interval time.Duration) bool {
-	if interval <= 0 || nowUnix < lastWalkUnix {
-		return true
-	}
-	threshold := int64(interval / time.Second)
-	if interval%time.Second != 0 {
-		threshold++
-	}
-	return nowUnix-lastWalkUnix >= threshold
 }
 
 func (s *Store) queryDataVersion(ctx context.Context) (int64, bool) {
@@ -954,7 +963,12 @@ func (s *Store) evictCandidatesBatchTx(ctx context.Context, nowUnix int64, limit
 			return evictedBatch{}, cerr
 		}
 
-		if hasStamp && cand.lastUsedUnix >= oldestStampUnix {
+		var evictStamps, isUnder24h bool
+		if cerr := rattlepolicy.QueryOK(ctx, fmt.Sprintf("EC %d %d %s %d", nowUnix, cand.lastUsedUnix, rattlepolicy.BoolArg(hasStamp), oldestStampUnix), &evictStamps, &isUnder24h); cerr != nil {
+			restoreStaged()
+			return evictedBatch{}, cerr
+		}
+		if evictStamps {
 			stampRemaining := stampLimit - batch.evictedStamps
 			if stampRemaining <= 0 {
 				break
@@ -987,18 +1001,15 @@ func (s *Store) evictCandidatesBatchTx(ctx context.Context, nowUnix int64, limit
 				restoreStaged()
 				return evictedBatch{}, rerr
 			}
-			if batch.estimatedFreed >= targetFreeBytes ||
-				(pageSize > 0 && freelistStopBytes > 0 && flBytes+batch.modulesFreed >= freelistStopBytes) {
+			var dummy int64
+			var stop bool
+			if serr := rattlepolicy.QueryOK(ctx, fmt.Sprintf("ES 0 %d %d %d %d %d %d", batch.estimatedFreed-1, targetFreeBytes, pageSize, freelistStopBytes, flBytes, batch.modulesFreed), &dummy, &stop); serr != nil {
+				restoreStaged()
+				return evictedBatch{}, serr
+			} else if stop {
 				break
 			}
 		}
-
-		age := nowUnix - cand.lastUsedUnix
-		if age < 0 {
-			// Clamp future last_used_unix caused by clock skew to 0 (recent).
-			age = 0
-		}
-		isUnder24h := age < under24hSeconds
 
 		var rawFreed int64
 		switch cand.kind {
@@ -1064,18 +1075,18 @@ func (s *Store) evictCandidatesBatchTx(ctx context.Context, nowUnix int64, limit
 		if isUnder24h {
 			batch.evictedUnder24h++
 		}
-		batch.estimatedFreed += max(rawFreed, 1)
-
-		if batch.estimatedFreed >= targetFreeBytes {
-			break
+		if pageSize > 0 && freelistStopBytes > 0 && batch.evictedCount%freelistCheckInterval == 0 {
+			flBytes = txFreelistBytes(ctx, tx, pageSize)
 		}
-		if pageSize > 0 && freelistStopBytes > 0 {
-			if batch.evictedCount%freelistCheckInterval == 0 {
-				flBytes = txFreelistBytes(ctx, tx, pageSize)
-			}
-			if flBytes+batch.modulesFreed >= freelistStopBytes {
-				break
-			}
+		var stepEst int64
+		var stop bool
+		if serr := rattlepolicy.QueryOK(ctx, fmt.Sprintf("ES %d %d %d %d %d %d %d", rawFreed, batch.estimatedFreed, targetFreeBytes, pageSize, freelistStopBytes, flBytes, batch.modulesFreed), &stepEst, &stop); serr != nil {
+			restoreStaged()
+			return evictedBatch{}, serr
+		}
+		batch.estimatedFreed += stepEst
+		if stop {
+			break
 		}
 	}
 

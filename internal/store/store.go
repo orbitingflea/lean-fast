@@ -48,7 +48,6 @@ const (
 	DefaultMaxFileStamps = 262_144
 
 	autoVacuumIncremental = 2
-	under24hSeconds       = int64(24 * time.Hour / time.Second)
 	defaultReadPoolSize   = 4
 )
 

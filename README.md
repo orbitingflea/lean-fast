@@ -13,7 +13,7 @@
 
 ## Getting started
 
-`lean-fast` requires Linux, macOS, or FreeBSD with Go 1.26+ and `elan`. Install the binary with `go install`.
+`lean-fast` requires Linux x86-64 (`linux/amd64`) with Go 1.26+ and `elan` (ticket and eviction policies execute inside the embedded Rattle-verified x86-64 Linux binary; unsupported platforms are rejected at build time rather than duplicating unverified policy rules). Install the binary with `go install`.
 
 ```bash
 go install github.com/orbitingflea/lean-fast/cmd/lean-fast@latest

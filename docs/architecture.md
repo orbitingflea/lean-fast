@@ -131,6 +131,20 @@ The module forms a clean acyclic dependency graph rooted at
   rejecting paths overlapping `ProjectDir` itself, `.lake`, `.git`, `CacheDir`,
   `SharedDepsDir`, auto-discovered donor roots, toolchain sysroots, dependency
   search paths, or non-root source directories).
+- `internal/rattlepolicy` -- Thin Linux/amd64 `memfd_create` bridge embedding
+  the Bazel-built verified Rattle policy executable (`verified/policy_cli`) and
+  its binary + source-tree SHA-256 manifests, bounding active and idle stateless
+  workers with context-aware cancellation (gated to `linux && amd64` at build
+  time rather than shipping broken binaries or duplicating unverified Go policy
+  logic on other targets).
+- `verified/` -- Formally verified Rattle crates under Bazel
+  (`verified/tickets`, `verified/eviction`, `verified/policy_cli`, targeting
+  `x86_64-linux`). AnTT specifications and proofs establish ticket admission
+  safety and progress (mutual exclusion, quota bounds, overflow-checked RAM
+  summation, and queue-head gating given precomputed head flags) and eviction
+  fast-path/phase/batch invariants; the `#![total]` Rattle parser crate handles
+  ticket filenames and strict `host.json`/env parsing with verified bounds and
+  termination alongside unit tests.
 - `internal/tickets` -- Cross-process advisory `flock` ticket queue and
   read-only `host.json` / env limit loader (`LoadHostConfig`, `LoadHostLimits`,
   `AcquireSession`, `AcquireJobSession`, `Session.TryUpgradeExclusive`,
@@ -138,7 +152,8 @@ The module forms a clean acyclic dependency graph rooted at
   `Session.AcquireConcurrencySlot`, `Session.TryAcquireConcurrencySlot`,
   `AcquireCheck`, `AcquireExec`, `AcquireJobExec`, `AcquireExecSlot`,
   `TryAcquireExecSlot`, `AcquireExclusive`, `TryAcquireExclusive`, `Inspect`).
-  Stale ticket files from crashed processes
+  Delegates all ticket parsing, quota, FIFO, admission, and limit-parsing rules
+  to `internal/rattlepolicy`; stale ticket files from crashed processes
   are automatically released by the kernel and reaped on the next check-in.
 - `internal/memgate` -- Optional Linux client for `memgated` (`Discover`,
   `InJob`, `Status`, `Claim`, `ClaimUnit`, `WrapUncappedScope`). Auto-discovers
@@ -154,7 +169,9 @@ The module forms a clean acyclic dependency graph rooted at
   (`modernc.org/sqlite`, WAL mode, `auto_vacuum = INCREMENTAL`). Stores
   `proofs`, `modules`, `worktrees`, `eviction_counters`, and `file_stamps`
   (including primary-key range scans via `LoadFileStampsByPrefix`).
-  Provides `EnforceBudget` global LRU eviction with 24-hour churn counters,
+  Provides `EnforceBudget` global LRU eviction with 24-hour churn counters
+  (delegating fast-path, phase, stamp-interleaving, and batch-stop policy
+  decisions to `internal/rattlepolicy`),
   `Clean` (`RemoveProofs`, `RemoveModules`, `RemoveDeadWorktrees`, `Compact`),
   and strictly read-only `OpenReadOnly` / `StatsOffline` / `DryRunCleanOffline`
   (coordinating idle `immutable=1` / read-only VFS reads with a shared directory
