@@ -2213,6 +2213,128 @@ func TestBaselineStoreExplicitFallbackPreservesAllObservations(t *testing.T) {
 			t.Fatalf("no-op planned-SourceHash explicit Update rewrote last_hashes.json (err=%v)", err)
 		}
 	})
+
+	t.Run("partial_update_removing_resolved_dep_invalidates_compact_ax_and_src", func(t *testing.T) {
+		wtDir := t.TempDir()
+		layout := &ProjectLayout{OverlayRoot: OverlayDir(wtDir)}
+		plan := &CheckPlan{
+			Layout: layout,
+			Levels: [][]PlannedModule{
+				{{Module: "Demo.A", AbsFile: "/ws/Demo/A.lean", HasAnalysis: true, Header: ParsedHeader{IsModule: true}}},
+				{{Module: "Demo.B", AbsFile: "/ws/Demo/B.lean", HasAnalysis: true, Header: ParsedHeader{IsModule: true}, LocalDeps: []string{"Demo.A"}}},
+				{{Module: "Demo.C", AbsFile: "/ws/Demo/C.lean", HasAnalysis: true, Header: ParsedHeader{IsModule: true}, LocalDeps: []string{"Demo.B"}, InspectsAxioms: true, PrintsProofs: true}},
+			},
+		}
+		resFull := map[string]ResolvedModuleArtifact{
+			"Demo.A": {Module: "Demo.A", IsModule: true, OleanExportHash: "pub-a1", PrivateExportHash: "priv-a1", AxiomDigest: "ax-a1", SourceHash: "src-a1"},
+			"Demo.B": {Module: "Demo.B", IsModule: true, OleanExportHash: "pub-b1", PrivateExportHash: "priv-b1", AxiomDigest: "ax-b1", SourceHash: "src-b1"},
+			"Demo.C": {Module: "Demo.C", IsModule: true, OleanExportHash: "pub-c1", PrivateExportHash: "priv-c1", AxiomDigest: "ax-c1", SourceHash: "src-c1"},
+		}
+		store := NewBaselineStore()
+		store.Update(layout, plan, map[string]bool{"Demo.A": true, "Demo.B": true, "Demo.C": true}, resFull)
+
+		resPartial := map[string]ResolvedModuleArtifact{
+			"Demo.B": resFull["Demo.B"],
+			"Demo.C": resFull["Demo.C"],
+		}
+		store.Update(layout, plan, map[string]bool{"Demo.C": true}, resPartial)
+		snap := NewBaselineStore().Load(layout)
+		if h, ok := snap.ObservedAxiomDigest("Demo.C", "Demo.A"); ok || h != "" {
+			t.Fatalf("ObservedAxiomDigest(Demo.C, Demo.A) = (%q, %v), want empty after removing Demo.A from resolved", h, ok)
+		}
+		if h, ok := snap.ObservedSourceHash("Demo.C", "Demo.A"); ok || h != "" {
+			t.Fatalf("ObservedSourceHash(Demo.C, Demo.A) = (%q, %v), want empty after removing Demo.A from resolved", h, ok)
+		}
+		if h, ok := snap.ObservedAxiomDigest("Demo.C", "Demo.B"); !ok || h != "ax-b1" {
+			t.Fatalf("ObservedAxiomDigest(Demo.C, Demo.B) = (%q, %v), want (ax-b1, true)", h, ok)
+		}
+		if h, ok := snap.ObservedSourceHash("Demo.C", "Demo.B"); !ok || h != "src-b1" {
+			t.Fatalf("ObservedSourceHash(Demo.C, Demo.B) = (%q, %v), want (src-b1, true)", h, ok)
+		}
+	})
+
+	t.Run("intermediate_transitive_only_dep_preserved_in_explicit_fallback", func(t *testing.T) {
+		wtDir := t.TempDir()
+		layout := &ProjectLayout{OverlayRoot: OverlayDir(wtDir)}
+		hashesPath := filepath.Join(wtDir, "last_hashes.json")
+		plan := &CheckPlan{
+			Layout: layout,
+			Levels: [][]PlannedModule{
+				{{Module: "Demo.B", AbsFile: "/ws/Demo/B.lean", HasAnalysis: true, TransitiveDeps: []string{"Demo.A"}}},
+				{{Module: "Demo.C", AbsFile: "/ws/Demo/C.lean", HasAnalysis: true, LocalDeps: []string{"Demo.B"}, InspectsAxioms: true, PrintsProofs: true}},
+			},
+		}
+		res := map[string]ResolvedModuleArtifact{
+			"Demo.A": {Module: "Demo.A", OleanExportHash: "pub-a1", PrivateExportHash: "priv-a1", AxiomDigest: "ax-a1", SourceHash: "src-a1"},
+			"Demo.B": {Module: "Demo.B", OleanExportHash: "pub-b1", PrivateExportHash: "priv-b1", AxiomDigest: "ax-b1", SourceHash: "src-b1"},
+			"Demo.C": {Module: "Demo.C", OleanExportHash: "pub-c1", PrivateExportHash: "priv-c1", AxiomDigest: "ax-c1", SourceHash: "src-c1"},
+		}
+		store := NewBaselineStore()
+		store.Update(layout, plan, map[string]bool{"Demo.C": true}, res)
+		snap := NewBaselineStore().Load(layout)
+		if h, isPriv, ok := snap.ObservedExportHash("Demo.C", "Demo.A"); !ok || !isPriv || h != "priv-a1" {
+			t.Fatalf("ObservedExportHash(Demo.C, Demo.A) = (%q, %v, %v), want (priv-a1, true, true)", h, isPriv, ok)
+		}
+		if h, ok := snap.ObservedAxiomDigest("Demo.C", "Demo.A"); !ok || h != "ax-a1" {
+			t.Fatalf("ObservedAxiomDigest(Demo.C, Demo.A) = (%q, %v), want (ax-a1, true)", h, ok)
+		}
+		if h, ok := snap.ObservedSourceHash("Demo.C", "Demo.A"); !ok || h != "src-a1" {
+			t.Fatalf("ObservedSourceHash(Demo.C, Demo.A) = (%q, %v), want (src-a1, true)", h, ok)
+		}
+
+		past := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+		if err := os.Chtimes(hashesPath, past, past); err != nil {
+			t.Fatal(err)
+		}
+		_ = store.Load(layout)
+		store.Update(layout, plan, map[string]bool{"Demo.C": true}, res)
+		if st, err := os.Stat(hashesPath); err != nil || !st.ModTime().Equal(past) {
+			t.Fatalf("no-op intermediate-TransitiveDeps Update rewrote last_hashes.json (err=%v)", err)
+		}
+	})
+
+	t.Run("partial_module_import_all_with_transitive_dep_and_empty_local_deps", func(t *testing.T) {
+		wtDir := t.TempDir()
+		layout := &ProjectLayout{OverlayRoot: OverlayDir(wtDir)}
+		hashesPath := filepath.Join(wtDir, "last_hashes.json")
+		partialPlan := &CheckPlan{
+			Layout: layout,
+			Levels: [][]PlannedModule{
+				{
+					{
+						Module:      "Demo.M",
+						AbsFile:     "/ws/Demo/M.lean",
+						HasAnalysis: true,
+						Header: ParsedHeader{
+							IsModule: true,
+							Imports:  []leanlex.ImportSpec{{Module: "Demo.B", ImportAll: true}},
+						},
+						TransitiveDeps: []string{"Demo.B"},
+					},
+				},
+			},
+		}
+		res := map[string]ResolvedModuleArtifact{
+			"Demo.B": {Module: "Demo.B", IsModule: true, OleanExportHash: "pub-b1", PrivateExportHash: "priv-b1"},
+			"Demo.M": {Module: "Demo.M", IsModule: true, OleanExportHash: "pub-m1", PrivateExportHash: "priv-m1"},
+		}
+		store := NewBaselineStore()
+		store.Update(layout, partialPlan, map[string]bool{"Demo.M": true}, res)
+		snap := NewBaselineStore().Load(layout)
+		if h, isPriv, ok := snap.ObservedExportHash("Demo.M", "Demo.B"); !ok || !isPriv || h != "priv-b1" {
+			t.Fatalf("ObservedExportHash(Demo.M, Demo.B) = (%q, %v, %v), want (priv-b1, true, true)", h, isPriv, ok)
+		}
+
+		past := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+		if err := os.Chtimes(hashesPath, past, past); err != nil {
+			t.Fatal(err)
+		}
+		_ = store.Load(layout)
+		store.Update(layout, partialPlan, map[string]bool{"Demo.M": true}, res)
+		if st, err := os.Stat(hashesPath); err != nil || !st.ModTime().Equal(past) {
+			t.Fatalf("no-op import-all TransitiveDeps-only partial Update rewrote last_hashes.json (err=%v)", err)
+		}
+	})
 }
 
 func TestBaselineStoreGCHashHistoryExcludesExplicitOverrides(t *testing.T) {
@@ -2397,6 +2519,110 @@ func TestBaselineStoreGCHashHistoryExcludesExplicitOverrides(t *testing.T) {
 		}
 		if h, isPriv, ok := snap.ObservedExportHash("C2", "B"); !ok || !isPriv || h != "ov-b2" {
 			t.Fatalf("C2->B = (%q, %v, %v), want (ov-b2, true, true)", h, isPriv, ok)
+		}
+	})
+
+	t.Run("disjoint_overridden_chains_and_cycle_same_gen", func(t *testing.T) {
+		const chainLen = 400
+		mods := make(map[string]baselineRecord, 2*chainLen+5)
+		ov1 := make(map[string]string, chainLen)
+		priv1 := make(map[string]bool, chainLen)
+		ov2 := make(map[string]string, chainLen)
+		priv2 := make(map[string]bool, chainLen)
+		for i := range chainLen {
+			aName := fmt.Sprintf("ChainA.%04d", i)
+			bName := fmt.Sprintf("ChainB.%04d", i)
+			var aDeps, bDeps []string
+			if i > 0 {
+				aDeps = []string{fmt.Sprintf("ChainA.%04d", i-1)}
+				bDeps = []string{fmt.Sprintf("ChainB.%04d", i-1)}
+			} else {
+				aDeps = []string{"SharedLeaf"}
+				bDeps = []string{"SharedLeaf"}
+			}
+			mods[aName] = baselineRecord{
+				OleanExportHash:   "pub2",
+				PrivateExportHash: "priv2",
+				CheckedGen:        2,
+				LocalDeps:         aDeps,
+				HashHistory:       []baselineHashSpan{{UntilGen: 2, OleanExportHash: "pub1", PrivateExportHash: "priv1"}},
+			}
+			mods[bName] = baselineRecord{
+				OleanExportHash:   "pub2",
+				PrivateExportHash: "priv2",
+				CheckedGen:        2,
+				LocalDeps:         bDeps,
+				HashHistory:       []baselineHashSpan{{UntilGen: 2, OleanExportHash: "pub1", PrivateExportHash: "priv1"}},
+			}
+			ov1[aName] = "ov-a"
+			priv1[aName] = true
+			ov2[bName] = "ov-b"
+			priv2[bName] = true
+		}
+		ov1["SharedLeaf"] = "ov-shared"
+		priv1["SharedLeaf"] = true
+		mods["SharedLeaf"] = baselineRecord{
+			OleanExportHash:   "pub-s2",
+			PrivateExportHash: "priv-s2",
+			CheckedGen:        2,
+			HashHistory:       []baselineHashSpan{{UntilGen: 2, OleanExportHash: "pub-s1", PrivateExportHash: "priv-s1"}},
+		}
+		mods["CycX"] = baselineRecord{
+			OleanExportHash:   "pub-x2",
+			PrivateExportHash: "priv-x2",
+			CheckedGen:        2,
+			LocalDeps:         []string{"CycY"},
+			HashHistory:       []baselineHashSpan{{UntilGen: 2, OleanExportHash: "pub-x1", PrivateExportHash: "priv-x1"}},
+		}
+		mods["CycY"] = baselineRecord{
+			OleanExportHash:   "pub-y2",
+			PrivateExportHash: "priv-y2",
+			CheckedGen:        2,
+			LocalDeps:         []string{"CycX"},
+			HashHistory:       []baselineHashSpan{{UntilGen: 2, OleanExportHash: "pub-y1", PrivateExportHash: "priv-y1"}},
+		}
+		mods["Consumer1"] = baselineRecord{
+			OleanExportHash:      "c1",
+			CheckedGen:           1,
+			AllDepsPrivate:       true,
+			LocalDeps:            []string{fmt.Sprintf("ChainA.%04d", chainLen-1), "CycX"},
+			UpstreamExportHashes: ov1,
+			PrivateExportDeps:    priv1,
+		}
+		ov2["CycY"] = "ov-cycy"
+		priv2["CycY"] = true
+		mods["Consumer2"] = baselineRecord{
+			OleanExportHash:      "c2",
+			CheckedGen:           1,
+			AllDepsPrivate:       true,
+			LocalDeps:            []string{fmt.Sprintf("ChainB.%04d", chainLen-1), "CycX"},
+			UpstreamExportHashes: ov2,
+			PrivateExportDeps:    priv2,
+		}
+		f := &baselineFile{Version: baselineSchemaVersion, Gen: 2, Modules: mods}
+		gcBaselineFile(f)
+		for i := range chainLen {
+			aName := fmt.Sprintf("ChainA.%04d", i)
+			bName := fmt.Sprintf("ChainB.%04d", i)
+			if len(f.Modules[aName].HashHistory) != 0 {
+				t.Fatalf("expected %s HashHistory pruned, got %+v", aName, f.Modules[aName].HashHistory)
+			}
+			if len(f.Modules[bName].HashHistory) != 0 {
+				t.Fatalf("expected %s HashHistory pruned, got %+v", bName, f.Modules[bName].HashHistory)
+			}
+		}
+		if len(f.Modules["SharedLeaf"].HashHistory) != 1 {
+			t.Fatalf("expected SharedLeaf HashHistory retained for unoverridden Consumer2, got %+v", f.Modules["SharedLeaf"].HashHistory)
+		}
+		if len(f.Modules["CycY"].HashHistory) != 1 {
+			t.Fatalf("expected CycY HashHistory retained for unoverridden Consumer1 through cycle, got %+v", f.Modules["CycY"].HashHistory)
+		}
+		snap := newBaselineSnapshot(f)
+		if h, isPriv, ok := snap.ObservedExportHash("Consumer2", "SharedLeaf"); !ok || !isPriv || h != "priv-s1" {
+			t.Fatalf("Consumer2->SharedLeaf = (%q, %v, %v), want (priv-s1, true, true)", h, isPriv, ok)
+		}
+		if h, isPriv, ok := snap.ObservedExportHash("Consumer1", "CycY"); !ok || !isPriv || h != "priv-y1" {
+			t.Fatalf("Consumer1->CycY = (%q, %v, %v), want (priv-y1, true, true)", h, isPriv, ok)
 		}
 	})
 
