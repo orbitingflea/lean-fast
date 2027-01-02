@@ -319,7 +319,7 @@ def runCheck
         let addedAll := collectAllAddedLocalDecls preEnv cstate.env
         addedTop? := some (filterPrincipalDecls addedAll)
         let mut targetNames := addedAll.map (·.name) ++ raw.syncInfoConsts
-        if !isStandardDeclCmd cmdStx sc && !isScopeStructureCmd cmdStx then
+        if !isDeclCmd cmdStx && !isScopeStructureCmd cmdStx then
           targetNames := targetNames ++ (computeIdentResolutionHashAndSurfaceConsts cstate.env sc cmdStx).2
         let mut hb := HashBuf.putStr HashBuf.empty "LFMUTAUTOv3"
         hb := HashBuf.putRaw32 hb fileAutoDigest

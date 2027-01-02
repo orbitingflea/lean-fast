@@ -424,20 +424,21 @@ private def declModsAttrsSafe (mods : Syntax) (sc : Scope) : Bool :=
   else
     false
 
-partial def isStandardDeclCmd (stx : Syntax) (sc : Scope) : Bool :=
+partial def isDeclCmd (stx : Syntax) (safeAttrsIn? : Option Scope := none) : Bool :=
   if stx.isOfKind ``Parser.Command.declaration && stx.getNumArgs == 2 then
     let mods := stx[0]
     let decl := stx[1]
     mods.isOfKind ``Parser.Command.declModifiers &&
       isStandardDeclKind decl.getKind &&
-      !hasNestedAttributes decl &&
-      declModsAttrsSafe mods sc
+      match safeAttrsIn? with
+      | none => true
+      | some sc => !hasNestedAttributes decl && declModsAttrsSafe mods sc
   else if stx.isOfKind ``Parser.Command.mutual && stx.getNumArgs >= 3 then
     let elems := stx[1].getArgs
-    !elems.isEmpty && elems.all (fun e => isStandardDeclCmd e sc)
+    !elems.isEmpty && elems.all (fun e => isDeclCmd e safeAttrsIn?)
   else if stx.isOfKind ``Parser.Command.in && stx.getNumArgs == 3 then
     isPureInPrefixCmd stx[0].getKind &&
-      isStandardDeclCmd stx[2] { sc with opts := applySetOptionStx sc.opts stx[0] }
+      isDeclCmd stx[2] (safeAttrsIn?.map fun sc => { sc with opts := applySetOptionStx sc.opts stx[0] })
   else
     false
 
@@ -449,7 +450,7 @@ def isScopeStructureCmd (stx : Syntax) : Bool :=
   k == ``Parser.Command.open
 
 private def cmdMayMutateExistingModifiers (stx : Syntax) (sc : Scope) : Bool :=
-  if isStandardDeclCmd stx sc then
+  if isDeclCmd stx (some sc) then
     false
   else if stx.isOfKind ``Parser.Command.attribute && stx.getNumArgs >= 3 && sc.attrs.isEmpty then
     !stx[2].getArgs.all (isSafeAttrItem false)
