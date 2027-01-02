@@ -579,10 +579,10 @@ def tryReplayCachedTheorem
         sigsMatch := false
         break
     if sigsMatch && postGen != preGen + rec.addedDecls.size then
-      let hasUnexpected := stAfter.env.constAddedGens.foldl (init := false) fun bad n g =>
-        if bad || g <= preGen || seenExp.contains n then
-          bad
-        else if (envAfterPriv.getModuleIdxFor? n).isSome || Lean.isReservedName envAfterPriv n || isTheoremSubDecl seenExp n then
+      let fresh := diffAddedConstGens preState.env stAfter.env
+      let hasUnexpected := fresh.any fun (n, _) =>
+        if seenExp.contains n || (envAfterPriv.getModuleIdxFor? n).isSome ||
+           Lean.isReservedName envAfterPriv n || isTheoremSubDecl seenExp n then
           false
         else
           (envAfterPriv.findAsync? n (skipRealize := true)).isSome

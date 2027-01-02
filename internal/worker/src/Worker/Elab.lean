@@ -58,12 +58,13 @@ def RequestCancelState.trigger (cs : RequestCancelState) : BaseIO Unit := do
       t.cancelRec
 
 structure RawCmdRun where
-  elabDeps  : Task (Except IO.Error ElabDeps)
-  syncMsgs  : Array Message
-  syncErr   : Bool
-  cancelId  : Nat
-  snapTasks : Array (SnapshotTask SnapshotTree)
-  cqTasks   : Array (Task (Array Linter.CodeQualityLogEntry))
+  elabDeps       : Task (Except IO.Error ElabDeps)
+  syncInfoConsts : Array Name := #[]
+  syncMsgs       : Array Message
+  syncErr        : Bool
+  cancelId       : Nat
+  snapTasks      : Array (SnapshotTask SnapshotTree)
+  cqTasks        : Array (Task (Array Linter.CodeQualityLogEntry))
 
 -- Match stock `lean` (`internal.cmdlineSnapshots := true` in `Lean.Language.Lean`): pass
 -- `snap? := none` so Lean does not retain LSP incremental `TacticParsedSnapshot` trees across
@@ -105,7 +106,8 @@ def elabOneCmdAsync
     (ictx : Parser.InputContext) (cmdState : Command.State)
     (beginPos : String.Pos.Raw) (stx : Syntax) (cancelSt : RequestCancelState)
     (moduleLinterPriorCmds? : Option (Array Syntax) := none)
-    (collectDeps := false) :
+    (collectDeps := false)
+    (collectSyncConsts := false) :
     IO (Command.State × RawCmdRun) := do
   let (st, isoOut) ← runCmdInIsolatedStreams ictx cmdState beginPos cancelSt do
     Command.elabCommandTopLevel stx
@@ -120,11 +122,17 @@ def elabOneCmdAsync
       pos := ictx.fileMap.toPosition beginPos
       data := isoOut
     }
+  let syncInfoConsts :=
+    if collectSyncConsts then
+      collectSyncInfoConsts st.infoState.trees
+    else
+      #[]
   let elabDeps ← if collectDeps && !syncLog.hasErrors then
       IO.mapTask collectElabDeps st.infoState.substituteLazy
     else pure (Task.pure (.ok {}))
   return (resetCmdTransientState st, {
     elabDeps
+    syncInfoConsts
     syncMsgs := syncLog.toArray
     syncErr := syncLog.hasErrors
     cancelId
