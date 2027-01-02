@@ -191,6 +191,57 @@ func BenchmarkEnforceBudget(b *testing.B) {
 					}
 				}
 			})
+
+			b.Run("just_exceeded_with_prepare", func(b *testing.B) {
+				extraPayload := makeBlob(101, 64*1024)
+				checkNow := warmupNow.Add(5 * time.Minute)
+				prepOpts := BudgetOptions{
+					PrepareModuleEviction: func(context.Context) bool { return true },
+				}
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					b.StopTimer()
+					key := fmt.Sprintf("extra-prep-%08d", i)
+					rel := fmt.Sprintf("00/%s", key)
+					dir := filepath.Join(s.ModulesDir(), "00", key)
+					if err := os.MkdirAll(dir, 0o700); err != nil {
+						b.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(dir, "module.olean"), extraPayload, 0o600); err != nil {
+						b.Fatal(err)
+					}
+					extraAlloc, err := ComputeAllocBytes(dir)
+					if err != nil {
+						b.Fatal(err)
+					}
+					oldTS := baseUnix - int64(i) - 10
+					if _, err := s.writeDB.ExecContext(ctx, `
+						INSERT INTO modules (key, rel_dir, alloc_bytes, last_used_unix, created_unix)
+						VALUES (?, ?, ?, ?, ?)
+					`, key, rel, extraAlloc, oldTS, oldTS); err != nil {
+						b.Fatal(err)
+					}
+					if _, err := s.walCheckpointTruncate(ctx); err != nil {
+						b.Fatal(err)
+					}
+					curDB, err := s.dbDiskBytes()
+					if err != nil {
+						b.Fatal(err)
+					}
+					budget := curDB + baseModBytes + extraAlloc/2
+					b.StartTimer()
+
+					rep, err := s.EnforceBudgetWithOptions(ctx, budget, checkNow, prepOpts)
+
+					b.StopTimer()
+					if err != nil {
+						b.Fatal(err)
+					}
+					if rep.EvictedModules != 1 || rep.DiskBytesAfter > budget {
+						b.Fatalf("just_exceeded_with_prepare unexpected report: %+v (budget=%d)", rep, budget)
+					}
+				}
+			})
 		})
 	}
 }

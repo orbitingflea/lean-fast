@@ -1459,3 +1459,180 @@ func TestEnforceBudgetPrepareModuleEvictionRetriesWALAfterUpgrade(t *testing.T) 
 		t.Fatalf("p-keep lost after WAL unpin: ok=%v err=%v", ok, err)
 	}
 }
+
+func TestEnforceBudgetInodeTrackerHardlinksAndMultiRound(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock(1_700_000_000)
+	s, err := Open(t.TempDir(), WithNow(clk.Now), WithOrphanTempGrace(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	regMod := func(key string, populate func(dir string) error) ModuleEntry {
+		t.Helper()
+		rel := "00/" + key
+		dir := filepath.Join(s.ModulesDir(), "00", key)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := populate(dir); err != nil {
+			t.Fatal(err)
+		}
+		alloc, err := ComputeAllocBytes(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.RegisterModule(ctx, key, rel, alloc); err != nil {
+			t.Fatal(err)
+		}
+		rec, ok, err := s.GetModule(ctx, key)
+		if err != nil || !ok {
+			t.Fatalf("GetModule(%s): ok=%v err=%v", key, ok, err)
+		}
+		return rec
+	}
+
+	m1Rec := regMod("m1", func(dir string) error {
+		return os.WriteFile(filepath.Join(dir, "shared.olean"), makeBlob(1, 128*1024), 0o600)
+	})
+	clk.Advance(time.Second)
+	regMod("m2", func(dir string) error {
+		return os.Link(filepath.Join(s.ModulesDir(), filepath.FromSlash(m1Rec.RelDir), "shared.olean"), filepath.Join(dir, "shared.olean"))
+	})
+	clk.Advance(time.Second)
+	regMod("m3", func(dir string) error {
+		p := filepath.Join(dir, "a.olean")
+		if err := os.WriteFile(p, makeBlob(2, 128*1024), 0o600); err != nil {
+			return err
+		}
+		return os.Link(p, filepath.Join(dir, "b.olean"))
+	})
+	clk.Advance(time.Second)
+	extPath := filepath.Join(t.TempDir(), "ext.olean")
+	regMod("m4", func(dir string) error {
+		p := filepath.Join(dir, "ext.olean")
+		if err := os.WriteFile(p, makeBlob(3, 128*1024), 0o600); err != nil {
+			return err
+		}
+		return os.Link(p, extPath)
+	})
+	clk.Advance(time.Second)
+	m5Rec := regMod("m5", func(dir string) error {
+		return os.WriteFile(filepath.Join(dir, "keep.olean"), makeBlob(4, 128*1024), 0o600)
+	})
+
+	if _, err := s.walCheckpointTruncate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	dbBytes, err := s.dbDiskBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := dbBytes + m5Rec.AllocBytes + 16*1024
+
+	rep, err := s.EnforceBudgetWithOptions(ctx, budget, clk.Now(), BudgetOptions{
+		PrepareModuleEviction: func(context.Context) bool { return true },
+	})
+	if err != nil {
+		t.Fatalf("EnforceBudgetWithOptions: %v", err)
+	}
+	exactAfter, err := s.liveDiskBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.DiskBytesAfter != exactAfter {
+		t.Fatalf("DiskBytesAfter = %d, want exact liveDiskBytes %d", rep.DiskBytesAfter, exactAfter)
+	}
+	if rep.EvictedModules != 4 {
+		t.Fatalf("EvictedModules = %d, want 4 (m1+m2 shared link, m3 intra-bundle dup link, m4 ext link)", rep.EvictedModules)
+	}
+	if ok, err := s.HasModule(ctx, "m5"); err != nil || !ok {
+		t.Fatalf("m5 should survive: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestEnforceBudgetInodeTrackerDeepOrphanAndFallback(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock(1_700_000_000)
+	s, err := Open(t.TempDir(), WithNow(clk.Now), WithOrphanTempGrace(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	deepRegDir := filepath.Join(s.ModulesDir(), "a", "b", "c", "reg")
+	if err := os.MkdirAll(deepRegDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deepRegDir, "m.olean"), makeBlob(5, 64*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	regAlloc, err := ComputeAllocBytes(deepRegDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.writeDB.ExecContext(ctx, `
+		INSERT INTO modules (key, rel_dir, alloc_bytes, last_used_unix, created_unix)
+		VALUES ('deep-reg', 'a/b/c/reg', ?, ?, ?)
+	`, regAlloc, clk.Now().Unix(), clk.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+
+	deepOrphan := filepath.Join(s.ModulesDir(), "a", "b", "c", "orphan")
+	if err := os.MkdirAll(deepOrphan, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deepOrphan, "junk.olean"), makeBlob(6, 128*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	shardOrphan := filepath.Join(s.ModulesDir(), "00", "stray")
+	if err := os.MkdirAll(shardOrphan, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(shardOrphan, "junk.olean"), makeBlob(7, 128*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.walCheckpointTruncate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	dbBytes, err := s.dbDiskBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := dbBytes + regAlloc + 16*1024
+
+	rep, err := s.EnforceBudget(ctx, budget, clk.Now())
+	if err != nil {
+		t.Fatalf("EnforceBudget: %v", err)
+	}
+	exactAfter, err := s.liveDiskBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.DiskBytesAfter != exactAfter {
+		t.Fatalf("DiskBytesAfter = %d, want exact %d", rep.DiskBytesAfter, exactAfter)
+	}
+	if rep.EvictedModules != 0 {
+		t.Fatalf("EvictedModules = %d, want 0 after sweeping both shallow and deep orphans", rep.EvictedModules)
+	}
+	if _, statErr := os.Stat(deepOrphan); !os.IsNotExist(statErr) {
+		t.Fatalf("deep orphan still exists: %v", statErr)
+	}
+	if _, statErr := os.Stat(shardOrphan); !os.IsNotExist(statErr) {
+		t.Fatalf("shard orphan still exists: %v", statErr)
+	}
+
+	tracker := &modInodeTracker{
+		dbInodes:  map[inodeKey]struct{}{},
+		modInodes: map[inodeKey]modInodeEntry{{dev: 1, ino: 10}: {alloc: 4096, links: 1}},
+		modBytes:  4096,
+		valid:     true,
+	}
+	if tracker.removeInodes([]inodeKey{{dev: 1, ino: 999}}) {
+		t.Fatal("expected unknown inode removal to invalidate tracker")
+	}
+	if tracker.valid {
+		t.Fatal("expected tracker.valid == false after unknown inode")
+	}
+}

@@ -5,11 +5,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/orbitingflea/lean-fast/internal/fsutil"
 )
 
 // EvictionReport describes the outcome of an EnforceBudget pass.
@@ -128,7 +131,15 @@ func (s *Store) EnforceBudgetWithOptions(ctx context.Context, maxDiskBytes int64
 		return report, nil
 	}
 
-	dbBytes, modBytes, err := s.measureLiveDiskSplit()
+	wantTracker := !opts.SkipModules && opts.PrepareModuleEviction == nil
+	var (
+		baseDataVersion int64
+		dataVerOK       bool
+	)
+	if wantTracker {
+		baseDataVersion, dataVerOK = s.queryDataVersion(ctx)
+	}
+	dbBytes, modBytes, tracker, err := s.measureLiveDiskSplitTracked(wantTracker)
 	if err != nil {
 		return report, err
 	}
@@ -180,7 +191,12 @@ func (s *Store) EnforceBudgetWithOptions(ctx context.Context, maxDiskBytes int64
 			}
 			report.VacuumPagesReclaimed += reclaimed
 		}
-		dbBytes, modBytes, err = s.measureLiveDiskSplit()
+		if !skipModules {
+			baseDataVersion, dataVerOK = s.queryDataVersion(ctx)
+		} else {
+			dataVerOK = false
+		}
+		dbBytes, modBytes, tracker, err = s.measureLiveDiskSplitTracked(!skipModules)
 		if err != nil {
 			return report, err
 		}
@@ -191,14 +207,29 @@ func (s *Store) EnforceBudgetWithOptions(ctx context.Context, maxDiskBytes int64
 	}
 
 	if !skipModules {
-		sweptOrphans, serr := s.sweepUnregisteredModulesLocked(ctx, now)
+		dirTreeOK := tracker != nil && tracker.valid && dataVerOK && s.dataVersionMatches(ctx, baseDataVersion)
+		if !dirTreeOK && tracker != nil {
+			tracker.valid = false
+		}
+		sweptOrphans, serr := s.sweepUnregisteredModulesLocked(ctx, now, tracker, dirTreeOK)
 		if serr != nil {
 			return report, serr
 		}
 		if sweptOrphans {
-			dbBytes, modBytes, err = s.measureLiveDiskSplit()
-			if err != nil {
-				return report, err
+			if tracker != nil && tracker.valid && dataVerOK && s.dataVersionMatches(ctx, baseDataVersion) {
+				dbBytes, err = s.dbDiskBytes()
+				if err != nil {
+					return report, err
+				}
+				modBytes = tracker.modBytes
+			} else {
+				if tracker != nil {
+					tracker.valid = false
+				}
+				dbBytes, modBytes, err = s.measureLiveDiskSplit()
+				if err != nil {
+					return report, err
+				}
 			}
 			curBytes = dbBytes + modBytes
 			if curBytes <= maxDiskBytes {
@@ -241,14 +272,28 @@ func (s *Store) EnforceBudgetWithOptions(ctx context.Context, maxDiskBytes int64
 		modulesFreed = 0
 		lastFreelist = 0
 		if modulesDirty {
-			nextDB, nextMod, merr := s.measureLiveDiskSplit()
-			if merr != nil {
-				measureFailed = true
-				return false, merr
+			if tracker != nil && tracker.valid && dataVerOK && s.dataVersionMatches(ctx, baseDataVersion) {
+				nextDB, merr := s.dbDiskBytes()
+				if merr != nil {
+					measureFailed = true
+					return false, merr
+				}
+				dbBytes = nextDB
+				modBytes = tracker.modBytes
+				modulesDirty = false
+			} else {
+				if tracker != nil {
+					tracker.valid = false
+				}
+				nextDB, nextMod, merr := s.measureLiveDiskSplit()
+				if merr != nil {
+					measureFailed = true
+					return false, merr
+				}
+				dbBytes = nextDB
+				modBytes = nextMod
+				modulesDirty = false
 			}
-			dbBytes = nextDB
-			modBytes = nextMod
-			modulesDirty = false
 		} else {
 			nextDB, merr := s.dbDiskBytes()
 			if merr != nil {
@@ -289,8 +334,16 @@ func (s *Store) EnforceBudgetWithOptions(ctx context.Context, maxDiskBytes int64
 		for _, st := range batch.staged {
 			modulesDirty = true
 			if rerr := os.RemoveAll(st.trashPath); rerr != nil {
+				if tracker != nil {
+					tracker.valid = false
+				}
 				loopErr = rerr
 				break
+			}
+			if tracker != nil && tracker.valid {
+				if !st.inodesValid || !tracker.removeInodes(st.inodes) {
+					tracker.valid = false
+				}
 			}
 			pruneEmptyParents(filepath.Dir(st.target), s.modulesDir)
 			modulesFreed += st.freedBytes
@@ -338,7 +391,13 @@ func (s *Store) EnforceBudgetWithOptions(ctx context.Context, maxDiskBytes int64
 
 	if !measureFailed {
 		if modulesDirty {
-			if after, aerr := s.liveDiskBytes(); aerr == nil {
+			if tracker != nil && tracker.valid && dataVerOK && s.dataVersionMatches(context.Background(), baseDataVersion) {
+				if afterDB, aerr := s.dbDiskBytes(); aerr == nil {
+					report.DiskBytesAfter = afterDB + tracker.modBytes
+				} else if loopErr == nil {
+					loopErr = aerr
+				}
+			} else if after, aerr := s.liveDiskBytes(); aerr == nil {
 				report.DiskBytesAfter = after
 			} else if loopErr == nil {
 				loopErr = aerr
@@ -414,7 +473,7 @@ type orphanModuleCandidate struct {
 	abs string
 }
 
-func (s *Store) sweepUnregisteredModulesLocked(ctx context.Context, now time.Time) (bool, error) {
+func (s *Store) sweepUnregisteredModulesLocked(ctx context.Context, now time.Time, tracker *modInodeTracker, useCachedTree bool) (bool, error) {
 	rows, err := s.readDB.QueryContext(ctx, `SELECT rel_dir FROM modules`)
 	if err != nil {
 		return false, err
@@ -446,8 +505,12 @@ func (s *Store) sweepUnregisteredModulesLocked(ctx context.Context, now time.Tim
 		return false, err
 	}
 
+	var dirChildren map[string][]modDirChild
+	if useCachedTree && tracker != nil && tracker.valid && tracker.dirChildren != nil {
+		dirChildren = tracker.dirChildren
+	}
 	var candidates []orphanModuleCandidate
-	if err := s.collectUnregisteredModuleOrphans(ctx, s.modulesDir, "", 0, registered, ancestors, now, &candidates); err != nil {
+	if err := s.collectUnregisteredModuleOrphans(ctx, s.modulesDir, "", 0, registered, ancestors, dirChildren, now, &candidates); err != nil {
 		return false, err
 	}
 	if len(candidates) == 0 {
@@ -510,8 +573,27 @@ func (s *Store) sweepUnregisteredModulesLocked(ctx context.Context, now time.Tim
 	_ = tx.Rollback()
 
 	for _, st := range staged {
+		var (
+			keys        []inodeKey
+			inodesValid bool
+		)
+		if tracker != nil && tracker.valid {
+			var kerr error
+			keys, inodesValid, kerr = collectRegularInodeKeys(st.trash)
+			if kerr != nil {
+				inodesValid = false
+			}
+		}
 		if rerr := os.RemoveAll(st.trash); rerr != nil {
+			if tracker != nil {
+				tracker.valid = false
+			}
 			return len(staged) > 0, rerr
+		}
+		if tracker != nil && tracker.valid {
+			if !inodesValid || !tracker.removeInodes(keys) {
+				tracker.valid = false
+			}
 		}
 		pruneEmptyParents(filepath.Dir(st.orig), s.modulesDir)
 	}
@@ -523,25 +605,39 @@ func (s *Store) collectUnregisteredModuleOrphans(
 	dir, relPrefix string,
 	depth int,
 	registered, ancestors map[string]struct{},
+	dirChildren map[string][]modDirChild,
 	now time.Time,
 	out *[]orphanModuleCandidate,
 ) error {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
+	var children []modDirChild
+	if cached, ok := dirChildren[relPrefix]; ok {
+		children = cached
+	} else {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
 		}
-		return err
+		children = make([]modDirChild, len(entries))
+		for i, de := range entries {
+			children[i] = modDirChild{
+				name:      de.Name(),
+				isDir:     de.IsDir(),
+				isSymlink: de.Type()&os.ModeSymlink != 0,
+			}
+		}
 	}
-	for _, de := range entries {
+	for _, de := range children {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		name := de.Name()
+		name := de.name
 		if depth == 0 && isOrphanTempName(name) {
 			continue
 		}
-		if de.Type()&os.ModeSymlink != 0 {
+		if de.isSymlink {
 			continue
 		}
 		rel := name
@@ -553,15 +649,15 @@ func (s *Store) collectUnregisteredModuleOrphans(
 			continue
 		}
 		if _, ok := ancestors[rel]; ok {
-			if de.IsDir() {
-				if err := s.collectUnregisteredModuleOrphans(ctx, abs, rel, depth+1, registered, ancestors, now, out); err != nil {
+			if de.isDir {
+				if err := s.collectUnregisteredModuleOrphans(ctx, abs, rel, depth+1, registered, ancestors, dirChildren, now, out); err != nil {
 					return err
 				}
 			}
 			continue
 		}
-		if depth == 0 && de.IsDir() && isHexShardDir(name) {
-			if err := s.collectUnregisteredModuleOrphans(ctx, abs, rel, depth+1, registered, ancestors, now, out); err != nil {
+		if depth == 0 && de.isDir && isHexShardDir(name) {
+			if err := s.collectUnregisteredModuleOrphans(ctx, abs, rel, depth+1, registered, ancestors, dirChildren, now, out); err != nil {
 				return err
 			}
 			continue
@@ -591,17 +687,141 @@ func exactWalkDue(nowUnix, lastWalkUnix int64, interval time.Duration) bool {
 	return nowUnix-lastWalkUnix >= threshold
 }
 
+func (s *Store) queryDataVersion(ctx context.Context) (int64, bool) {
+	var ver int64
+	if err := s.writeDB.QueryRowContext(ctx, `PRAGMA data_version;`).Scan(&ver); err != nil {
+		return 0, false
+	}
+	return ver, true
+}
+
+func (s *Store) dataVersionMatches(ctx context.Context, expected int64) bool {
+	ver, ok := s.queryDataVersion(ctx)
+	return ok && ver == expected
+}
+
 func (s *Store) measureLiveDiskSplit() (dbBytes, modBytes int64, err error) {
-	seen := make(map[inodeKey]struct{}, 8)
-	dbBytes, err = computeAllocBytesInto(seen, s.dbPath, s.dbPath+"-wal", s.dbPath+"-shm")
-	if err != nil {
-		return 0, 0, err
+	dbBytes, modBytes, _, err = s.measureLiveDiskSplitTracked(false)
+	return dbBytes, modBytes, err
+}
+
+func (s *Store) measureLiveDiskSplitTracked(track bool) (dbBytes, modBytes int64, tracker *modInodeTracker, err error) {
+	if !track {
+		seen := make(map[inodeKey]struct{}, 8)
+		dbBytes, err = computeAllocBytesInto(seen, s.dbPath, s.dbPath+"-wal", s.dbPath+"-shm")
+		if err != nil {
+			return 0, 0, nil, err
+		}
+		modBytes, err = computeAllocBytesInto(seen, s.modulesDir)
+		if err != nil {
+			return 0, 0, nil, err
+		}
+		return dbBytes, modBytes, nil, nil
 	}
-	modBytes, err = computeAllocBytesInto(seen, s.modulesDir)
-	if err != nil {
-		return 0, 0, err
+
+	tracker = &modInodeTracker{
+		dbInodes:  make(map[inodeKey]struct{}, 4),
+		modInodes: make(map[inodeKey]modInodeEntry, 64),
+		valid:     true,
 	}
-	return dbBytes, modBytes, nil
+	for _, p := range []string{s.dbPath, s.dbPath + "-wal", s.dbPath + "-shm"} {
+		fi, lerr := os.Lstat(p)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				continue
+			}
+			return 0, 0, nil, lerr
+		}
+		if fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			continue
+		}
+		meta := fsutil.StatInode(fi)
+		if !meta.Valid {
+			tracker.valid = false
+			dbBytes += meta.AllocBytes
+			continue
+		}
+		key := inodeKey{dev: meta.Dev, ino: meta.Ino}
+		if _, dup := tracker.dbInodes[key]; !dup {
+			tracker.dbInodes[key] = struct{}{}
+			dbBytes += meta.AllocBytes
+		}
+	}
+
+	cleanModsDir := filepath.Clean(s.modulesDir)
+	prefix := cleanModsDir + string(filepath.Separator)
+	err = filepath.WalkDir(cleanModsDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if errors.Is(walkErr, os.ErrNotExist) {
+				return nil
+			}
+			return walkErr
+		}
+		if path == cleanModsDir {
+			if d.IsDir() && tracker.dirChildren == nil {
+				tracker.dirChildren = make(map[string][]modDirChild, 257)
+				tracker.dirChildren[""] = nil
+			}
+			return nil
+		}
+		if strings.HasPrefix(path, prefix) {
+			rel := path[len(prefix):]
+			slash := strings.IndexByte(rel, filepath.Separator)
+			if slash < 0 {
+				isDir := d.IsDir()
+				isSym := d.Type()&os.ModeSymlink != 0
+				tracker.dirChildren[""] = append(tracker.dirChildren[""], modDirChild{
+					name:      rel,
+					isDir:     isDir,
+					isSymlink: isSym,
+				})
+				if isDir && !isSym {
+					if _, exists := tracker.dirChildren[rel]; !exists {
+						tracker.dirChildren[rel] = nil
+					}
+				}
+			} else if strings.IndexByte(rel[slash+1:], filepath.Separator) < 0 {
+				parent := rel[:slash]
+				tracker.dirChildren[parent] = append(tracker.dirChildren[parent], modDirChild{
+					name:      rel[slash+1:],
+					isDir:     d.IsDir(),
+					isSymlink: d.Type()&os.ModeSymlink != 0,
+				})
+			}
+		}
+		if d.IsDir() || d.Type()&os.ModeSymlink != 0 || !d.Type().IsRegular() {
+			return nil
+		}
+		fi, infoErr := d.Info()
+		if infoErr != nil {
+			if errors.Is(infoErr, os.ErrNotExist) {
+				return nil
+			}
+			return infoErr
+		}
+		meta := fsutil.StatInode(fi)
+		if !meta.Valid {
+			tracker.valid = false
+			modBytes += meta.AllocBytes
+			return nil
+		}
+		key := inodeKey{dev: meta.Dev, ino: meta.Ino}
+		if entry, exists := tracker.modInodes[key]; exists {
+			entry.links++
+			tracker.modInodes[key] = entry
+			return nil
+		}
+		tracker.modInodes[key] = modInodeEntry{alloc: meta.AllocBytes, links: 1}
+		if _, inDB := tracker.dbInodes[key]; !inDB {
+			modBytes += meta.AllocBytes
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	tracker.modBytes = modBytes
+	return dbBytes, modBytes, tracker, nil
 }
 
 func (s *Store) dbDiskBytes() (int64, error) {
@@ -618,9 +838,11 @@ type evictedStep struct {
 }
 
 type stagedModule struct {
-	target     string
-	trashPath  string
-	freedBytes int64
+	target      string
+	trashPath   string
+	freedBytes  int64
+	inodes      []inodeKey
+	inodesValid bool
 }
 
 type evictedBatch struct {
@@ -826,7 +1048,7 @@ func (s *Store) evictCandidatesBatchTx(ctx context.Context, nowUnix int64, limit
 				// external hardlinks so estimatedFreed stays a tight upper
 				// bound and triggers exact liveDiskBytes verification without
 				// over-evicting.
-				allocBytes, merr := computeAllocBytesInto(batchSeen, target)
+				allocBytes, inodes, inodesValid, merr := computeAllocAndInodesInto(batchSeen, target)
 				if merr != nil {
 					restoreStaged()
 					return evictedBatch{}, merr
@@ -840,9 +1062,11 @@ func (s *Store) evictCandidatesBatchTx(ctx context.Context, nowUnix int64, limit
 					rawFreed = allocBytes
 					batch.modulesFreed += allocBytes
 					batch.staged = append(batch.staged, stagedModule{
-						target:     target,
-						trashPath:  tp,
-						freedBytes: allocBytes,
+						target:      target,
+						trashPath:   tp,
+						freedBytes:  allocBytes,
+						inodes:      inodes,
+						inodesValid: inodesValid,
 					})
 				}
 			}

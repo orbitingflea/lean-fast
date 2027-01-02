@@ -16,6 +16,120 @@ type inodeKey struct {
 	ino uint64
 }
 
+type modInodeEntry struct {
+	alloc int64
+	links uint32
+}
+
+type modDirChild struct {
+	name      string
+	isDir     bool
+	isSymlink bool
+}
+
+type modInodeTracker struct {
+	dbInodes    map[inodeKey]struct{}
+	modInodes   map[inodeKey]modInodeEntry
+	dirChildren map[string][]modDirChild
+	modBytes    int64
+	valid       bool
+}
+
+func (t *modInodeTracker) removeInodes(keys []inodeKey) bool {
+	if t == nil || !t.valid {
+		return false
+	}
+	for _, k := range keys {
+		entry, ok := t.modInodes[k]
+		if !ok || entry.links == 0 {
+			t.valid = false
+			return false
+		}
+		if entry.links == 1 {
+			delete(t.modInodes, k)
+			if _, inDB := t.dbInodes[k]; !inDB {
+				t.modBytes -= entry.alloc
+			}
+		} else {
+			entry.links--
+			t.modInodes[k] = entry
+		}
+	}
+	return true
+}
+
+func computeAllocAndInodesInto(seen map[inodeKey]struct{}, target string) (alloc int64, keys []inodeKey, allValid bool, err error) {
+	allValid = true
+	err = filepath.WalkDir(target, func(_ string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if errors.Is(walkErr, os.ErrNotExist) {
+				return nil
+			}
+			return walkErr
+		}
+		if d.IsDir() || d.Type()&os.ModeSymlink != 0 || !d.Type().IsRegular() {
+			return nil
+		}
+		fi, infoErr := d.Info()
+		if infoErr != nil {
+			if errors.Is(infoErr, os.ErrNotExist) {
+				return nil
+			}
+			return infoErr
+		}
+		meta := fsutil.StatInode(fi)
+		if !meta.Valid {
+			allValid = false
+			alloc += meta.AllocBytes
+			return nil
+		}
+		key := inodeKey{dev: meta.Dev, ino: meta.Ino}
+		keys = append(keys, key)
+		if _, dup := seen[key]; !dup {
+			seen[key] = struct{}{}
+			alloc += meta.AllocBytes
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, nil, false, err
+	}
+	return alloc, keys, allValid, nil
+}
+
+func collectRegularInodeKeys(root string) (keys []inodeKey, allValid bool, err error) {
+	allValid = true
+	err = filepath.WalkDir(root, func(_ string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if errors.Is(walkErr, os.ErrNotExist) {
+				return nil
+			}
+			return walkErr
+		}
+		if d.IsDir() || d.Type()&os.ModeSymlink != 0 || !d.Type().IsRegular() {
+			return nil
+		}
+		fi, infoErr := d.Info()
+		if infoErr != nil {
+			if errors.Is(infoErr, os.ErrNotExist) {
+				return nil
+			}
+			return infoErr
+		}
+		meta := fsutil.StatInode(fi)
+		if !meta.Valid {
+			allValid = false
+			return nil
+		}
+		keys = append(keys, inodeKey{dev: meta.Dev, ino: meta.Ino})
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return keys, allValid, nil
+}
+
 // ComputeAllocBytes returns the allocated disk size in bytes for paths using
 // Unix st_blocks*512 (falling back to FileInfo.Size on non-Unix platforms).
 // Regular files sharing the same (dev, ino) are counted once across all paths
