@@ -102,6 +102,31 @@ func TestFormalLeanlexAmbientTaint(t *testing.T) {
 			}
 		}
 	}
+	for _, tc := range []struct {
+		src                     string
+		eval, amb, ax, prtProof bool
+	}{
+		{"#eval 1\n", true, false, false, false},
+		{"#eval! 1\n", true, false, false, false},
+		{"#eval!IO.monoMsNow\n", true, true, false, false},
+		{"#evalIO.monoMsNow\n", true, true, false, false},
+		{"#eval_x\n", true, false, false, false},
+		{"#guard true\n", true, false, false, false},
+		{"#guard_msgs in #check 1\n", false, false, false, false},
+		{"#print Foo\n", false, false, true, true},
+		{"#print axioms Foo\n", false, false, true, false},
+		{"#print sig Foo\n", false, false, false, false},
+		{"#print sig «Foo»\n", false, false, false, false},
+		{"#print sig\ndef x := 1\n", false, false, true, true},
+		{"#print axioms\nderiving instance Repr for Nat\n", false, false, true, true},
+	} {
+		got := AnalyzeSource([]byte(tc.src))
+		if got.HasEvalOrRunCmd != tc.eval || got.HasUnkeyedAmbientIO() != tc.amb || got.InspectsAxioms != tc.ax || got.PrintsProofs != tc.prtProof {
+			t.Fatalf("I12 hash-cmd src=%q: got eval=%v amb=%v ax=%v prt=%v, want %v/%v/%v/%v",
+				tc.src, got.HasEvalOrRunCmd, got.HasUnkeyedAmbientIO(), got.InspectsAxioms, got.PrintsProofs,
+				tc.eval, tc.amb, tc.ax, tc.prtProof)
+		}
+	}
 }
 
 func TestFormalLeanlexInitLattice(t *testing.T) {

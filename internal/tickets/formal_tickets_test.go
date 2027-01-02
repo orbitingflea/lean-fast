@@ -181,22 +181,28 @@ func TestFormalTicketsAdmissionAndQuotas(t *testing.T) {
 		maxR                                        abstract.MiB
 		exec, sess, extraSess, w, sw, ew, swapAfter bool
 		checks                                      []abstract.MiB
+		execRam                                     []abstract.MiB
+		execSlot                                    int
 	}{
-		{"empty_unbounded", 0, 0, false, false, false, false, false, false, false, nil},
-		{"empty_bounded", 2, 4, false, false, false, false, false, false, false, nil},
-		{"sess_only", 2, 4, false, true, false, false, false, false, false, nil},
-		{"two_sessions", 2, 4, false, true, true, false, false, false, false, nil},
-		{"execwait_only", 2, 4, false, false, false, false, false, true, false, nil},
-		{"exec_only", 2, 4, true, false, false, false, false, false, false, nil},
-		{"exec_execwait_wait", 2, 4, true, false, false, true, false, true, false, nil},
-		{"sess_execwait", 2, 4, false, true, false, false, false, true, false, nil},
-		{"sess_1check", 2, 4, false, true, false, false, false, false, false, []abstract.MiB{2}},
-		{"sess_1check_execwait", 2, 4, false, true, false, false, false, true, false, []abstract.MiB{2}},
-		{"sess_partialram_wait", 2, 4, false, true, false, true, false, false, false, []abstract.MiB{2}},
-		{"sess_partialram_slotwait", 2, 4, false, true, false, false, true, false, false, []abstract.MiB{2}},
-		{"sess_fullconc", 2, 4, false, true, false, false, false, false, false, []abstract.MiB{1, 1}},
-		{"sess_wait_and_execwait", 2, 4, false, true, false, true, false, true, true, []abstract.MiB{4}},
-		{"standalone_execwait", 1, 4, false, false, false, false, false, true, false, []abstract.MiB{2}},
+		{"empty_unbounded", 0, 0, false, false, false, false, false, false, false, nil, nil, 0},
+		{"empty_bounded", 2, 4, false, false, false, false, false, false, false, nil, nil, 0},
+		{"sess_only", 2, 4, false, true, false, false, false, false, false, nil, nil, 0},
+		{"two_sessions", 2, 4, false, true, true, false, false, false, false, nil, nil, 0},
+		{"execwait_only", 2, 4, false, false, false, false, false, true, false, nil, nil, 0},
+		{"exec_only", 2, 4, true, false, false, false, false, false, false, nil, nil, 0},
+		{"exec_execwait_wait", 2, 4, true, false, false, true, false, true, false, nil, nil, 0},
+		{"sess_execwait", 2, 4, false, true, false, false, false, true, false, nil, nil, 0},
+		{"sess_1check", 2, 4, false, true, false, false, false, false, false, []abstract.MiB{2}, nil, 0},
+		{"sess_1check_execwait", 2, 4, false, true, false, false, false, true, false, []abstract.MiB{2}, nil, 0},
+		{"sess_partialram_wait", 2, 4, false, true, false, true, false, false, false, []abstract.MiB{2}, nil, 0},
+		{"sess_partialram_slotwait", 2, 4, false, true, false, false, true, false, false, []abstract.MiB{2}, nil, 0},
+		{"sess_fullconc", 2, 4, false, true, false, false, false, false, false, []abstract.MiB{1, 1}, nil, 0},
+		{"sess_wait_and_execwait", 2, 4, false, true, false, true, false, true, true, []abstract.MiB{4}, nil, 0},
+		{"standalone_execwait", 1, 4, false, false, false, false, false, true, false, []abstract.MiB{2}, nil, 0},
+		{"execram_only", 2, 4, false, false, false, false, false, false, false, nil, []abstract.MiB{2}, 0},
+		{"execram_sess", 2, 4, false, true, false, false, false, false, false, nil, []abstract.MiB{2}, 0},
+		{"execram_fullram", 2, 4, false, false, false, false, false, false, false, nil, []abstract.MiB{4}, 0},
+		{"execslot_only", 2, 4, false, false, false, false, false, false, false, nil, nil, 1},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -205,11 +211,15 @@ func TestFormalTicketsAdmissionAndQuotas(t *testing.T) {
 			var execL *Lease
 			var sess, sess2 *Session
 			var held []*Lease
+			var heldExecs []*Lease
 			var stops []func()
 			var res abstract.MiB
 			defer func() {
 				for _, s := range stops {
 					s()
+				}
+				for _, l := range heldExecs {
+					_ = l.Release()
 				}
 				for _, l := range held {
 					_ = l.Release()
@@ -249,6 +259,16 @@ func TestFormalTicketsAdmissionAndQuotas(t *testing.T) {
 				must(f)
 				held, res = append(held, l), res+m
 			}
+			for _, m := range c.execRam {
+				l, _, f := AcquireExec(ctx, dir, m, 0)
+				must(f)
+				heldExecs, res = append(heldExecs, l), res+m
+			}
+			for range c.execSlot {
+				l, _, f := AcquireExecSlot(ctx, dir, 0)
+				must(f)
+				heldExecs = append(heldExecs, l)
+			}
 			for _, w := range []struct {
 				on         bool
 				pref, kind string
@@ -257,7 +277,7 @@ func TestFormalTicketsAdmissionAndQuotas(t *testing.T) {
 				if !w.on {
 					continue
 				}
-				if w.kind == "exec" && !c.exec && !c.sess && len(held) == 0 {
+				if w.kind == "exec" && !c.exec && !c.sess && len(held) == 0 && len(heldExecs) == 0 {
 					stops = append(stops, holdTicket(t, dir, "exec-wait", 0))
 					continue
 				}
@@ -269,8 +289,8 @@ func TestFormalTicketsAdmissionAndQuotas(t *testing.T) {
 				must(f)
 				held, res = []*Lease{l}, 2
 			}
-			if snap, err := Inspect(dir); err != nil || snap.ActiveChecks != len(held) || snap.ReservedRamMiB != res || snap.ExclusiveActive != c.exec {
-				t.Fatalf("I2 Inspect=%+v (err=%v), want checks=%d ram=%d exec=%v", snap, err, len(held), res, c.exec)
+			if snap, err := Inspect(dir); err != nil || snap.ActiveChecks != len(held) || snap.ActiveExecs != len(heldExecs) || snap.ReservedRamMiB != res || snap.ExclusiveActive != c.exec {
+				t.Fatalf("I2 Inspect=%+v (err=%v), want checks=%d execs=%d ram=%d exec=%v", snap, err, len(held), len(heldExecs), res, c.exec)
 			}
 			for _, sp := range []struct {
 				kind string
@@ -285,7 +305,7 @@ func TestFormalTicketsAdmissionAndQuotas(t *testing.T) {
 				}
 			}
 			lEx, fEx := TryAcquireExclusive(ctx, dir)
-			assertLease(t, "I1 TryAcquireExclusive", lEx, fEx, !c.exec && !c.sess && len(held) == 0 && !c.ew, abstract.ErrQueueTimedOut, true, 0)
+			assertLease(t, "I1 TryAcquireExclusive", lEx, fEx, !c.exec && !c.sess && len(held) == 0 && len(heldExecs) == 0 && !c.ew, abstract.ErrQueueTimedOut, true, 0)
 			_ = lEx.Release()
 
 			for _, inSess := range []bool{false, true} {
@@ -351,7 +371,7 @@ func TestFormalTicketsAdmissionAndQuotas(t *testing.T) {
 						ok := !c.exec && !blocked && (c.maxR == 0 || res+cl <= c.maxR)
 						assertLease(t, tag, l, f, ok, abstract.ErrQueueTimedOut, true, cl)
 						if l != nil {
-							if s2, err := Inspect(dir); err != nil || s2.ActiveChecks != len(held) || s2.ActiveExecs != 1 || s2.ReservedRamMiB != res+cl {
+							if s2, err := Inspect(dir); err != nil || s2.ActiveChecks != len(held) || s2.ActiveExecs != len(heldExecs)+1 || s2.ReservedRamMiB != res+cl {
 								_ = l.Release()
 								t.Fatalf("I2 post-exec-grant Inspect=%+v err=%v", s2, err)
 							}
@@ -363,7 +383,7 @@ func TestFormalTicketsAdmissionAndQuotas(t *testing.T) {
 			lexSlot, fexSlot := TryAcquireExecSlot(ctx, dir)
 			assertLease(t, "I1-I2 TryAcquireExecSlot", lexSlot, fexSlot, !c.exec && !c.ew, abstract.ErrQueueTimedOut, true, 0)
 			if lexSlot != nil {
-				if s2, err := Inspect(dir); err != nil || s2.ActiveExecs != 1 || s2.ReservedRamMiB != res {
+				if s2, err := Inspect(dir); err != nil || s2.ActiveExecs != len(heldExecs)+1 || s2.ReservedRamMiB != res {
 					_ = lexSlot.Release()
 					t.Fatalf("I2 post-exec-slot Inspect=%+v err=%v", s2, err)
 				}
@@ -375,7 +395,7 @@ func TestFormalTicketsAdmissionAndQuotas(t *testing.T) {
 				assertLease(t, "I2 TryAcquireConcurrencySlot", ls, fs, !c.exec && !(c.sw || (!c.ew && c.w)) && (c.maxC == 0 || len(held) < c.maxC), abstract.ErrQueueTimedOut, true, 0)
 				_ = ls.Release()
 
-				wantUpgrade := !c.exec && !c.extraSess && len(held) == 0 && !c.ew
+				wantUpgrade := !c.exec && !c.extraSess && len(held) == 0 && len(heldExecs) == 0 && !c.ew
 				lu, fu := sess.TryUpgradeExclusive(ctx)
 				assertLease(t, "I1 TryUpgradeExclusive", lu, fu, wantUpgrade, abstract.ErrQueueTimedOut, true, 0)
 				if wantUpgrade {
@@ -469,6 +489,28 @@ func TestFormalTicketsFIFOOrdering(t *testing.T) {
 	_ = sess.Release()
 	if a, b := <-exCh, <-exCh; a != "e1" || b != "e2" {
 		t.Fatalf("I3 exclusive FIFO = [%s %s], want [e1 e2]", a, b)
+	}
+
+	dir = t.TempDir()
+	setLimits(t, dir, 4, 4)
+	h1, _, f1 = AcquireCheck(ctx, dir, 2, 0)
+	h2, _, f2 = AcquireCheck(ctx, dir, 2, 0)
+	if f1 != nil || f2 != nil {
+		t.Fatalf("setup: %+v %+v", f1, f2)
+	}
+	execOrder := make(chan string, 2)
+	enq(dir, "wait-", "exec-ram", 1, nil, 4, execOrder, "exec-4", nil)
+	enq(dir, "wait-", "check", 2, nil, 1, execOrder, "check-1", nil)
+	_ = h1.Release()
+	select {
+	case got := <-execOrder:
+		_ = h2.Release()
+		t.Fatalf("I3 exec-ram FIFO violated: %q jumped ahead of exec-4", got)
+	case <-time.After(80 * time.Millisecond):
+	}
+	_ = h2.Release()
+	if a, b := <-execOrder, <-execOrder; a != "exec-4" || b != "check-1" {
+		t.Fatalf("I3 exec-ram FIFO = [%s %s], want [exec-4 check-1]", a, b)
 	}
 }
 
