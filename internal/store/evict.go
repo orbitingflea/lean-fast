@@ -206,8 +206,12 @@ func (s *Store) EnforceBudgetWithOptions(ctx context.Context, maxDiskBytes int64
 		}
 	}
 
+	trackerFresh := func(qctx context.Context) bool {
+		return tracker != nil && tracker.valid && dataVerOK && s.dataVersionMatches(qctx, baseDataVersion)
+	}
+
 	if !skipModules {
-		dirTreeOK := tracker != nil && tracker.valid && dataVerOK && s.dataVersionMatches(ctx, baseDataVersion)
+		dirTreeOK := trackerFresh(ctx)
 		if !dirTreeOK && tracker != nil {
 			tracker.valid = false
 		}
@@ -216,7 +220,7 @@ func (s *Store) EnforceBudgetWithOptions(ctx context.Context, maxDiskBytes int64
 			return report, serr
 		}
 		if sweptOrphans {
-			if tracker != nil && tracker.valid && dataVerOK && s.dataVersionMatches(ctx, baseDataVersion) {
+			if trackerFresh(ctx) {
 				dbBytes, err = s.dbDiskBytes()
 				if err != nil {
 					return report, err
@@ -272,7 +276,7 @@ func (s *Store) EnforceBudgetWithOptions(ctx context.Context, maxDiskBytes int64
 		modulesFreed = 0
 		lastFreelist = 0
 		if modulesDirty {
-			if tracker != nil && tracker.valid && dataVerOK && s.dataVersionMatches(ctx, baseDataVersion) {
+			if trackerFresh(ctx) {
 				nextDB, merr := s.dbDiskBytes()
 				if merr != nil {
 					measureFailed = true
@@ -391,7 +395,7 @@ func (s *Store) EnforceBudgetWithOptions(ctx context.Context, maxDiskBytes int64
 
 	if !measureFailed {
 		if modulesDirty {
-			if tracker != nil && tracker.valid && dataVerOK && s.dataVersionMatches(context.Background(), baseDataVersion) {
+			if trackerFresh(context.Background()) {
 				if afterDB, aerr := s.dbDiskBytes(); aerr == nil {
 					report.DiskBytesAfter = afterDB + tracker.modBytes
 				} else if loopErr == nil {
@@ -828,15 +832,6 @@ func (s *Store) dbDiskBytes() (int64, error) {
 	return ComputeAllocBytes(s.dbPath, s.dbPath+"-wal", s.dbPath+"-shm")
 }
 
-type evictedStep struct {
-	kind       string
-	target     string
-	trashPath  string
-	staged     bool
-	freedBytes int64
-	under24h   bool
-}
-
 type stagedModule struct {
 	target      string
 	trashPath   string
@@ -853,29 +848,7 @@ type evictedBatch struct {
 	evictedUnder24h int
 	estimatedFreed  int64
 	modulesFreed    int64
-	firstKind       string
-	firstRawFreed   int64
 	staged          []stagedModule
-}
-
-// evictOldestCandidateTx selects and evicts the single globally oldest LRU
-// module or proof candidate inside an IMMEDIATE transaction.
-func (s *Store) evictOldestCandidateTx(ctx context.Context, nowUnix int64) (evictedStep, bool, error) {
-	batch, err := s.evictCandidatesBatchTx(ctx, nowUnix, 1, 0, 1, 0, 0, false)
-	if err != nil || batch.evictedCount == 0 {
-		return evictedStep{}, false, err
-	}
-	step := evictedStep{
-		kind:       batch.firstKind,
-		freedBytes: batch.firstRawFreed,
-		under24h:   batch.evictedUnder24h > 0,
-	}
-	if len(batch.staged) > 0 {
-		step.target = batch.staged[0].target
-		step.trashPath = batch.staged[0].trashPath
-		step.staged = true
-	}
-	return step, true, nil
 }
 
 func (s *Store) evictCandidatesBatchTx(ctx context.Context, nowUnix int64, limit, stampLimit int, targetFreeBytes, pageSize, freelistStopBytes int64, skipModules bool) (evictedBatch, error) {
@@ -1087,10 +1060,6 @@ func (s *Store) evictCandidatesBatchTx(ctx context.Context, nowUnix int64, limit
 			return evictedBatch{}, fmt.Errorf("store: unexpected candidate kind %q", cand.kind)
 		}
 
-		if batch.evictedCount == 0 {
-			batch.firstKind = cand.kind
-			batch.firstRawFreed = rawFreed
-		}
 		batch.evictedCount++
 		if isUnder24h {
 			batch.evictedUnder24h++
@@ -1139,27 +1108,25 @@ func txFreelistBytes(ctx context.Context, tx *sql.Tx, pageSize int64) int64 {
 	return freelist * pageSize
 }
 
-const oldestCandidateQuery = `
+const oldestCandidatesQuery = `
 SELECT kind, key, rel_dir, byte_size, last_used_unix, created_unix FROM (
 	SELECT * FROM (
 		SELECT 'module' AS kind, key, rel_dir, alloc_bytes AS byte_size, last_used_unix, created_unix
 		FROM modules
 		ORDER BY last_used_unix ASC, created_unix ASC, key ASC
-		LIMIT 1
+		LIMIT ?1
 	)
 	UNION ALL
 	SELECT * FROM (
 		SELECT 'proof' AS kind, key, '' AS rel_dir, size_bytes AS byte_size, last_used_unix, created_unix
 		FROM proofs
 		ORDER BY last_used_unix ASC, created_unix ASC, key ASC
-		LIMIT 1
+		LIMIT ?1
 	)
 )
 ORDER BY last_used_unix ASC, created_unix ASC, key ASC, kind ASC
-LIMIT 1
+LIMIT ?1
 `
-
-var oldestCandidatesQuery = strings.ReplaceAll(oldestCandidateQuery, "LIMIT 1", "LIMIT ?1")
 
 const oldestProofCandidatesQuery = `
 SELECT 'proof' AS kind, key, '' AS rel_dir, size_bytes AS byte_size, last_used_unix, created_unix

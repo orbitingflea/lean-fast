@@ -85,9 +85,11 @@ func computeAllocAndInodesInto(seen map[inodeKey]struct{}, target string) (alloc
 		}
 		key := inodeKey{dev: meta.Dev, ino: meta.Ino}
 		keys = append(keys, key)
-		if _, dup := seen[key]; !dup {
-			seen[key] = struct{}{}
-			alloc += meta.AllocBytes
+		if seen != nil {
+			if _, dup := seen[key]; !dup {
+				seen[key] = struct{}{}
+				alloc += meta.AllocBytes
+			}
 		}
 		return nil
 	})
@@ -97,37 +99,9 @@ func computeAllocAndInodesInto(seen map[inodeKey]struct{}, target string) (alloc
 	return alloc, keys, allValid, nil
 }
 
-func collectRegularInodeKeys(root string) (keys []inodeKey, allValid bool, err error) {
-	allValid = true
-	err = filepath.WalkDir(root, func(_ string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			if errors.Is(walkErr, os.ErrNotExist) {
-				return nil
-			}
-			return walkErr
-		}
-		if d.IsDir() || d.Type()&os.ModeSymlink != 0 || !d.Type().IsRegular() {
-			return nil
-		}
-		fi, infoErr := d.Info()
-		if infoErr != nil {
-			if errors.Is(infoErr, os.ErrNotExist) {
-				return nil
-			}
-			return infoErr
-		}
-		meta := fsutil.StatInode(fi)
-		if !meta.Valid {
-			allValid = false
-			return nil
-		}
-		keys = append(keys, inodeKey{dev: meta.Dev, ino: meta.Ino})
-		return nil
-	})
-	if err != nil {
-		return nil, false, err
-	}
-	return keys, allValid, nil
+func collectRegularInodeKeys(root string) ([]inodeKey, bool, error) {
+	_, keys, allValid, err := computeAllocAndInodesInto(nil, root)
+	return keys, allValid, err
 }
 
 // ComputeAllocBytes returns the allocated disk size in bytes for paths using

@@ -1631,7 +1631,7 @@ func TestOldestCandidateUsesLRUIndexes(t *testing.T) {
 	}
 	defer func() { _ = s.Close() }()
 
-	rows, err := s.readDB.Query("EXPLAIN QUERY PLAN " + oldestCandidateQuery)
+	rows, err := s.readDB.Query("EXPLAIN QUERY PLAN "+oldestCandidatesQuery, 1)
 	if err != nil {
 		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
 	}
