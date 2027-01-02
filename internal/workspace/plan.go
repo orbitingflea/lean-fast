@@ -95,6 +95,24 @@ type PlannedModule struct {
 	PreResolved            *ResolvedModuleArtifact      `json:"pre_resolved,omitempty"`
 	PreResolvedCASKey      string                       `json:"pre_resolved_cas_key,omitempty"`
 	preResolvedProof       *preResolvedCASProof
+	plannedPreResolved     *preResolvedArtHashes
+}
+
+type preResolvedArtHashes struct {
+	oleanExportHash   string
+	privateExportHash string
+	axiomDigest       string
+}
+
+// PlannedPreResolvedHashes returns the immutable artifact export/axiom hashes
+// captured by PlanCheck when pre-resolving pm, or ok=false if pm was not
+// pre-resolved by PlanCheck.
+func (pm *PlannedModule) PlannedPreResolvedHashes() (oleanExportHash, privateExportHash, axiomDigest string, ok bool) {
+	if pm == nil || pm.plannedPreResolved == nil {
+		return "", "", "", false
+	}
+	h := pm.plannedPreResolved
+	return h.oleanExportHash, h.privateExportHash, h.axiomDigest, true
 }
 
 type preResolvedCASProof struct {
@@ -103,9 +121,6 @@ type preResolvedCASProof struct {
 	pkgName     string
 	module      string
 	preResolved *ResolvedModuleArtifact
-	preExport   string
-	prePrivate  string
-	preAxiom    string
 	tcDigest    Hash256
 	sourceHash  Hash256
 	optsHash    Hash256
@@ -192,14 +207,16 @@ func (pm *PlannedModule) PreResolvedCASKeyTrusted(cacheRoot, pkgName string, tcD
 		return false
 	}
 	p := pm.preResolvedProof
-	return pm.PreResolvedCASKey == p.casKey &&
+	h := pm.plannedPreResolved
+	return h != nil &&
+		pm.PreResolvedCASKey == p.casKey &&
 		filepath.Clean(cacheRoot) == p.cacheRoot &&
 		pkgName == p.pkgName &&
 		pm.Module == p.module &&
 		pm.PreResolved == p.preResolved &&
-		pm.PreResolved.OleanExportHash == p.preExport &&
-		pm.PreResolved.PrivateExportHash == p.prePrivate &&
-		pm.PreResolved.AxiomDigest == p.preAxiom &&
+		pm.PreResolved.OleanExportHash == h.oleanExportHash &&
+		pm.PreResolved.PrivateExportHash == h.privateExportHash &&
+		pm.PreResolved.AxiomDigest == h.axiomDigest &&
 		tcDigest == p.tcDigest &&
 		pm.SourceHash == p.sourceHash &&
 		pm.OptsHash == p.optsHash &&
@@ -539,15 +556,17 @@ func classifyCachedOrDonor(
 			pm.InitialPlan = PlanSkipOverlay
 			pm.PreResolved = &art
 			pm.PreResolvedCASKey = matchedKey
+			pm.plannedPreResolved = &preResolvedArtHashes{
+				oleanExportHash:   art.OleanExportHash,
+				privateExportHash: art.PrivateExportHash,
+				axiomDigest:       art.AxiomDigest,
+			}
 			pm.preResolvedProof = &preResolvedCASProof{
 				casKey:      matchedKey,
 				cacheRoot:   filepath.Clean(layout.CacheRoot),
 				pkgName:     layout.PackageName,
 				module:      pm.Module,
 				preResolved: pm.PreResolved,
-				preExport:   art.OleanExportHash,
-				prePrivate:  art.PrivateExportHash,
-				preAxiom:    art.AxiomDigest,
 				tcDigest:    layout.Toolchain.Digest,
 				sourceHash:  pm.SourceHash,
 				optsHash:    pm.OptsHash,
@@ -656,6 +675,11 @@ func classifyCachedOrDonor(
 		Diagnostics:             traceInfo.Diags,
 	}
 	pm.PreResolved = &art
+	pm.plannedPreResolved = &preResolvedArtHashes{
+		oleanExportHash:   art.OleanExportHash,
+		privateExportHash: art.PrivateExportHash,
+		axiomDigest:       art.AxiomDigest,
+	}
 	resolved[pm.Module] = art
 	donorMTime[pm.Module] = maxPartMTime
 }

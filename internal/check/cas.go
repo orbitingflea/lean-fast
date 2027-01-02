@@ -388,10 +388,19 @@ func newPreResolvedTracker(plan *workspace.CheckPlan, totalMods int) *preResolve
 	for _, lvl := range plan.Levels {
 		for i := range lvl {
 			dep := &lvl[i]
-			if dep.InitialPlan != workspace.PlanElaborate && dep.PreResolved != nil {
-				if t.preByMod == nil {
-					t.preByMod = make(map[string]preResolvedArtHashes, totalMods)
+			if dep.InitialPlan == workspace.PlanElaborate || dep.PreResolved == nil {
+				continue
+			}
+			if t.preByMod == nil {
+				t.preByMod = make(map[string]preResolvedArtHashes, totalMods)
+			}
+			if exp, priv, ax, ok := dep.PlannedPreResolvedHashes(); ok {
+				t.preByMod[dep.Module] = preResolvedArtHashes{
+					oleanExportHash:   exp,
+					privateExportHash: priv,
+					axiomDigest:       ax,
 				}
+			} else {
 				t.preByMod[dep.Module] = preResolvedArtHashes{
 					oleanExportHash:   dep.PreResolved.OleanExportHash,
 					privateExportHash: dep.PreResolved.PrivateExportHash,

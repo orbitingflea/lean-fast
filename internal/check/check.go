@@ -1396,6 +1396,11 @@ func (m *moduleJob) preResolvedCASArtifact() (workspace.ResolvedModuleArtifact, 
 		return workspace.ResolvedModuleArtifact{}, "", false
 	}
 	art := *pm.PreResolved
+	if exp, priv, ax, ok := pm.PlannedPreResolvedHashes(); ok {
+		if art.OleanExportHash != exp || art.PrivateExportHash != priv || art.AxiomDigest != ax {
+			return workspace.ResolvedModuleArtifact{}, "", false
+		}
+	}
 	if m.needUnstubbed && (!art.Unstubbed || art.HasStubbedTheorems) {
 		return workspace.ResolvedModuleArtifact{}, "", false
 	}

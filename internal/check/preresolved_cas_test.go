@@ -1005,6 +1005,32 @@ func TestPreResolvedCASKeyTrustedRejectsPostPlanMutations(t *testing.T) {
 		}
 	})
 
+	t.Run("tracker_rejects_post_plan_preresolved_mutation_before_execute", func(t *testing.T) {
+		var pmA, pmB *workspace.PlannedModule
+		for li := range warmPlan.Levels {
+			for mi := range warmPlan.Levels[li] {
+				switch warmPlan.Levels[li][mi].Module {
+				case longModA:
+					pmA = &warmPlan.Levels[li][mi]
+				case longModB:
+					pmB = &warmPlan.Levels[li][mi]
+				}
+			}
+		}
+		if pmA == nil || pmB == nil || pmA.PreResolved == nil {
+			t.Fatalf("expected warm plan modules %s and %s with PreResolved", longModA, longModB)
+		}
+		origExport := pmA.PreResolved.OleanExportHash
+		pmA.PreResolved.OleanExportHash = "tampered-between-plan-and-execute"
+		defer func() { pmA.PreResolved.OleanExportHash = origExport }()
+
+		tr := newPreResolvedTracker(warmPlan, 2)
+		tr.record(pmA, *pmA.PreResolved)
+		if tr.depsUnchanged(pmB, map[string]workspace.ResolvedModuleArtifact{longModA: *pmA.PreResolved}) {
+			t.Fatalf("expected tracker to compare against immutable plan-time hashes, not mutated PreResolved")
+		}
+	})
+
 	t.Run("tracker_snapshots_preresolved_hashes_by_value", func(t *testing.T) {
 		artA := &workspace.ResolvedModuleArtifact{
 			OleanExportHash:   "exp-a-1",
