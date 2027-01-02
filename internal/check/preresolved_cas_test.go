@@ -54,36 +54,33 @@ func seedModuleCASBundle(
 			}
 		}
 	}
-	upExp := make(map[string]string, len(pm.TransitiveDeps))
-	for _, td := range pm.TransitiveDeps {
-		upExp[td] = workspace.EffectiveUpstreamExportHash(&pm, td, resolved[td])
-	}
-	var upstreamAxiomDigests map[string]string
+	upExpDigest, _ := workspace.ComputeUpstreamExportsDigest(pm, resolved)
+	var upAxDigest string
 	if pm.InspectsAxioms {
-		upstreamAxiomDigests = workspace.BuildUpstreamAxiomDigests(pm.TransitiveDeps, resolved)
+		upAxDigest, _ = workspace.ComputeUpstreamAxiomsDigest(pm.TransitiveDeps, resolved)
 	}
 	meta := workspace.FastModuleMeta{
-		SchemaVersion:        workspace.FastMetaSchemaVersion,
-		Module:               pm.Module,
-		IsModule:             pm.Header.IsModule,
-		HeaderPrelude:        pm.Header.Prelude,
-		DirectImports:        pm.Header.Imports,
-		HeaderRootStatus:     pm.HeaderRootStatus,
-		HeaderRootHash:       pm.HeaderRootHash,
-		WroteIR:              pm.NeedsRuntimeIR || len(irParts) > 0,
-		SourceHash:           pm.SourceHash.Hex(),
-		SemanticOptsHash:     pm.OptsHash.Hex(),
-		UpstreamExportHashes: upExp,
-		OleanExportHash:      expHash,
-		PrivateExportHash:    expHash,
-		ModuleAutomationHash: "auto-" + expHash,
-		AxiomDigest:          "ax-" + expHash,
-		UpstreamAxiomDigests: upstreamAxiomDigests,
-		Unstubbed:            unstubbed,
-		BackendCompiled:      true,
-		HasStubbedTheorems:   !unstubbed,
-		OleanParts:           oleanParts,
-		IRParts:              irParts,
+		SchemaVersion:         workspace.FastMetaSchemaVersion,
+		Module:                pm.Module,
+		IsModule:              pm.Header.IsModule,
+		HeaderPrelude:         pm.Header.Prelude,
+		DirectImports:         pm.Header.Imports,
+		HeaderRootStatus:      pm.HeaderRootStatus,
+		HeaderRootHash:        pm.HeaderRootHash,
+		WroteIR:               pm.NeedsRuntimeIR || len(irParts) > 0,
+		SourceHash:            pm.SourceHash.Hex(),
+		SemanticOptsHash:      pm.OptsHash.Hex(),
+		UpstreamExportsDigest: upExpDigest,
+		OleanExportHash:       expHash,
+		PrivateExportHash:     expHash,
+		ModuleAutomationHash:  "auto-" + expHash,
+		AxiomDigest:           "ax-" + expHash,
+		UpstreamAxiomsDigest:  upAxDigest,
+		Unstubbed:             unstubbed,
+		BackendCompiled:       true,
+		HasStubbedTheorems:    !unstubbed,
+		OleanParts:            oleanParts,
+		IRParts:               irParts,
 	}
 	if err := workspace.SaveFastModuleMeta(ovLib, meta); err != nil {
 		t.Fatal(err)

@@ -20,10 +20,6 @@ func TestFastModuleMetaUpstreamAxiomDigests(t *testing.T) {
 		"Demo.A": {Module: "Demo.A", OleanExportHash: "exp-a", AxiomDigest: "ax-a"},
 		"Demo.B": {Module: "Demo.B", OleanExportHash: "exp-b", AxiomDigest: "ax-b"},
 	}
-	upstreamExp := map[string]string{
-		"Demo.A": "exp-a",
-		"Demo.B": "exp-b",
-	}
 
 	makeChecked := func(inspectsAxioms bool) checkedModule {
 		return checkedModule{
@@ -42,15 +38,24 @@ func TestFastModuleMetaUpstreamAxiomDigests(t *testing.T) {
 		}
 	}
 
-	normalMeta := makeChecked(false).fastModuleMeta(upstreamExp, resolved)
+	wantExpDigest, ok := workspace.ComputeUpstreamExportsDigest(makeChecked(false).pm, resolved)
+	if !ok || len(wantExpDigest) != 64 {
+		t.Fatalf("ComputeUpstreamExportsDigest = (%q, %v), want 64-hex ok", wantExpDigest, ok)
+	}
+	wantAxDigest, ok := workspace.ComputeUpstreamAxiomsDigest([]string{"Demo.A", "Demo.B"}, resolved)
+	if !ok || len(wantAxDigest) != 64 {
+		t.Fatalf("ComputeUpstreamAxiomsDigest = (%q, %v), want 64-hex ok", wantAxDigest, ok)
+	}
+
+	normalMeta := makeChecked(false).fastModuleMeta(resolved)
 	if normalMeta.SchemaVersion != workspace.FastMetaSchemaVersion {
 		t.Fatalf("schema version = %d, want %d", normalMeta.SchemaVersion, workspace.FastMetaSchemaVersion)
 	}
-	if normalMeta.UpstreamAxiomDigests != nil {
-		t.Fatalf("expected nil UpstreamAxiomDigests when InspectsAxioms=false, got %v", normalMeta.UpstreamAxiomDigests)
+	if normalMeta.UpstreamAxiomsDigest != "" {
+		t.Fatalf("expected empty UpstreamAxiomsDigest when InspectsAxioms=false, got %q", normalMeta.UpstreamAxiomsDigest)
 	}
-	if len(normalMeta.UpstreamExportHashes) != 2 || normalMeta.UpstreamExportHashes["Demo.A"] != "exp-a" || normalMeta.UpstreamExportHashes["Demo.B"] != "exp-b" {
-		t.Fatalf("expected UpstreamExportHashes preserved, got %v", normalMeta.UpstreamExportHashes)
+	if normalMeta.UpstreamExportsDigest != wantExpDigest {
+		t.Fatalf("UpstreamExportsDigest = %q, want %q", normalMeta.UpstreamExportsDigest, wantExpDigest)
 	}
 	if normalMeta.AxiomDigest != "ax-c" {
 		t.Fatalf("expected AxiomDigest preserved, got %q", normalMeta.AxiomDigest)
@@ -59,28 +64,28 @@ func TestFastModuleMetaUpstreamAxiomDigests(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal normal meta: %v", err)
 	}
-	if strings.Contains(string(normalJSON), "upstream_axiom_digests") {
-		t.Fatalf("expected upstream_axiom_digests omitted from JSON when InspectsAxioms=false: %s", normalJSON)
+	if strings.Contains(string(normalJSON), "upstream_axioms_digest") ||
+		strings.Contains(string(normalJSON), "upstream_export_hashes") ||
+		strings.Contains(string(normalJSON), "upstream_axiom_digests") {
+		t.Fatalf("expected upstream maps and unused axiom digest omitted from JSON when InspectsAxioms=false: %s", normalJSON)
 	}
 
-	inspectorMeta := makeChecked(true).fastModuleMeta(upstreamExp, resolved)
+	inspectorMeta := makeChecked(true).fastModuleMeta(resolved)
 	if inspectorMeta.SchemaVersion != workspace.FastMetaSchemaVersion {
 		t.Fatalf("schema version = %d, want %d", inspectorMeta.SchemaVersion, workspace.FastMetaSchemaVersion)
 	}
-	if len(inspectorMeta.UpstreamAxiomDigests) != 2 ||
-		inspectorMeta.UpstreamAxiomDigests["Demo.A"] != "ax-a" ||
-		inspectorMeta.UpstreamAxiomDigests["Demo.B"] != "ax-b" {
-		t.Fatalf("expected full UpstreamAxiomDigests when InspectsAxioms=true, got %v", inspectorMeta.UpstreamAxiomDigests)
+	if inspectorMeta.UpstreamAxiomsDigest != wantAxDigest {
+		t.Fatalf("UpstreamAxiomsDigest = %q, want %q", inspectorMeta.UpstreamAxiomsDigest, wantAxDigest)
 	}
-	if len(inspectorMeta.UpstreamExportHashes) != 2 {
-		t.Fatalf("expected UpstreamExportHashes preserved, got %v", inspectorMeta.UpstreamExportHashes)
+	if inspectorMeta.UpstreamExportsDigest != wantExpDigest {
+		t.Fatalf("UpstreamExportsDigest = %q, want %q", inspectorMeta.UpstreamExportsDigest, wantExpDigest)
 	}
 	inspectorJSON, err := json.Marshal(inspectorMeta)
 	if err != nil {
 		t.Fatalf("marshal inspector meta: %v", err)
 	}
-	if !strings.Contains(string(inspectorJSON), `"upstream_axiom_digests"`) {
-		t.Fatalf("expected upstream_axiom_digests present in JSON when InspectsAxioms=true: %s", inspectorJSON)
+	if !strings.Contains(string(inspectorJSON), `"upstream_axioms_digest"`) {
+		t.Fatalf("expected upstream_axioms_digest present in JSON when InspectsAxioms=true: %s", inspectorJSON)
 	}
 }
 
@@ -96,19 +101,19 @@ func TestFastModuleMetaWroteIRReflectsBackendCompile(t *testing.T) {
 			OleanParts:           []string{"Demo/A.olean"},
 		},
 	}
-	if m := base.fastModuleMeta(nil, nil); m.WroteIR {
+	if m := base.fastModuleMeta(nil); m.WroteIR {
 		t.Fatalf("expected WroteIR=false when NeedsRuntimeIR=false, NeedsBackendCompile=false, and IRParts empty")
 	}
 
 	backendCompiled := base
 	backendCompiled.pm.NeedsBackendCompile = true
-	if m := backendCompiled.fastModuleMeta(nil, nil); !m.WroteIR {
+	if m := backendCompiled.fastModuleMeta(nil); !m.WroteIR {
 		t.Fatalf("expected WroteIR=true when NeedsBackendCompile=true even with empty IRParts")
 	}
 
 	withIRParts := base
 	withIRParts.resp.IRParts = []string{"Demo/A.ir.sig", "Demo/A.ir"}
-	if m := withIRParts.fastModuleMeta(nil, nil); !m.WroteIR {
+	if m := withIRParts.fastModuleMeta(nil); !m.WroteIR {
 		t.Fatalf("expected WroteIR=true when resp.IRParts is non-empty")
 	}
 }
@@ -194,15 +199,15 @@ func TestCheckFastMetaOmitsUnusedUpstreamAxiomDigests(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read Demo.B fastmeta: %v", err)
 	}
-	if strings.Contains(string(rawB), "upstream_axiom_digests") {
-		t.Fatalf("expected Demo.B .fastmeta to omit upstream_axiom_digests: %s", rawB)
+	if strings.Contains(string(rawB), "upstream_axioms_digest") {
+		t.Fatalf("expected Demo.B .fastmeta to omit upstream_axioms_digest: %s", rawB)
 	}
 	var metaB workspace.FastModuleMeta
 	if err := json.Unmarshal(rawB, &metaB); err != nil {
 		t.Fatalf("unmarshal Demo.B fastmeta: %v", err)
 	}
-	if metaB.UpstreamExportHashes["Demo.A"] != "exp-a" || metaB.AxiomDigest != "ax-v1" {
-		t.Fatalf("Demo.B fastmeta missing export hash or axiom digest: %+v", metaB)
+	if len(metaB.UpstreamExportsDigest) != 64 || metaB.AxiomDigest != "ax-v1" {
+		t.Fatalf("Demo.B fastmeta missing upstream exports digest or axiom digest: %+v", metaB)
 	}
 
 	rawC, err := os.ReadFile(metaPaths["Demo.C"])
@@ -213,10 +218,12 @@ func TestCheckFastMetaOmitsUnusedUpstreamAxiomDigests(t *testing.T) {
 	if err := json.Unmarshal(rawC, &metaC); err != nil {
 		t.Fatalf("unmarshal Demo.C fastmeta: %v", err)
 	}
-	if len(metaC.UpstreamAxiomDigests) != 2 ||
-		metaC.UpstreamAxiomDigests["Demo.A"] != "ax-v1" ||
-		metaC.UpstreamAxiomDigests["Demo.B"] != "ax-v1" {
-		t.Fatalf("expected Demo.C .fastmeta to keep upstream_axiom_digests, got %+v", metaC.UpstreamAxiomDigests)
+	wantCAx, ok := workspace.ComputeUpstreamAxiomsDigest([]string{"Demo.A", "Demo.B"}, map[string]workspace.ResolvedModuleArtifact{
+		"Demo.A": {AxiomDigest: "ax-v1"},
+		"Demo.B": {AxiomDigest: "ax-v1"},
+	})
+	if !ok || metaC.UpstreamAxiomsDigest != wantCAx {
+		t.Fatalf("expected Demo.C .fastmeta UpstreamAxiomsDigest=%q, got %q", wantCAx, metaC.UpstreamAxiomsDigest)
 	}
 
 	warm := Check(context.Background(), cfg, abstract.CheckRequest{CheckAll: true}, WithBaseEnv(baseEnv), withWorkerBinary(v1Bin))
@@ -229,21 +236,21 @@ func TestCheckFastMetaOmitsUnusedUpstreamAxiomDigests(t *testing.T) {
 		}
 	}
 
-	metaB.UpstreamAxiomDigests = map[string]string{"Demo.A": "legacy-ax-digest"}
+	metaB.UpstreamAxiomsDigest = "extra-unused-ax-digest"
 	legacyRawB, err := json.Marshal(metaB)
 	if err != nil {
-		t.Fatalf("marshal legacy Demo.B fastmeta: %v", err)
+		t.Fatalf("marshal Demo.B fastmeta with extra axiom digest: %v", err)
 	}
 	if err := os.WriteFile(metaPaths["Demo.B"], legacyRawB, 0o600); err != nil {
-		t.Fatalf("write legacy Demo.B fastmeta: %v", err)
+		t.Fatalf("write Demo.B fastmeta: %v", err)
 	}
 	legacyWarm := Check(context.Background(), cfg, abstract.CheckRequest{CheckAll: true}, WithBaseEnv(baseEnv), withWorkerBinary(v1Bin))
 	if !legacyWarm.Passed || legacyWarm.Failure != nil || len(legacyWarm.Modules) != 3 {
-		t.Fatalf("legacy cache compatibility check failed: %+v", legacyWarm)
+		t.Fatalf("extra axiom digest compatibility check failed: %+v", legacyWarm)
 	}
 	for _, m := range legacyWarm.Modules {
 		if !m.ModuleCacheHit {
-			t.Fatalf("expected legacy cache hit for %s, got %+v", m.Module, m)
+			t.Fatalf("expected cache hit for %s, got %+v", m.Module, m)
 		}
 	}
 
@@ -306,8 +313,11 @@ func TestCheckFastMetaOmitsUnusedUpstreamAxiomDigests(t *testing.T) {
 	if !foundFlippedB {
 		t.Fatalf("missing newly published .fastmeta for Demo.B after enabling InspectsAxioms")
 	}
-	if flippedMetaB.UpstreamAxiomDigests["Demo.A"] != "ax-v2" {
-		t.Fatalf("expected new Demo.B .fastmeta to record upstream_axiom_digests[Demo.A]=ax-v2, got %+v", flippedMetaB.UpstreamAxiomDigests)
+	wantBAx, ok := workspace.ComputeUpstreamAxiomsDigest([]string{"Demo.A"}, map[string]workspace.ResolvedModuleArtifact{
+		"Demo.A": {AxiomDigest: "ax-v2"},
+	})
+	if !ok || flippedMetaB.UpstreamAxiomsDigest != wantBAx {
+		t.Fatalf("expected new Demo.B .fastmeta UpstreamAxiomsDigest=%q, got %q", wantBAx, flippedMetaB.UpstreamAxiomsDigest)
 	}
 }
 
@@ -319,7 +329,7 @@ func TestPublishStagedCASAtomicAndNonDestructive(t *testing.T) {
 	_ = os.MkdirAll(filepath.Dir(targetOlean), 0o700)
 	_ = os.WriteFile(targetOlean, []byte("old-stubbed"), 0o600)
 	oldChecked := checkedModule{pm: pm, resp: workerCheckResp{OleanExportHash: "exp-a", AxiomDigest: "ax-a", OleanParts: []string{targetOlean}}, hasStubbed: true}
-	if err := workspace.SaveFastModuleMeta(targetLib, oldChecked.fastModuleMeta(nil, nil)); err != nil {
+	if err := workspace.SaveFastModuleMeta(targetLib, oldChecked.fastModuleMeta(nil)); err != nil {
 		t.Fatal(err)
 	}
 	makeStage := func(body string) (string, string, string, checkedModule) {
@@ -466,7 +476,7 @@ func TestPublishStagedCASReplacesCorruptAndIncompleteBundles(t *testing.T) {
 				IRParts:         oldIRParts,
 			},
 		}
-		if err := workspace.SaveFastModuleMeta(targetLib, oldChecked.fastModuleMeta(nil, nil)); err != nil {
+		if err := workspace.SaveFastModuleMeta(targetLib, oldChecked.fastModuleMeta(nil)); err != nil {
 			t.Fatal(err)
 		}
 
@@ -563,6 +573,57 @@ func TestPublishStagedCASReplacesCorruptAndIncompleteBundles(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestFastMetaSizeBoundedInDeepChain(t *testing.T) {
+	const count = 40
+	files := make(map[string]string, count)
+	for i := 0; i < count; i++ {
+		name := fmt.Sprintf("Demo/M%03d.lean", i)
+		if i == 0 {
+			files[name] = "def m0 : Nat := 0\n"
+		} else {
+			files[name] = fmt.Sprintf("import Demo.M%03d\ndef m%d : Nat := m%d + 1\n", i-1, i, i-1)
+		}
+	}
+	projDir, cacheDir, baseEnv := makeFakeProject(t, files)
+	cfg := abstract.Config{ProjectDir: abstract.DirPath(projDir), CacheDir: abstract.DirPath(cacheDir)}
+	bin := makeFakeWorker(t, fakeWorkerSpec{})
+
+	cold := Check(context.Background(), cfg, abstract.CheckRequest{CheckAll: true}, WithBaseEnv(baseEnv), withWorkerBinary(bin))
+	if !cold.Passed || cold.Failure != nil || len(cold.Modules) != count {
+		t.Fatalf("cold chain check failed: passed=%v mods=%d failure=%+v", cold.Passed, len(cold.Modules), cold.Failure)
+	}
+
+	metaPaths := findModuleFastMetaFiles(t, cacheDir)
+	if len(metaPaths) != count {
+		t.Fatalf("expected %d .fastmeta files, got %d", count, len(metaPaths))
+	}
+	stShallow, err := os.Stat(metaPaths["Demo.M001"])
+	if err != nil {
+		t.Fatalf("stat shallow .fastmeta: %v", err)
+	}
+	stDeep, err := os.Stat(metaPaths[fmt.Sprintf("Demo.M%03d", count-1)])
+	if err != nil {
+		t.Fatalf("stat deep .fastmeta: %v", err)
+	}
+	diff := stDeep.Size() - stShallow.Size()
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > 128 {
+		t.Fatalf("deep .fastmeta size (%d B) grew relative to shallow (%d B); expected O(1) size", stDeep.Size(), stShallow.Size())
+	}
+
+	warm := Check(context.Background(), cfg, abstract.CheckRequest{CheckAll: true}, WithBaseEnv(baseEnv), withWorkerBinary(bin))
+	if !warm.Passed || warm.Failure != nil || len(warm.Modules) != count {
+		t.Fatalf("warm chain check failed: passed=%v mods=%d failure=%+v", warm.Passed, len(warm.Modules), warm.Failure)
+	}
+	for _, m := range warm.Modules {
+		if !m.ModuleCacheHit {
+			t.Fatalf("expected warm cache hit for %s", m.Module)
+		}
+	}
 }
 
 func BenchmarkCheckWarmAllDeepGraph(b *testing.B) {

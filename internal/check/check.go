@@ -1155,7 +1155,6 @@ type moduleJob struct {
 	setupSpec     workspace.ModuleSetupSpec
 	casKey        string
 	ramKey        string
-	upstreamExp   map[string]string
 
 	// emitBase is where the worker writes artifacts. For a CAS entry it lies
 	// under stageLib inside stageRoot, which the job removes on return unless
@@ -1372,7 +1371,7 @@ func (m *moduleJob) workerSpec() (workerRunSpec, *abstract.Failure) {
 		return workerRunSpec{}, makeFailure(abstract.ErrOther, false, "build local artifacts for %s: %v", pm.Module, err)
 	}
 
-	m.upstreamExp = exportHashMap(pm.TransitiveDeps, m.resolved, pm)
+	allUpHashes := exportHashMap(pm.TransitiveDeps, m.resolved, pm)
 	localAutoDigest := workspace.ComputeLocalAutoDigest(pm.TransitiveDeps, m.resolved)
 	exportedUpDeps := exportedUpstreamDepNames(pm.Header, m.depHeaders)
 	exportedAutoDigest := workspace.ComputeLocalAutoDigest(exportedUpDeps, m.resolved)
@@ -1417,7 +1416,7 @@ func (m *moduleJob) workerSpec() (workerRunSpec, *abstract.Failure) {
 		ExportedModAutoDigest:   exportedAutoDigest,
 		TrackedInputsDigest:     pm.TrackedInputsDigest,
 		UpstreamExportHashes:    exportedUpHashes,
-		AllUpstreamExportHashes: m.upstreamExp,
+		AllUpstreamExportHashes: allUpHashes,
 		NoCache:                 !m.canPersistCAS || m.needUnstubbed,
 		WriteIR:                 pm.NeedsRuntimeIR || pm.NeedsBackendCompile,
 		EmitOleanBase:           m.emitBase,
@@ -1701,7 +1700,7 @@ func (m *moduleJob) publishStagedCAS(
 	stagedArt workspace.ResolvedModuleArtifact,
 ) (art workspace.ResolvedModuleArtifact, published, registered, consumedStage bool) {
 	targetLib := string(m.targetOverlayLib)
-	meta := checked.fastModuleMeta(m.upstreamExp, m.resolved)
+	meta := checked.fastModuleMeta(m.resolved)
 	meta.OleanParts = relocateOverlayPaths(m.stageLib, targetLib, meta.OleanParts)
 	meta.IRParts = relocateOverlayPaths(m.stageLib, targetLib, meta.IRParts)
 	if err := workspace.SaveFastModuleMeta(workspace.OverlayLibDir(m.stageLib), meta); err != nil {

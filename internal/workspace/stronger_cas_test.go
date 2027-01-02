@@ -48,31 +48,28 @@ func seedStrongerCASBundle(
 			}
 		}
 	}
-	upExp := make(map[string]string, len(pm.TransitiveDeps))
-	for _, td := range pm.TransitiveDeps {
-		upExp[td] = EffectiveUpstreamExportHash(&pm, td, resolved[td])
-	}
+	upExpDigest, _ := ComputeUpstreamExportsDigest(pm, resolved)
 	meta := FastModuleMeta{
-		SchemaVersion:        FastMetaSchemaVersion,
-		Module:               pm.Module,
-		IsModule:             pm.Header.IsModule,
-		HeaderPrelude:        pm.Header.Prelude,
-		DirectImports:        pm.Header.Imports,
-		HeaderRootStatus:     pm.HeaderRootStatus,
-		HeaderRootHash:       pm.HeaderRootHash,
-		WroteIR:              wroteIR,
-		SourceHash:           pm.SourceHash.Hex(),
-		SemanticOptsHash:     pm.OptsHash.Hex(),
-		UpstreamExportHashes: upExp,
-		OleanExportHash:      expHash,
-		PrivateExportHash:    expHash,
-		ModuleAutomationHash: "auto-" + expHash,
-		AxiomDigest:          "ax-" + expHash,
-		Unstubbed:            unstubbed,
-		BackendCompiled:      pm.NeedsBackendCompile,
-		HasStubbedTheorems:   !unstubbed,
-		OleanParts:           oParts,
-		IRParts:              iParts,
+		SchemaVersion:         FastMetaSchemaVersion,
+		Module:                pm.Module,
+		IsModule:              pm.Header.IsModule,
+		HeaderPrelude:         pm.Header.Prelude,
+		DirectImports:         pm.Header.Imports,
+		HeaderRootStatus:      pm.HeaderRootStatus,
+		HeaderRootHash:        pm.HeaderRootHash,
+		WroteIR:               wroteIR,
+		SourceHash:            pm.SourceHash.Hex(),
+		SemanticOptsHash:      pm.OptsHash.Hex(),
+		UpstreamExportsDigest: upExpDigest,
+		OleanExportHash:       expHash,
+		PrivateExportHash:     expHash,
+		ModuleAutomationHash:  "auto-" + expHash,
+		AxiomDigest:           "ax-" + expHash,
+		Unstubbed:             unstubbed,
+		BackendCompiled:       pm.NeedsBackendCompile,
+		HasStubbedTheorems:    !unstubbed,
+		OleanParts:            oParts,
+		IRParts:               iParts,
 	}
 	if err := SaveFastModuleMeta(ovLib, meta); err != nil {
 		t.Fatal(err)
@@ -300,5 +297,129 @@ func TestPlanCheckPreservesStrongerMatchedCASKeyForSingleFileAfterAll(t *testing
 			}
 			singleResolved[pm.Module] = *pm.PreResolved
 		}
+	}
+}
+
+func TestComputeUpstreamDigestsInvariants(t *testing.T) {
+	basePM := PlannedModule{
+		Module:           "Demo.C",
+		Header:           ParsedHeader{IsModule: true},
+		HeaderRootStatus: HeaderRootListed,
+		SourceHash:       Hash256(sha256.Sum256([]byte("module\npublic import Demo.A\npublic import Demo.B\n"))),
+		OptsHash:         Hash256(sha256.Sum256([]byte("opts"))),
+	}
+	if d, ok := ComputeUpstreamExportsDigest(basePM, nil); !ok || d != "" {
+		t.Fatalf("empty TransitiveDeps exports digest = (%q, %v), want (\"\", true)", d, ok)
+	}
+	if d, ok := ComputeUpstreamAxiomsDigest(nil, nil); !ok || d != "" {
+		t.Fatalf("empty TransitiveDeps axioms digest = (%q, %v), want (\"\", true)", d, ok)
+	}
+
+	resolved := map[string]ResolvedModuleArtifact{
+		"Demo.A": {OleanExportHash: "pub-a", PrivateExportHash: "priv-a", AxiomDigest: "ax-a"},
+		"Demo.B": {OleanExportHash: "same-b", PrivateExportHash: "same-b", AxiomDigest: "ax-b"},
+	}
+
+	pmSorted := basePM
+	pmSorted.TransitiveDeps = []string{"Demo.A", "Demo.B"}
+	pmUnsorted := basePM
+	pmUnsorted.TransitiveDeps = []string{"Demo.B", "Demo.A"}
+
+	expSorted, ok1 := ComputeUpstreamExportsDigest(pmSorted, resolved)
+	expUnsorted, ok2 := ComputeUpstreamExportsDigest(pmUnsorted, resolved)
+	if !ok1 || !ok2 || len(expSorted) != 64 || expSorted != expUnsorted {
+		t.Fatalf("exports digest mismatch: sorted=(%q,%v) unsorted=(%q,%v)", expSorted, ok1, expUnsorted, ok2)
+	}
+	if pmUnsorted.TransitiveDeps[0] != "Demo.B" || pmUnsorted.TransitiveDeps[1] != "Demo.A" {
+		t.Fatalf("ComputeUpstreamExportsDigest mutated caller slice: %v", pmUnsorted.TransitiveDeps)
+	}
+
+	axSorted, ok1 := ComputeUpstreamAxiomsDigest(pmSorted.TransitiveDeps, resolved)
+	axUnsorted, ok2 := ComputeUpstreamAxiomsDigest(pmUnsorted.TransitiveDeps, resolved)
+	if !ok1 || !ok2 || len(axSorted) != 64 || axSorted != axUnsorted {
+		t.Fatalf("axioms digest mismatch: sorted=(%q,%v) unsorted=(%q,%v)", axSorted, ok1, axUnsorted, ok2)
+	}
+	if pmUnsorted.TransitiveDeps[0] != "Demo.B" || pmUnsorted.TransitiveDeps[1] != "Demo.A" {
+		t.Fatalf("ComputeUpstreamAxiomsDigest mutated caller slice: %v", pmUnsorted.TransitiveDeps)
+	}
+
+	pmPrivB := pmSorted
+	pmPrivB.PrivateExportDeps = map[string]bool{"Demo.B": true}
+	expPrivB, ok := ComputeUpstreamExportsDigest(pmPrivB, resolved)
+	if !ok || expPrivB == expSorted {
+		t.Fatalf("flipping PrivateExportDeps must change digest even when public==private hash: ok=%v digest=%q", ok, expPrivB)
+	}
+
+	pmNonModule := pmSorted
+	pmNonModule.Header.IsModule = false
+	expNonModule, ok := ComputeUpstreamExportsDigest(pmNonModule, resolved)
+	if !ok || expNonModule == expSorted {
+		t.Fatalf("non-module consumer must hash PrivateExportHash when distinct: ok=%v digest=%q", ok, expNonModule)
+	}
+
+	missingDep := map[string]ResolvedModuleArtifact{"Demo.A": resolved["Demo.A"]}
+	if d, ok := ComputeUpstreamExportsDigest(pmSorted, missingDep); ok || d != "" {
+		t.Fatalf("missing dep exports must fail closed: (%q, %v)", d, ok)
+	}
+	if d, ok := ComputeUpstreamAxiomsDigest(pmSorted.TransitiveDeps, missingDep); ok || d != "" {
+		t.Fatalf("missing dep axioms must fail closed: (%q, %v)", d, ok)
+	}
+
+	emptyHashes := map[string]ResolvedModuleArtifact{
+		"Demo.A": resolved["Demo.A"],
+		"Demo.B": {OleanExportHash: "", AxiomDigest: ""},
+	}
+	if d, ok := ComputeUpstreamExportsDigest(pmSorted, emptyHashes); ok || d != "" {
+		t.Fatalf("empty export hash must fail closed: (%q, %v)", d, ok)
+	}
+	if d, ok := ComputeUpstreamAxiomsDigest(pmSorted.TransitiveDeps, emptyHashes); ok || d != "" {
+		t.Fatalf("empty axiom digest must fail closed: (%q, %v)", d, ok)
+	}
+
+	cacheRoot := t.TempDir()
+	tcDigest := Hash256(sha256.Sum256([]byte("tc-upstream-digest")))
+	pmInspect := pmSorted
+	pmInspect.InspectsAxioms = true
+	casKey := seedStrongerCASBundle(t, cacheRoot, tcDigest, "demo", pmInspect, resolved, "exp-c", true, true, true)
+	ovLib := ModuleCASOverlayLib(cacheRoot, casKey)
+
+	if _, ok := MatchCASArtifactWithKey(cacheRoot, casKey, pmInspect, resolved); ok {
+		t.Fatalf("expected miss when InspectsAxioms=true and UpstreamAxiomsDigest is empty")
+	}
+
+	meta, err := loadFastModuleMeta(ovLib, pmInspect.Module)
+	if err != nil {
+		t.Fatalf("loadFastModuleMeta: %v", err)
+	}
+	meta.UpstreamAxiomsDigest = axSorted
+	if err := SaveFastModuleMeta(ovLib, *meta); err != nil {
+		t.Fatalf("SaveFastModuleMeta: %v", err)
+	}
+	if _, ok := MatchCASArtifactWithKey(cacheRoot, casKey, pmInspect, resolved); !ok {
+		t.Fatalf("expected hit once UpstreamAxiomsDigest matches")
+	}
+	if _, _, ok := MatchCASArtifact(cacheRoot, tcDigest, "demo", pmInspect, resolved, casKey); !ok {
+		t.Fatalf("expected MatchCASArtifact hit once UpstreamAxiomsDigest matches")
+	}
+	if _, ok := MatchCASArtifactWithKey(cacheRoot, casKey, pmInspect, missingDep); ok {
+		t.Fatalf("expected fail-closed miss when upstream dep is missing from resolved")
+	}
+
+	tampered := *meta
+	tampered.UpstreamExportsDigest = "0000000000000000000000000000000000000000000000000000000000000000"
+	if err := SaveFastModuleMeta(ovLib, tampered); err != nil {
+		t.Fatalf("SaveFastModuleMeta tampered exports: %v", err)
+	}
+	if _, ok := MatchCASArtifactWithKey(cacheRoot, casKey, pmInspect, resolved); ok {
+		t.Fatalf("expected miss on tampered UpstreamExportsDigest")
+	}
+
+	tampered = *meta
+	tampered.UpstreamAxiomsDigest = "0000000000000000000000000000000000000000000000000000000000000000"
+	if err := SaveFastModuleMeta(ovLib, tampered); err != nil {
+		t.Fatalf("SaveFastModuleMeta tampered axioms: %v", err)
+	}
+	if _, ok := MatchCASArtifactWithKey(cacheRoot, casKey, pmInspect, resolved); ok {
+		t.Fatalf("expected miss on tampered UpstreamAxiomsDigest")
 	}
 }

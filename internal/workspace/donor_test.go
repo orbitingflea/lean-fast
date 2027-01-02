@@ -651,29 +651,24 @@ func saveTestCASArtifact(t *testing.T, cacheRoot string, layout *ProjectLayout, 
 	for _, ext := range []string{"", ".server", ".private"} {
 		mustWriteFile(t, base+ext, "cas-olean"+ext)
 	}
-	upExp := make(map[string]string, len(pm.LocalDeps))
-	for _, d := range pm.LocalDeps {
-		if r, ok := resolved[d]; ok {
-			upExp[d] = EffectiveUpstreamExportHash(&pm, d, r)
-		}
-	}
+	upExpDigest, _ := ComputeUpstreamExportsDigest(pm, resolved)
 	err := SaveFastModuleMeta(casLib, FastModuleMeta{
-		Module:               pm.Module,
-		IsModule:             pm.Header.IsModule,
-		HeaderPrelude:        pm.Header.Prelude,
-		DirectImports:        pm.Header.Imports,
-		HeaderRootStatus:     pm.HeaderRootStatus,
-		HeaderRootHash:       pm.HeaderRootHash,
-		WroteIR:              pm.NeedsRuntimeIR,
-		BackendCompiled:      true,
-		SourceHash:           pm.SourceHash.Hex(),
-		SemanticOptsHash:     pm.OptsHash.Hex(),
-		UpstreamExportHashes: upExp,
-		OleanExportHash:      "exp-" + pm.Module,
-		PrivateExportHash:    "exp-" + pm.Module,
-		ModuleAutomationHash: "auto-" + pm.Module,
-		AxiomDigest:          "ax-" + pm.Module,
-		OleanParts:           []string{base, base + ".server", base + ".private"},
+		Module:                pm.Module,
+		IsModule:              pm.Header.IsModule,
+		HeaderPrelude:         pm.Header.Prelude,
+		DirectImports:         pm.Header.Imports,
+		HeaderRootStatus:      pm.HeaderRootStatus,
+		HeaderRootHash:        pm.HeaderRootHash,
+		WroteIR:               pm.NeedsRuntimeIR,
+		BackendCompiled:       true,
+		SourceHash:            pm.SourceHash.Hex(),
+		SemanticOptsHash:      pm.OptsHash.Hex(),
+		UpstreamExportsDigest: upExpDigest,
+		OleanExportHash:       "exp-" + pm.Module,
+		PrivateExportHash:     "exp-" + pm.Module,
+		ModuleAutomationHash:  "auto-" + pm.Module,
+		AxiomDigest:           "ax-" + pm.Module,
+		OleanParts:            []string{base, base + ".server", base + ".private"},
 	})
 	if err != nil {
 		t.Fatalf("SaveFastModuleMeta(%s): %v", pm.Module, err)
