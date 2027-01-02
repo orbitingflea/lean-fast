@@ -2,6 +2,7 @@ package check
 
 import (
 	"context"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -824,13 +825,7 @@ func TestEnforceBudgetUnderBudgetDoesNotUpgradeExclusive(t *testing.T) {
 	_ = peer.Release()
 
 	bigPayload := make([]byte, 2*mibBytes)
-	state := uint64(0x9e3779b97f4a7c15)
-	for i := range bigPayload {
-		state ^= state << 13
-		state ^= state >> 7
-		state ^= state << 17
-		bigPayload[i] = byte(state)
-	}
+	_, _ = rand.NewChaCha8([32]byte{1}).Read(bigPayload)
 	if err := st.PutProof(ctx, "big-proof", bigPayload); err != nil {
 		t.Fatal(err)
 	}
