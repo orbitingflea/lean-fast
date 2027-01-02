@@ -7,15 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/orbitingflea/lean-fast/abstract"
+	"github.com/orbitingflea/lean-fast/internal/rattlepolicy"
 )
 
 const (
@@ -87,10 +88,9 @@ type ticketRecord struct {
 	StartedUnix int64         `json:"started_unix"`
 }
 
-type scanState struct {
-	sessions, checks, sharedExecs, execs, execWaits  int
-	reserved                                         abstract.MiB
-	oldestWaitID, oldestSlotWaitID, oldestExecWaitID string
+type liveTicket struct {
+	name     string
+	claimMiB abstract.MiB
 }
 
 // Session is a shared check-invocation lease blocking exclusive runs without
@@ -149,14 +149,22 @@ func (s *Session) TryUpgradeExclusive(ctx context.Context) (*Lease, *abstract.Fa
 	if f := failCtx(ctx); f != nil {
 		return nil, f
 	}
-	st, err := scanTickets(dir, true)
+	live, err := scanTickets(ctx, dir, true)
 	if err != nil {
 		return nil, failErr(err)
 	}
 	if f := failCtx(ctx); f != nil {
 		return nil, f
 	}
-	if st.sessions != 1 || st.checks != 0 || st.sharedExecs != 0 || st.execs != 0 || st.execWaits != 0 {
+	var grant bool
+	tag, err := rattlepolicy.Query(ctx, formatLiveCmd("TD upgrade-exclusive 0 0 0 -", live), &grant)
+	if err != nil || tag != "OK" {
+		if err != nil {
+			return nil, failErr(err)
+		}
+		return nil, failErr(fmt.Errorf("tickets: policy TD failed: %s", tag))
+	}
+	if !grant {
 		return nil, queueTimeoutFail(true, 0)
 	}
 	lf, _, lp, err := createTicket(dir, "exec", 0)
@@ -172,18 +180,16 @@ func (s *Session) TryUpgradeExclusive(ctx context.Context) (*Lease, *abstract.Fa
 
 // AcquireSession waits while an exclusive lease or waiter is present.
 func AcquireSession(ctx context.Context, cacheDir string, maxQueueWait time.Duration) (*Session, time.Duration, *abstract.Failure) {
-	return acquireSession(ctx, cacheDir, maxQueueWait, false)
+	return acquireSession(ctx, cacheDir, maxQueueWait, "session")
 }
 
 // AcquireJobSession waits only for an active exclusive lease (not waiters).
 func AcquireJobSession(ctx context.Context, cacheDir string, maxQueueWait time.Duration) (*Session, time.Duration, *abstract.Failure) {
-	return acquireSession(ctx, cacheDir, maxQueueWait, true)
+	return acquireSession(ctx, cacheDir, maxQueueWait, "job-session")
 }
 
-func acquireSession(ctx context.Context, cacheDir string, maxQueueWait time.Duration, passExecWaits bool) (*Session, time.Duration, *abstract.Failure) {
-	lease, waited, f := acquireLoop(ctx, cacheDir, maxQueueWait, false, "", "session", 0, nil, func(st scanState, _ string) bool {
-		return st.execs == 0 && (passExecWaits || st.execWaits == 0)
-	})
+func acquireSession(ctx context.Context, cacheDir string, maxQueueWait time.Duration, op string) (*Session, time.Duration, *abstract.Failure) {
+	lease, waited, f := acquireOp(ctx, cacheDir, op, 0, maxQueueWait, false, false, nil)
 	if f != nil {
 		return nil, waited, f
 	}
@@ -192,192 +198,87 @@ func acquireSession(ctx context.Context, cacheDir string, maxQueueWait time.Dura
 
 // AcquireCheck acquires a check RAM slot in Session without waiting on exec-wait.
 func (s *Session) AcquireCheck(ctx context.Context, claimMiB abstract.MiB, maxQueueWait time.Duration) (*Lease, time.Duration, *abstract.Failure) {
-	return s.acquire(ctx, claimMiB, maxQueueWait, false, false)
+	return s.acquire(ctx, "check-session", claimMiB, maxQueueWait, false)
 }
 
 // TryAcquireCheck attempts a non-blocking check RAM slot in Session.
 func (s *Session) TryAcquireCheck(ctx context.Context, claimMiB abstract.MiB) (*Lease, *abstract.Failure) {
-	lease, _, f := s.acquire(ctx, claimMiB, 0, true, false)
+	lease, _, f := s.acquire(ctx, "check-session", claimMiB, 0, true)
 	return lease, f
 }
 
 // AcquireConcurrencySlot acquires a zero-RAM check slot ignoring max_total_ram_mib.
 func (s *Session) AcquireConcurrencySlot(ctx context.Context, maxQueueWait time.Duration) (*Lease, time.Duration, *abstract.Failure) {
-	return s.acquire(ctx, 0, maxQueueWait, false, true)
+	return s.acquire(ctx, "conc-slot", 0, maxQueueWait, false)
 }
 
 // TryAcquireConcurrencySlot attempts a non-blocking zero-RAM concurrency slot.
 func (s *Session) TryAcquireConcurrencySlot(ctx context.Context) (*Lease, *abstract.Failure) {
-	lease, _, f := s.acquire(ctx, 0, 0, true, true)
+	lease, _, f := s.acquire(ctx, "conc-slot", 0, 0, true)
 	return lease, f
 }
 
-func (s *Session) acquire(ctx context.Context, claimMiB abstract.MiB, maxQueueWait time.Duration, noWait, ignoreRam bool) (*Lease, time.Duration, *abstract.Failure) {
+func (s *Session) acquire(ctx context.Context, op string, claimMiB abstract.MiB, maxQueueWait time.Duration, noWait bool) (*Lease, time.Duration, *abstract.Failure) {
 	if s == nil || s.lease == nil || s.released.Load() {
 		return nil, 0, fail(abstract.ErrInvalidInput, false, "tickets: session is nil or already released")
 	}
-	limits, eff, f := normalizeCheckClaim(ctx, s.cacheDir, claimMiB, maxQueueWait, ignoreRam)
-	if f != nil {
-		return nil, 0, f
-	}
-	checkActive := func() *abstract.Failure {
+	return acquireOp(ctx, s.cacheDir, op, claimMiB, maxQueueWait, noWait, true, func() *abstract.Failure {
 		if s.released.Load() {
 			return fail(abstract.ErrInvalidInput, false, "tickets: session already released")
 		}
 		return nil
-	}
-	return acquireLoop(ctx, s.cacheDir, maxQueueWait, noWait, "slot-wait", "check", eff, checkActive, func(st scanState, myID string) bool {
-		if st.execs > 0 {
-			return false
-		}
-		// While exec-wait is queued, standalone "wait" tickets are paused, so
-		// order only against fellow in-session "slot-wait" tickets to drain cleanly.
-		oldest := st.oldestSlotWaitID
-		if st.execWaits == 0 {
-			oldest = minID(oldest, st.oldestWaitID)
-		}
-		return isQueueHead(oldest, myID) && withinCheckQuotas(st, limits, eff)
 	})
 }
 
 // AcquireCheck acquires a standalone shared check ticket under cacheDir/tickets.
 // Claims above MaxTotalRamMiB fail fast; claimMiB == 0 defaults to MaxTotalRamMiB.
 func AcquireCheck(ctx context.Context, cacheDir string, claimMiB abstract.MiB, maxQueueWait time.Duration) (*Lease, time.Duration, *abstract.Failure) {
-	limits, eff, f := normalizeCheckClaim(ctx, cacheDir, claimMiB, maxQueueWait, false)
-	if f != nil {
-		return nil, 0, f
-	}
-	return acquireLoop(ctx, cacheDir, maxQueueWait, false, "wait", "check", eff, nil, func(st scanState, myID string) bool {
-		return st.execs == 0 && st.execWaits == 0 &&
-			isQueueHead(minID(st.oldestWaitID, st.oldestSlotWaitID), myID) &&
-			withinCheckQuotas(st, limits, eff)
-	})
-}
-
-func normalizeCheckClaim(ctx context.Context, cacheDir string, claimMiB abstract.MiB, maxQueueWait time.Duration, ignoreRam bool) (abstract.HostLimits, abstract.MiB, *abstract.Failure) {
-	if ctx == nil || maxQueueWait < 0 || claimMiB < 0 {
-		return abstract.HostLimits{}, 0, fail(abstract.ErrInvalidInput, false, "tickets: invalid context, claim_mib (%d), or max_queue_wait (%s)", claimMiB, maxQueueWait)
-	}
-	limits, err := LoadHostLimits(cacheDir)
-	if err != nil {
-		return abstract.HostLimits{}, 0, failErr(err)
-	}
-	if ignoreRam {
-		limits.MaxTotalRamMiB = 0
-	}
-	if limits.MaxTotalRamMiB > 0 && claimMiB > limits.MaxTotalRamMiB {
-		return abstract.HostLimits{}, 0, fail(abstract.ErrTotalRamExceeded, false, "tickets: claim %d MiB exceeds host max_total_ram_mib %d MiB", claimMiB, limits.MaxTotalRamMiB)
-	}
-	eff := claimMiB
-	if eff == 0 && limits.MaxTotalRamMiB > 0 {
-		eff = limits.MaxTotalRamMiB
-	}
-	return limits, eff, nil
+	return acquireOp(ctx, cacheDir, "check", claimMiB, maxQueueWait, false, true, nil)
 }
 
 // AcquireExec acquires a shared RAM-budgeted exec ticket under cacheDir/tickets.
-// It shares the max_total_ram_mib pool and FIFO wait queue with check tickets
-// without consuming max_concurrent_checks, and waits behind exclusive runs/waiters.
 func AcquireExec(ctx context.Context, cacheDir string, claimMiB abstract.MiB, maxQueueWait time.Duration) (*Lease, time.Duration, *abstract.Failure) {
-	return acquireExec(ctx, cacheDir, claimMiB, maxQueueWait, false, false, false)
+	return acquireOp(ctx, cacheDir, "exec", claimMiB, maxQueueWait, false, true, nil)
 }
 
-// AcquireJobExec acquires a shared RAM-budgeted exec ticket for a run nested
-// inside a memrun job, waiting on active exclusive leases and RAM quotas while
-// bypassing queued exclusive waiters to avoid cross-queue deadlocks.
+// AcquireJobExec acquires a shared RAM-budgeted exec ticket inside a memrun job.
 func AcquireJobExec(ctx context.Context, cacheDir string, claimMiB abstract.MiB, maxQueueWait time.Duration) (*Lease, time.Duration, *abstract.Failure) {
-	return acquireExec(ctx, cacheDir, claimMiB, maxQueueWait, false, false, true)
+	return acquireOp(ctx, cacheDir, "job-exec", claimMiB, maxQueueWait, false, true, nil)
 }
 
-// AcquireExecSlot acquires a zero-RAM shared exec ticket (ignoring
-// max_total_ram_mib) so memgated-arbitrated shared exec runs still coordinate
-// with exclusive locks and appear in Inspect.
+// AcquireExecSlot acquires a zero-RAM shared exec ticket.
 func AcquireExecSlot(ctx context.Context, cacheDir string, maxQueueWait time.Duration) (*Lease, time.Duration, *abstract.Failure) {
-	return acquireExec(ctx, cacheDir, 0, maxQueueWait, false, true, false)
+	return acquireOp(ctx, cacheDir, "exec-slot", 0, maxQueueWait, false, true, nil)
 }
 
 // TryAcquireExecSlot attempts a non-blocking zero-RAM shared exec ticket.
 func TryAcquireExecSlot(ctx context.Context, cacheDir string) (*Lease, *abstract.Failure) {
-	lease, _, f := acquireExec(ctx, cacheDir, 0, 0, true, true, false)
+	lease, _, f := acquireOp(ctx, cacheDir, "exec-slot", 0, 0, true, true, nil)
 	return lease, f
 }
 
-func acquireExec(ctx context.Context, cacheDir string, claimMiB abstract.MiB, maxQueueWait time.Duration, noWait, ignoreRam, passExecWaits bool) (*Lease, time.Duration, *abstract.Failure) {
-	if ctx == nil || maxQueueWait < 0 || (!ignoreRam && claimMiB <= 0) || (ignoreRam && claimMiB != 0) {
-		return nil, 0, fail(abstract.ErrInvalidInput, false, "tickets: invalid context, claim_mib (%d), or max_queue_wait (%s)", claimMiB, maxQueueWait)
-	}
-	limits, err := LoadHostLimits(cacheDir)
-	if err != nil {
-		return nil, 0, failErr(err)
-	}
-	if ignoreRam {
-		limits.MaxTotalRamMiB = 0
-	}
-	if limits.MaxTotalRamMiB > 0 && claimMiB > limits.MaxTotalRamMiB {
-		return nil, 0, fail(abstract.ErrTotalRamExceeded, false, "tickets: claim %d MiB exceeds host max_total_ram_mib %d MiB", claimMiB, limits.MaxTotalRamMiB)
-	}
-	waitKind := "wait"
-	if ignoreRam {
-		waitKind = ""
-	}
-	return acquireLoop(ctx, cacheDir, maxQueueWait, noWait, waitKind, "exec-ram", claimMiB, nil, func(st scanState, myID string) bool {
-		if st.execs > 0 || (!passExecWaits && st.execWaits > 0) {
-			return false
-		}
-		if ignoreRam {
-			return true
-		}
-		oldest := st.oldestSlotWaitID
-		if st.execWaits == 0 || !passExecWaits {
-			oldest = minID(oldest, st.oldestWaitID)
-		}
-		return isQueueHead(oldest, myID) && withinRamQuota(st, limits, claimMiB)
-	})
-}
-
-func withinRamQuota(st scanState, limits abstract.HostLimits, eff abstract.MiB) bool {
-	return limits.MaxTotalRamMiB == 0 || (st.reserved <= abstract.MiB(math.MaxInt64)-eff && st.reserved+eff <= limits.MaxTotalRamMiB)
-}
-
-func withinCheckQuotas(st scanState, limits abstract.HostLimits, eff abstract.MiB) bool {
-	if limits.MaxConcurrentChecks > 0 && st.checks >= limits.MaxConcurrentChecks {
-		return false
-	}
-	return withinRamQuota(st, limits, eff)
-}
-
-func minID(a, b string) string {
-	if a == "" || (b != "" && b < a) {
-		return b
-	}
-	return a
-}
-
-func isQueueHead(oldest, myID string) bool {
-	return oldest == "" || (myID != "" && oldest >= myID)
-}
-
-// AcquireExclusive acquires an exclusive ticket after active sessions and checks
-// drain, queuing an exec-wait ticket to stop new entrants from sneaking ahead.
+// AcquireExclusive acquires an exclusive ticket after active sessions and checks drain.
 func AcquireExclusive(ctx context.Context, cacheDir string, maxQueueWait time.Duration) (*Lease, time.Duration, *abstract.Failure) {
-	return acquireExclusive(ctx, cacheDir, maxQueueWait, false)
+	return acquireOp(ctx, cacheDir, "exclusive", 0, maxQueueWait, false, false, nil)
 }
 
 // TryAcquireExclusive attempts a non-blocking exclusive ticket acquisition.
 func TryAcquireExclusive(ctx context.Context, cacheDir string) (*Lease, *abstract.Failure) {
-	lease, _, f := acquireExclusive(ctx, cacheDir, 0, true)
+	lease, _, f := acquireOp(ctx, cacheDir, "exclusive", 0, 0, true, false, nil)
 	return lease, f
-}
-
-func acquireExclusive(ctx context.Context, cacheDir string, maxQueueWait time.Duration, noWait bool) (*Lease, time.Duration, *abstract.Failure) {
-	return acquireLoop(ctx, cacheDir, maxQueueWait, noWait, "exec-wait", "exec", 0, nil, func(st scanState, myID string) bool {
-		return st.sessions == 0 && st.checks == 0 && st.sharedExecs == 0 && st.execs == 0 && isQueueHead(st.oldestExecWaitID, myID)
-	})
 }
 
 // Inspect returns live ticket reservations read-only without modifying cacheDir.
 func Inspect(cacheDir string) (Snapshot, error) {
-	limits, err := LoadHostLimits(cacheDir)
+	return InspectContext(context.Background(), cacheDir)
+}
+
+// InspectContext is Inspect bounded by ctx.
+func InspectContext(ctx context.Context, cacheDir string) (Snapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return Snapshot{}, err
+	}
+	limits, err := loadHostLimits(ctx, cacheDir)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -395,20 +296,56 @@ func Inspect(cacheDir string) (Snapshot, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Snapshot{}, err
 	}
-	st, err := scanTickets(ticketsDir, false)
+	live, err := scanTickets(ctx, ticketsDir, false)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	snap.ActiveChecks, snap.ActiveExecs, snap.ReservedRamMiB, snap.ExclusiveActive = st.checks, st.sharedExecs, st.reserved, st.execs > 0
+	if len(live) == 0 {
+		return snap, nil
+	}
+	var reserved, excl int64
+	tag, err := rattlepolicy.Query(ctx, formatLiveCmd("TI", live), &snap.ActiveChecks, &snap.ActiveExecs, &reserved, &excl)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if tag != "OK" {
+		return Snapshot{}, fmt.Errorf("tickets: reserved RAM overflow or policy error (%s)", tag)
+	}
+	snap.ReservedRamMiB, snap.ExclusiveActive = abstract.MiB(reserved), excl > 0
 	return snap, nil
 }
 
-func acquireLoop(ctx context.Context, cacheDir string, maxWait time.Duration, noWait bool, waitKind, grantKind string, claim abstract.MiB, preCheck func() *abstract.Failure, canGrant func(scanState, string) bool) (*Lease, time.Duration, *abstract.Failure) {
+func acquireOp(ctx context.Context, cacheDir, op string, claim abstract.MiB, maxWait time.Duration, noWait, loadLimits bool, preCheck func() *abstract.Failure) (*Lease, time.Duration, *abstract.Failure) {
 	if ctx == nil || maxWait < 0 {
 		return nil, 0, fail(abstract.ErrInvalidInput, false, "tickets: invalid context or max_queue_wait (%s)", maxWait)
 	}
-	if _, err := checkDir(cacheDir); err != nil {
+	var limits abstract.HostLimits
+	if loadLimits {
+		var err error
+		if limits, err = loadHostLimits(ctx, cacheDir); err != nil {
+			return nil, 0, failErr(err)
+		}
+	} else if _, err := checkDir(cacheDir); err != nil {
 		return nil, 0, failErr(err)
+	}
+	var effRaw int64
+	var waitKind, grantKind string
+	tag, err := rattlepolicy.Query(ctx, fmt.Sprintf("TV %s %d %d", op, claim, limits.MaxTotalRamMiB), &effRaw, &waitKind, &grantKind)
+	if err != nil {
+		return nil, 0, failErr(err)
+	}
+	if tag == "ERR invalid_input" {
+		return nil, 0, fail(abstract.ErrInvalidInput, false, "tickets: invalid claim_mib (%d) for %s", claim, op)
+	}
+	if tag == "ERR total_ram_exceeded" {
+		return nil, 0, fail(abstract.ErrTotalRamExceeded, false, "tickets: claim %d MiB exceeds host max_total_ram_mib %d MiB", claim, limits.MaxTotalRamMiB)
+	}
+	if tag != "OK" {
+		return nil, 0, failErr(fmt.Errorf("tickets: policy TV failed: %s", tag))
+	}
+	eff := abstract.MiB(effRaw)
+	if waitKind == "-" {
+		waitKind = ""
 	}
 	if !flockSupported {
 		return nil, 0, fail(abstract.ErrOther, false, "tickets: file locking is unsupported on this OS")
@@ -477,26 +414,35 @@ func acquireLoop(ctx context.Context, cacheDir string, maxWait time.Duration, no
 				return abort(f)
 			}
 		}
-		st, err := scanTickets(dir, true)
+		live, err := scanTickets(ctx, dir, true)
 		if err != nil {
 			return abort(failErr(err))
 		}
 		if f := failCtx(ctx); f != nil {
 			return abort(f)
 		}
-		if canGrant(st, wid) {
-			lf, _, lp, err := createTicket(dir, grantKind, claim)
+		var grant bool
+		prefix := fmt.Sprintf("TD %s %d %d %d %s", op, claim, limits.MaxTotalRamMiB, limits.MaxConcurrentChecks, rattlepolicy.EncodeHexOrDash([]byte(wid)))
+		tag, err := rattlepolicy.Query(ctx, formatLiveCmd(prefix, live), &grant)
+		if err != nil || tag != "OK" {
+			if err != nil {
+				return abort(failErr(err))
+			}
+			return abort(failErr(fmt.Errorf("tickets: reserved RAM overflow or policy error (%s)", tag)))
+		}
+		if grant {
+			lf, _, lp, err := createTicket(dir, grantKind, eff)
 			if err != nil {
 				return abort(failErr(err))
 			}
 			clearWait()
-			return &Lease{ticketsDir: dir, path: lp, file: lf, claimMiB: claim}, nil, false
+			return &Lease{ticketsDir: dir, path: lp, file: lf, claimMiB: eff}, nil, false
 		}
 		if noWait || (maxWait > 0 && !time.Now().Before(deadline)) {
 			return abort(queueTimeoutFail(noWait, maxWait))
 		}
 		if wf == nil && waitKind != "" {
-			if wf, wid, wp, err = createTicket(dir, waitKind, claim); err != nil {
+			if wf, wid, wp, err = createTicket(dir, waitKind, eff); err != nil {
 				return nil, failErr(err), false
 			}
 		}
@@ -530,6 +476,18 @@ func acquireLoop(ctx context.Context, cacheDir string, maxWait time.Duration, no
 	}
 }
 
+func formatLiveCmd(prefix string, live []liveTicket) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "%s %d", prefix, len(live))
+	for _, t := range live {
+		sb.WriteByte(' ')
+		sb.WriteString(rattlepolicy.EncodeHexOrDash([]byte(t.name)))
+		sb.WriteByte(' ')
+		sb.WriteString(strconv.FormatInt(int64(t.claimMiB), 10))
+	}
+	return sb.String()
+}
+
 func queueTimeoutFail(noWait bool, maxWait time.Duration) *abstract.Failure {
 	if noWait {
 		return fail(abstract.ErrQueueTimedOut, true, "tickets: queue wait budget exhausted")
@@ -537,93 +495,74 @@ func queueTimeoutFail(noWait bool, maxWait time.Duration) *abstract.Failure {
 	return fail(abstract.ErrQueueTimedOut, true, "tickets: queue wait timed out after %s", maxWait)
 }
 
-func parseTicketName(name string) (kind, id string) {
-	if name == gateFileName {
-		return "", ""
-	}
-	stem, ok := strings.CutSuffix(name, ".lock")
-	if !ok {
-		return "", ""
-	}
-	for _, k := range [...]string{".tmp", "exec-wait", "exec-ram", "slot-wait", "session", "exec", "check", "wait"} {
-		if rest, cut := strings.CutPrefix(stem, k+"-"); cut {
-			return k, rest
-		}
-	}
-	return "", ""
-}
-
-func scanTickets(dir string, reap bool) (scanState, error) {
+func scanTickets(ctx context.Context, dir string, reap bool) ([]liveTicket, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return scanState{}, fmt.Errorf("tickets: read dir: %w", err)
+		return nil, fmt.Errorf("tickets: read dir: %w", err)
 	}
-	var st scanState
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "TP %s %d", rattlepolicy.BoolArg(reap), len(entries))
 	for _, e := range entries {
-		name := e.Name()
-		kind, id := parseTicketName(name)
-		if kind == "" || (!reap && kind != "check" && kind != "exec-ram" && kind != "exec") {
+		sb.WriteByte(' ')
+		sb.WriteString(rattlepolicy.EncodeHexOrDash([]byte(e.Name())))
+	}
+	resp, err := rattlepolicy.Call(ctx, sb.String())
+	if err != nil {
+		return nil, err
+	}
+	actions, err := rattlepolicy.ParseOKFields(resp, len(entries))
+	if err != nil {
+		return nil, err
+	}
+	live := make([]liveTicket, 0, len(entries))
+	for i, e := range entries {
+		action := actions[i]
+		if action == "-" {
 			continue
 		}
+		name := e.Name()
 		path := filepath.Join(dir, name)
 		f, err := openNoFollow(path, modeRO)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return scanState{}, fmt.Errorf("tickets: open %s: %w", name, err)
+			return nil, fmt.Errorf("tickets: open %s: %w", name, err)
 		}
-		live, err := flockOp(f, reap, true)
+		held, err := flockOp(f, reap, true)
 		if err != nil {
 			_ = f.Close()
-			return scanState{}, fmt.Errorf("tickets: probe %s: %w", name, err)
+			return nil, fmt.Errorf("tickets: probe %s: %w", name, err)
 		}
-		if !live {
+		if !held {
 			if reap {
 				err = removeHeld(path, f)
 			} else {
 				err = f.Close()
 			}
 			if err != nil {
-				return scanState{}, fmt.Errorf("tickets: reap %s: %w", name, err)
+				return nil, fmt.Errorf("tickets: reap %s: %w", name, err)
 			}
 			continue
 		}
-		if kind == "check" || kind == "exec-ram" {
+		var claim abstract.MiB
+		if action == "check" || action == "exec-ram" {
 			data, rerr := io.ReadAll(io.LimitReader(f, maxTicketSize+1))
 			_ = f.Close()
 			var rec ticketRecord
-			if rerr != nil || len(data) > maxTicketSize || json.Unmarshal(data, &rec) != nil || rec.Kind != kind || rec.ClaimMiB == nil || *rec.ClaimMiB < 0 {
-				return scanState{}, fmt.Errorf("tickets: invalid ticket record in %s", name)
+			if rerr != nil || len(data) > maxTicketSize || json.Unmarshal(data, &rec) != nil || rec.Kind != action || rec.ClaimMiB == nil || *rec.ClaimMiB < 0 {
+				return nil, fmt.Errorf("tickets: invalid ticket record in %s", name)
 			}
-			claim := *rec.ClaimMiB
-			if st.reserved > abstract.MiB(math.MaxInt64)-claim {
-				return scanState{}, fmt.Errorf("tickets: reserved RAM overflow reading %s", name)
-			}
-			st.reserved += claim
-			if kind == "check" {
-				st.checks++
-			} else {
-				st.sharedExecs++
-			}
-			continue
+			claim = *rec.ClaimMiB
+		} else {
+			_ = f.Close()
 		}
-		_ = f.Close()
-		switch kind {
-		case "session":
-			st.sessions++
-		case "exec":
-			st.execs++
-		case "wait":
-			st.oldestWaitID = minID(st.oldestWaitID, id)
-		case "slot-wait":
-			st.oldestSlotWaitID = minID(st.oldestSlotWaitID, id)
-		case "exec-wait":
-			st.execWaits++
-			st.oldestExecWaitID = minID(st.oldestExecWaitID, id)
-		}
+		live = append(live, liveTicket{name: name, claimMiB: claim})
 	}
-	return st, nil
+	return live, nil
 }
 
 func createTicket(dir, kind string, claim abstract.MiB) (*os.File, string, string, error) {
@@ -643,7 +582,6 @@ func createTicket(dir, kind string, claim abstract.MiB) (*os.File, string, strin
 	if _, err = flockOp(f, true, false); err == nil {
 		_, err = f.Write(append(data, '\n'))
 	}
-	// Ephemeral kernel-flock lease: exit drops flock and scanTickets reaps stale files.
 	if err == nil {
 		err = os.Rename(tmp, dst)
 	}
@@ -678,8 +616,6 @@ func openAndLockGate(dir string, mode openMode, nonBlock bool) (*os.File, bool, 
 	return nil, false, errors.New("tickets: gate lock path changed concurrently")
 }
 
-// lockGateBounded honors ctx, noWait, and deadline, always trying one
-// non-blocking probe first so uncontended checks succeed under tiny budgets.
 func lockGateBounded(ctx context.Context, dir string, mode openMode, hasDeadline bool, deadline time.Time, noWait bool) (*os.File, bool, error) {
 	if !noWait && !hasDeadline && ctx.Done() == nil {
 		f, _, err := openAndLockGate(dir, mode, false)
@@ -767,6 +703,12 @@ func fail(kind abstract.ErrorKind, retry bool, format string, a ...any) *abstrac
 }
 
 func failErr(err error) *abstract.Failure {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fail(abstract.ErrTimedOut, true, "tickets: context deadline exceeded while waiting for ticket")
+	}
+	if errors.Is(err, context.Canceled) {
+		return fail(abstract.ErrCanceled, false, "tickets: canceled while waiting for ticket")
+	}
 	if errors.Is(err, ErrInvalidInput) {
 		return fail(abstract.ErrInvalidInput, false, "%s", err.Error())
 	}

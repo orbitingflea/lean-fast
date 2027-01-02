@@ -1927,8 +1927,8 @@ func TestDefaultExecRamMiBConfigAndClamping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadHostConfig env: %v", err)
 	}
-	if cfg.DefaultExecRamMiB != 3072 || EffectiveDefaultExecRamMiB(cfg) != 3072 {
-		t.Fatalf("env default_exec_ram_mib = (%d, eff=%d), want (3072, 3072)", cfg.DefaultExecRamMiB, EffectiveDefaultExecRamMiB(cfg))
+	if eff, err := EffectiveDefaultExecRamMiB(cfg); err != nil || cfg.DefaultExecRamMiB != 3072 || eff != 3072 {
+		t.Fatalf("env default_exec_ram_mib = (%d, eff=%d, err=%v), want (3072, 3072, nil)", cfg.DefaultExecRamMiB, eff, err)
 	}
 
 	writeLimits(t, dir, `{"max_total_ram_mib": 16384, "default_exec_ram_mib": 2048}`)
@@ -1936,8 +1936,8 @@ func TestDefaultExecRamMiBConfigAndClamping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadHostConfig host.json: %v", err)
 	}
-	if cfg.DefaultExecRamMiB != 2048 || EffectiveDefaultExecRamMiB(cfg) != 2048 {
-		t.Fatalf("host.json default_exec_ram_mib = (%d, eff=%d), want (2048, 2048)", cfg.DefaultExecRamMiB, EffectiveDefaultExecRamMiB(cfg))
+	if eff, err := EffectiveDefaultExecRamMiB(cfg); err != nil || cfg.DefaultExecRamMiB != 2048 || eff != 2048 {
+		t.Fatalf("host.json default_exec_ram_mib = (%d, eff=%d, err=%v), want (2048, 2048, nil)", cfg.DefaultExecRamMiB, eff, err)
 	}
 
 	for _, tc := range []struct {
@@ -1952,8 +1952,8 @@ func TestDefaultExecRamMiBConfigAndClamping(t *testing.T) {
 		{"explicit_under_total", HostConfig{Limits: abstract.HostLimits{MaxTotalRamMiB: 16384}, DefaultExecRamMiB: 8192}, 8192},
 		{"explicit_without_total", HostConfig{DefaultExecRamMiB: 2048}, 2048},
 	} {
-		if got := EffectiveDefaultExecRamMiB(tc.cfg); got != tc.want {
-			t.Errorf("%s: EffectiveDefaultExecRamMiB = %d, want %d", tc.name, got, tc.want)
+		if got, err := EffectiveDefaultExecRamMiB(tc.cfg); err != nil || got != tc.want {
+			t.Errorf("%s: EffectiveDefaultExecRamMiB = (%d, %v), want (%d, nil)", tc.name, got, err, tc.want)
 		}
 	}
 }

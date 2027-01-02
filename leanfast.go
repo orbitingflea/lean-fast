@@ -15,6 +15,7 @@ import (
 	"github.com/orbitingflea/lean-fast/internal/deps"
 	"github.com/orbitingflea/lean-fast/internal/fsutil"
 	"github.com/orbitingflea/lean-fast/internal/memgate"
+	"github.com/orbitingflea/lean-fast/internal/rattlepolicy"
 	"github.com/orbitingflea/lean-fast/internal/runner"
 	"github.com/orbitingflea/lean-fast/internal/store"
 	"github.com/orbitingflea/lean-fast/internal/tickets"
@@ -49,6 +50,7 @@ var Status abstract.StatusFn = runStatus
 var Clean abstract.CleanFn = runClean
 
 func runCheck(ctx context.Context, cfg abstract.Config, req abstract.CheckRequest) abstract.CheckResult {
+	defer rattlepolicy.CloseIdle()
 	if ctx == nil {
 		return abstract.CheckResult{Failure: invalidInput("context must not be nil")}
 	}
@@ -67,6 +69,7 @@ func execFail(f *abstract.Failure) abstract.ExecResult {
 }
 
 func runExec(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest) abstract.ExecResult {
+	defer rattlepolicy.CloseIdle()
 	if fail := validateConfig(ctx, cfg, cfg.CacheDir, cfg.DepCacheDir); fail != nil {
 		return execFail(fail)
 	}
@@ -82,7 +85,7 @@ func runExec(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest)
 		return execFail(fail)
 	}
 	cfg.CacheDir = abstract.DirPath(cacheDir)
-	hostCfg, err := tickets.LoadHostConfig(cacheDir)
+	hostCfg, err := tickets.LoadHostConfigContext(ctx, cacheDir)
 	if err != nil {
 		return execFail(classifyTicketsError(err))
 	}
@@ -91,7 +94,10 @@ func runExec(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest)
 		return runExecMemgate(ctx, cfg, req, hostCfg, mg)
 	}
 
-	defaultMaxRam := tickets.EffectiveDefaultExecRamMiB(hostCfg)
+	defaultMaxRam, err := tickets.EffectiveDefaultExecRamMiB(hostCfg)
+	if err != nil {
+		return execFail(classifyTicketsError(err))
+	}
 	effectiveMaxRam := req.MaxRamMiB
 	if effectiveMaxRam == 0 {
 		effectiveMaxRam = defaultMaxRam
@@ -264,6 +270,7 @@ func runFetchDeps(ctx context.Context, cfg abstract.Config, req abstract.FetchDe
 }
 
 func runStatus(ctx context.Context, cfg abstract.Config) abstract.StatusResult {
+	defer rattlepolicy.CloseIdle()
 	if fail := validateConfig(ctx, cfg, cfg.ProjectDir, cfg.CacheDir, cfg.DepCacheDir); fail != nil {
 		return abstract.StatusResult{Failure: fail}
 	}
@@ -280,7 +287,7 @@ func runStatus(ctx context.Context, cfg abstract.Config) abstract.StatusResult {
 		return abstract.StatusResult{Failure: fail}
 	}
 
-	snap, err := tickets.Inspect(cacheDir)
+	snap, err := tickets.InspectContext(ctx, cacheDir)
 	if err != nil {
 		return abstract.StatusResult{Failure: classifyTicketsError(err)}
 	}
@@ -321,6 +328,7 @@ func runStatus(ctx context.Context, cfg abstract.Config) abstract.StatusResult {
 }
 
 func runClean(ctx context.Context, cfg abstract.Config, req abstract.CleanRequest) abstract.CleanResult {
+	defer rattlepolicy.CloseIdle()
 	if fail := validateConfig(ctx, cfg, cfg.ProjectDir, cfg.CacheDir, cfg.DepCacheDir); fail != nil {
 		return abstract.CleanResult{Failure: fail}
 	}
@@ -573,6 +581,9 @@ func contextFailure(err error, op string) *abstract.Failure {
 }
 
 func classifyTicketsError(err error) *abstract.Failure {
+	if f := contextFailure(err, "tickets"); f != nil {
+		return f
+	}
 	if errors.Is(err, tickets.ErrInvalidInput) {
 		return &abstract.Failure{Kind: abstract.ErrInvalidInput, Message: err.Error()}
 	}
