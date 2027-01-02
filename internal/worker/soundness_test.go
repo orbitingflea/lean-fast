@@ -342,6 +342,10 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 			"abbrev K := Bool\nopaque wrap (α : Type) (x : α) : α := x\naxiom wrap_eq (α : Type) (x : α) : wrap α x = x\ntheorem simp_wrap (x : K) : wrap K x = x := wrap_eq K x\nattribute [simp] simp_wrap\n",
 			"abbrev K := Nat\nopaque wrap (α : Type) (x : α) : α := x\naxiom wrap_eq (α : Type) (x : α) : wrap α x = x\ntheorem simp_wrap (x : K) : wrap K x = x := wrap_eq K x\nattribute [simp] simp_wrap\n",
 			"theorem useAttrSimp (h : wrap Nat 0 = 1) : wrap Nat (0 + 0) = 1 := by\n  simp\n  exact h\n"},
+		{"multi_target_attribute_ext",
+			"abbrev K := Bool\nstructure S where\n  a : Nat\n@[ext] structure Box (α : Type) where\n  val : α\naxiom my_ext (x y : Box K) : x = y\nattribute [ext (iff := false)] S my_ext\n",
+			"abbrev K := Nat\nstructure S where\n  a : Nat\n@[ext] structure Box (α : Type) where\n  val : α\naxiom my_ext (x y : Box K) : x = y\nattribute [ext (iff := false)] S my_ext\n",
+			"theorem useExt (x y : Box Nat) (h : x.val = y.val) : x = y := by\n  ext\n  exact h\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			proofs := make(map[string]string)
@@ -381,6 +385,33 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		r2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("by exact wrap_eq K x"))
 		if !r2.OK || r2.TheoremHits != 1 {
 			t.Fatalf("proof-only edit of @[simp] theorem should preserve downstream hit, ok=%v hits=%d diags=%+v", r2.OK, r2.TheoremHits, r2.Diags)
+		}
+	})
+
+	t.Run("plain_theorem_def_edit_preserves_unrelated_downstream_hits", func(t *testing.T) {
+		proofs := make(map[string]string)
+		mkSrc := func(body string) string {
+			return strings.Join([]string{
+				"def helper (n : Nat) : Nat := " + body,
+				"theorem t1 : helper 0 = 1 := by",
+				"  unfold helper",
+				"  rfl",
+				"theorem t2 : 2 + 2 = 4 := by rfl",
+				"theorem t3 : 3 + 3 = 6 := by rfl",
+				"theorem t4 : 4 + 4 = 8 := by rfl",
+				"",
+			}, "\n")
+		}
+		r1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("n + 1"))
+		if !r1.OK || r1.TheoremsTotal != 4 || len(proofs) < 4 {
+			t.Fatalf("v1 should pass and store 4 proofs, ok=%v total=%d stored=%d diags=%+v", r1.OK, r1.TheoremsTotal, len(proofs), r1.Diags)
+		}
+		r2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("1 + n"))
+		if !r2.OK || r2.TheoremHits != 3 {
+			t.Fatalf("editing def used only in plain non-rfl theorem should preserve 3 downstream hits, ok=%v hits=%d diags=%+v", r2.OK, r2.TheoremHits, r2.Diags)
+		}
+		if r1.ModuleAutomationHash != r2.ModuleAutomationHash {
+			t.Fatalf("plain non-rfl theorem edit should not change module_automation_hash (%s != %s)", r1.ModuleAutomationHash, r2.ModuleAutomationHash)
 		}
 	})
 

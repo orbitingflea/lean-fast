@@ -229,7 +229,7 @@ def runCheck
     let cls := classifyCommand cmdStx sc parseHadErr
 
     match cls with
-    | .stubbableTheorem hdrDigest doclessDigest =>
+    | .stubbableTheorem hdrDigest doclessDigest hasAuto =>
       let preEnv := cstate.env
       theoremsTotal := theoremsTotal + 1
       let (anchorByte, clampedEnd) :=
@@ -250,7 +250,8 @@ def runCheck
               localModIdxs loopMemoRef cands cancelTk then
             theoremHits := theoremHits + 1
             hitDone := true
-            addedNames := hitRec.addedDecls.map (·.name)
+            if hasAuto then
+              addedNames := hitRec.addedDecls.map (·.name)
             cstate := stAfter
             for (dn, axs) in hitRec.declAxioms do
               localAxiomOverlay := localAxiomOverlay.insert dn axs
@@ -269,7 +270,8 @@ def runCheck
           break
         cstate := stAfter
         optsDirty := true
-        addedNames := (collectNewMainDecls preEnv cstate.env).map (·.name)
+        if hasAuto then
+          addedNames := (collectNewMainDecls preEnv cstate.env).map (·.name)
         let miss? : Option DeferredMiss :=
           if !allowCacheUse || parseHadErr || raw.syncErr then none
           else some { keyHex, anchorByte, clampedEnd, surfaceConsts }
@@ -281,8 +283,9 @@ def runCheck
       hb := HashBuf.putRaw32 hb fileAutoDigest
       hb := HashBuf.putRaw32 hb scopeFp
       hb := HashBuf.putRaw32 hb hdrDigest
-      hb ← foldTrackedConstSigs hb (cstate.env.setExporting false) (cstate.env.setExporting true)
-        localModIdxs loopMemoRef addedNames
+      if hasAuto then
+        hb ← foldTrackedConstSigs hb (cstate.env.setExporting false) (cstate.env.setExporting true)
+          localModIdxs loopMemoRef addedNames
       fileAutoDigest := sha256 hb
 
     | .pureNoop | .plainValueDecl | .automationMutator _ _ =>
@@ -307,7 +310,9 @@ def runCheck
           loopMemoRef.set {}
         let addedTop := collectNewMainDecls preEnv cstate.env
         let targetNames :=
-          if !addedTop.isEmpty then
+          if isAttributeCmd cmdStx then
+            addedTop.map (·.name) ++ (computeIdentResolutionHashAndSurfaceConsts cstate.env sc cmdStx).2
+          else if !addedTop.isEmpty then
             addedTop.map (·.name)
           else
             (computeIdentResolutionHashAndSurfaceConsts cstate.env sc cmdStx).2
