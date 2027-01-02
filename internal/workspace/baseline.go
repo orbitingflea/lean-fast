@@ -485,8 +485,10 @@ func classifyBaselinePrivateDeps(pm *PlannedModule, canonLocalDeps []string) (al
 	if len(pm.Header.Imports) > 0 && len(canonLocalDeps) > 0 {
 		var impAll []string
 		for _, imp := range pm.Header.Imports {
-			if imp.ImportAll && slices.Contains(canonLocalDeps, imp.Module) {
-				impAll = append(impAll, imp.Module)
+			if imp.ImportAll {
+				if _, ok := slices.BinarySearch(canonLocalDeps, imp.Module); ok {
+					impAll = append(impAll, imp.Module)
+				}
 			}
 		}
 		importAllDeps = canonicalUniqueStrings(impAll)
@@ -498,6 +500,17 @@ func classifyBaselinePrivateDeps(pm *PlannedModule, canonLocalDeps []string) (al
 			}
 		}
 		importAllDeps = impAll
+	}
+
+	if pm.derivedPrivateExact &&
+		pm.Header.IsModule == pm.derivedIsModule &&
+		len(pm.LocalDeps) == pm.derivedLocalLen &&
+		len(pm.TransitiveDeps) == pm.derivedTransLen &&
+		len(pm.PrivateExportDeps) == pm.derivedPrivLen {
+		return pm.derivedAllPrivate, importAllDeps, false
+	}
+	if pm.Header.IsModule && len(pm.Header.Imports) > 0 {
+		return false, importAllDeps, false
 	}
 
 	privCount := 0
@@ -579,6 +592,7 @@ func snapshotMatchesModule(
 	var allReach map[string]struct{}
 	var privReach map[string]struct{}
 	var prevLocalSet map[string]struct{}
+	needAllReach := prev.AllDepsPrivate || prev.InspectsAxioms || prev.PrintsProofs
 	if prev.CheckedGen > 0 {
 		if prev.InspectsAxioms != info.inspectsAxioms ||
 			prev.PrintsProofs != info.printsProofs ||
@@ -588,21 +602,23 @@ func snapshotMatchesModule(
 			return false
 		}
 		if snap.file != nil {
-			allReach = make(map[string]struct{}, len(pm.TransitiveDeps)+4)
-			var queue []string
-			enqAll := func(deps []string) {
-				for _, d := range deps {
-					if _, seen := allReach[d]; !seen {
-						allReach[d] = struct{}{}
-						queue = append(queue, d)
+			if needAllReach {
+				allReach = make(map[string]struct{}, len(pm.TransitiveDeps)+4)
+				var queue []string
+				enqAll := func(deps []string) {
+					for _, d := range deps {
+						if _, seen := allReach[d]; !seen {
+							allReach[d] = struct{}{}
+							queue = append(queue, d)
+						}
 					}
 				}
-			}
-			enqAll(prev.LocalDeps)
-			for head := 0; head < len(queue); head++ {
-				if dRec, ok := snap.file.Modules[queue[head]]; ok {
-					ld, _, _ := depsAtGen(dRec, prev.CheckedGen)
-					enqAll(ld)
+				enqAll(prev.LocalDeps)
+				for head := 0; head < len(queue); head++ {
+					if dRec, ok := snap.file.Modules[queue[head]]; ok {
+						ld, _, _ := depsAtGen(dRec, prev.CheckedGen)
+						enqAll(ld)
+					}
 				}
 			}
 			if !prev.AllDepsPrivate {
@@ -693,9 +709,12 @@ func snapshotMatchesModule(
 	}
 
 	if prev.CheckedGen > 0 {
-		transSet := make(map[string]struct{}, len(pm.TransitiveDeps))
-		for _, td := range pm.TransitiveDeps {
-			transSet[td] = struct{}{}
+		var transSet map[string]struct{}
+		if needAllReach || len(prev.UpstreamAxiomDigests) > 0 || len(prev.UpstreamSourceHashes) > 0 {
+			transSet = make(map[string]struct{}, len(pm.TransitiveDeps))
+			for _, td := range pm.TransitiveDeps {
+				transSet[td] = struct{}{}
+			}
 		}
 		for d := range allReach {
 			if _, inExp := expDeps[d]; !inExp {
@@ -961,58 +980,86 @@ func (b *BaselineStore) Update(
 		}
 	}
 
-	var subtreeMatch map[string]bool
-	var nodePubChg map[string]uint64
-	var subDepsChg map[string]uint64
-	var subPrivChg map[string]uint64
-	var subImpAllChg map[string]uint64
-	var subAxChg map[string]uint64
-	var subSrcChg map[string]uint64
+	type baselineNodeState struct {
+		selfMatch      bool
+		pubMatch       bool
+		privMatch      bool
+		subPrivMatch   bool
+		subImpAllMatch bool
+		subAxMatch     bool
+		subSrcMatch    bool
+		pubChg         uint64
+		privChg        uint64
+		subDepsChg     uint64
+		subPrivChg     uint64
+		subImpAllChg   uint64
+		subAxChg       uint64
+		subSrcChg      uint64
+	}
+	var nodeStates map[string]baselineNodeState
 	if existed && existing.Version == baselineSchemaVersion {
-		subtreeMatch = make(map[string]bool, totalPlanned)
-		nodePubChg = make(map[string]uint64, totalPlanned)
-		subDepsChg = make(map[string]uint64, totalPlanned)
-		subPrivChg = make(map[string]uint64, totalPlanned)
-		subImpAllChg = make(map[string]uint64, totalPlanned)
-		subAxChg = make(map[string]uint64, totalPlanned)
-		subSrcChg = make(map[string]uint64, totalPlanned)
+		nodeStates = make(map[string]baselineNodeState, totalPlanned)
 		for _, mod := range orderedMods {
 			info := infos[mod]
 			rec, hasRec := existing.Modules[mod]
-			selfMatch := hasRec && info.hasRes &&
-				rec.OleanExportHash == info.res.OleanExportHash &&
-				rec.effectivePrivateExportHash() == info.res.effectivePrivateExportHash() &&
-				rec.AxiomDigest == info.res.AxiomDigest &&
-				rec.SourceHash == effectiveSourceHash(info.pm, info.res) &&
-				rec.AllDepsPrivate == info.allPriv &&
-				slices.Equal(rec.LocalDeps, info.localDeps) &&
-				slices.Equal(rec.ImportAllDeps, info.importAllDeps)
-			subMatch := selfMatch
+			pubMatch := hasRec && info.hasRes && rec.OleanExportHash == info.res.OleanExportHash
+			privMatch := hasRec && info.hasRes && rec.effectivePrivateExportHash() == info.res.effectivePrivateExportHash()
+			axMatch := hasRec && info.hasRes && rec.AxiomDigest == info.res.AxiomDigest
+			srcMatch := hasRec && info.hasRes && rec.SourceHash == effectiveSourceHash(info.pm, info.res)
+			localDepsMatch := hasRec && slices.Equal(rec.LocalDeps, info.localDeps)
+			impAllDepsMatch := hasRec && slices.Equal(rec.ImportAllDeps, info.importAllDeps)
+			selfMatch := pubMatch && privMatch && axMatch && srcMatch &&
+				localDepsMatch && impAllDepsMatch && rec.AllDepsPrivate == info.allPriv
+
 			var pub, priv, ax, src, deps uint64
 			if hasRec {
 				pub, priv, ax, src, deps = recordChangeGens(rec)
 			}
+			sPrivMatch := privMatch && localDepsMatch
+			sAxMatch := axMatch && localDepsMatch
+			sSrcMatch := srcMatch && localDepsMatch
 			sDeps, sPriv, sAx, sSrc := deps, priv, ax, src
 			for _, d := range info.localDeps {
-				if !subtreeMatch[d] {
-					subMatch = false
+				ds := nodeStates[d]
+				if !ds.subPrivMatch {
+					sPrivMatch = false
 				}
-				sDeps = max(sDeps, subDepsChg[d])
-				sPriv = max(sPriv, subPrivChg[d])
-				sAx = max(sAx, subAxChg[d])
-				sSrc = max(sSrc, subSrcChg[d])
+				if !ds.subAxMatch {
+					sAxMatch = false
+				}
+				if !ds.subSrcMatch {
+					sSrcMatch = false
+				}
+				sDeps = max(sDeps, ds.subDepsChg)
+				sPriv = max(sPriv, ds.subPrivChg)
+				sAx = max(sAx, ds.subAxChg)
+				sSrc = max(sSrc, ds.subSrcChg)
 			}
+			sImpAllMatch := privMatch && impAllDepsMatch
 			sImpAll := max(priv, deps)
 			for _, d := range info.importAllDeps {
-				sImpAll = max(sImpAll, subImpAllChg[d])
+				ds := nodeStates[d]
+				if !ds.subImpAllMatch {
+					sImpAllMatch = false
+				}
+				sImpAll = max(sImpAll, ds.subImpAllChg)
 			}
-			subtreeMatch[mod] = subMatch
-			nodePubChg[mod] = pub
-			subDepsChg[mod] = sDeps
-			subPrivChg[mod] = sPriv
-			subImpAllChg[mod] = sImpAll
-			subAxChg[mod] = sAx
-			subSrcChg[mod] = sSrc
+			nodeStates[mod] = baselineNodeState{
+				selfMatch:      selfMatch,
+				pubMatch:       pubMatch,
+				privMatch:      privMatch,
+				subPrivMatch:   sPrivMatch,
+				subImpAllMatch: sImpAllMatch,
+				subAxMatch:     sAxMatch,
+				subSrcMatch:    sSrcMatch,
+				pubChg:         pub,
+				privChg:        priv,
+				subDepsChg:     sDeps,
+				subPrivChg:     sPriv,
+				subImpAllChg:   sImpAll,
+				subAxChg:       sAx,
+				subSrcChg:      sSrc,
+			}
 		}
 	}
 
@@ -1068,7 +1115,7 @@ func (b *BaselineStore) Update(
 		}
 		prev, hasPrev := existing.Modules[mod]
 		if existed && hasPrev && !prev.DepOnly && !(prev.CheckedGen == 0 && canCompactLegacy(info)) {
-			if subtreeMatch != nil &&
+			if nodeStates != nil &&
 				!prev.hasOverrides() &&
 				!info.irregularPriv &&
 				!(len(info.localDeps) == 0 && len(info.pm.TransitiveDeps) > 0) &&
@@ -1077,31 +1124,62 @@ func (b *BaselineStore) Update(
 				prev.CleanGitHead == cleanHead &&
 				prev.InspectsAxioms == info.inspectsAxioms &&
 				prev.PrintsProofs == info.printsProofs &&
-				subtreeMatch[mod] {
+				nodeStates[mod].selfMatch {
+				depsMatch := true
 				var reqGen uint64
 				if info.allPriv {
 					for _, d := range info.localDeps {
-						reqGen = max(reqGen, subDepsChg[d], subPrivChg[d])
+						ds := nodeStates[d]
+						if !ds.subPrivMatch {
+							depsMatch = false
+							break
+						}
+						reqGen = max(reqGen, ds.subDepsChg, ds.subPrivChg)
 					}
 				} else {
 					for _, d := range info.localDeps {
-						reqGen = max(reqGen, nodePubChg[d])
+						ds := nodeStates[d]
+						if !ds.pubMatch || (!info.pm.Header.IsModule && !ds.privMatch) {
+							depsMatch = false
+							break
+						}
+						reqGen = max(reqGen, ds.pubChg)
+						if !info.pm.Header.IsModule {
+							reqGen = max(reqGen, ds.privChg)
+						}
 					}
-					for _, d := range info.importAllDeps {
-						reqGen = max(reqGen, subImpAllChg[d])
+					if depsMatch {
+						for _, d := range info.importAllDeps {
+							ds := nodeStates[d]
+							if !ds.subImpAllMatch {
+								depsMatch = false
+								break
+							}
+							reqGen = max(reqGen, ds.subImpAllChg)
+						}
 					}
 				}
-				if info.inspectsAxioms {
+				if depsMatch && info.inspectsAxioms {
 					for _, d := range info.localDeps {
-						reqGen = max(reqGen, subDepsChg[d], subAxChg[d])
+						ds := nodeStates[d]
+						if !ds.subAxMatch {
+							depsMatch = false
+							break
+						}
+						reqGen = max(reqGen, ds.subDepsChg, ds.subAxChg)
 					}
 				}
-				if info.printsProofs {
+				if depsMatch && info.printsProofs {
 					for _, d := range info.localDeps {
-						reqGen = max(reqGen, subDepsChg[d], subSrcChg[d])
+						ds := nodeStates[d]
+						if !ds.subSrcMatch {
+							depsMatch = false
+							break
+						}
+						reqGen = max(reqGen, ds.subDepsChg, ds.subSrcChg)
 					}
 				}
-				if prev.CheckedGen >= reqGen {
+				if depsMatch && prev.CheckedGen >= reqGen {
 					continue
 				}
 				if snapshotMatchesModule(getExistingSnap(), prev, info, resolved, head, cleanHead) {

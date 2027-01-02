@@ -156,6 +156,7 @@ func levelModuleGraph(nodes map[string]*PlannedModule) ([][]string, error) {
 	}
 
 	for uid, pm := range nodeByID {
+		wasEmpty := len(pm.PrivateExportDeps) == 0
 		if !pm.Header.IsModule {
 			if cnt := transCounts[uid]; cnt > 0 {
 				if pm.PrivateExportDeps == nil {
@@ -165,21 +166,36 @@ func levelModuleGraph(nodes map[string]*PlannedModule) ([][]string, error) {
 					pm.PrivateExportDeps[td] = true
 				}
 			}
-			continue
-		}
-		if privBits == nil {
-			continue
-		}
-		bitsRow := privBits[uid*words : (uid+1)*words]
-		if cnt := countBitset(bitsRow); cnt > 0 {
-			if pm.PrivateExportDeps == nil {
-				pm.PrivateExportDeps = make(map[string]bool, cnt)
+			if wasEmpty {
+				pm.derivedPrivateExact = true
+				pm.derivedAllPrivate = transCounts[uid] > 0
+				pm.derivedIsModule = false
+				pm.derivedLocalLen = len(pm.LocalDeps)
+				pm.derivedTransLen = len(pm.TransitiveDeps)
+				pm.derivedPrivLen = len(pm.PrivateExportDeps)
 			}
-			for wi, w := range bitsRow {
-				for base := wi << 6; w != 0; w &= w - 1 {
-					pm.PrivateExportDeps[allNames[base+bits.TrailingZeros64(w)]] = true
+			continue
+		}
+		if privBits != nil {
+			bitsRow := privBits[uid*words : (uid+1)*words]
+			if cnt := countBitset(bitsRow); cnt > 0 {
+				if pm.PrivateExportDeps == nil {
+					pm.PrivateExportDeps = make(map[string]bool, cnt)
+				}
+				for wi, w := range bitsRow {
+					for base := wi << 6; w != 0; w &= w - 1 {
+						pm.PrivateExportDeps[allNames[base+bits.TrailingZeros64(w)]] = true
+					}
 				}
 			}
+		}
+		if wasEmpty {
+			pm.derivedPrivateExact = true
+			pm.derivedAllPrivate = false
+			pm.derivedIsModule = true
+			pm.derivedLocalLen = len(pm.LocalDeps)
+			pm.derivedTransLen = len(pm.TransitiveDeps)
+			pm.derivedPrivLen = len(pm.PrivateExportDeps)
 		}
 	}
 	return levelNames, nil

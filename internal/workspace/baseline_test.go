@@ -2129,6 +2129,287 @@ func TestBaselineStoreSourceOnlyEditFastPathOnNonModuleChain(t *testing.T) {
 	}
 }
 
+func TestBaselineStoreBottomSourceEditKeepsUnchangedModuleChainCompact(t *testing.T) {
+	plan, okMods, resolved := buildSyntheticChainPlan(80, true)
+	wtDir := t.TempDir()
+	layout := &ProjectLayout{OverlayRoot: OverlayDir(wtDir)}
+	plan.Layout = layout
+	hashesPath := filepath.Join(wtDir, "last_hashes.json")
+
+	store := NewBaselineStore()
+	store.Update(layout, plan, okMods, resolved)
+	beforeRaw, ok := store.readFile(hashesPath)
+	if !ok {
+		t.Fatal("failed to read initial baseline")
+	}
+	genBefore := beforeRaw.Modules["Demo.C0079"].CheckedGen
+
+	edited := mapsCloneResolved(resolved)
+	r0 := edited["Demo.C0000"]
+	r0.SourceHash = "source-only-edit"
+	edited["Demo.C0000"] = r0
+	store.Update(layout, plan, okMods, edited)
+
+	afterRaw, ok := store.readFile(hashesPath)
+	if !ok {
+		t.Fatal("failed to read updated baseline")
+	}
+	if afterRaw.Modules["Demo.C0000"].SourceHash != "source-only-edit" {
+		t.Fatalf("bottom source hash = %q, want source-only-edit", afterRaw.Modules["Demo.C0000"].SourceHash)
+	}
+	if afterRaw.Modules["Demo.C0079"].CheckedGen != genBefore {
+		t.Fatalf("unchanged module importer CheckedGen = %d, want %d", afterRaw.Modules["Demo.C0079"].CheckedGen, genBefore)
+	}
+
+	r0.PrivateExportHash = "priv-only-edit"
+	edited["Demo.C0000"] = r0
+	store.Update(layout, plan, okMods, edited)
+	afterPrivRaw, ok := store.readFile(hashesPath)
+	if !ok {
+		t.Fatal("failed to read baseline after private-only edit")
+	}
+	if afterPrivRaw.Modules["Demo.C0000"].effectivePrivateExportHash() != "priv-only-edit" {
+		t.Fatalf("bottom private hash = %q, want priv-only-edit", afterPrivRaw.Modules["Demo.C0000"].effectivePrivateExportHash())
+	}
+	if afterPrivRaw.Modules["Demo.C0079"].CheckedGen != genBefore {
+		t.Fatalf("plain module importer CheckedGen after private-only edit = %d, want %d", afterPrivRaw.Modules["Demo.C0079"].CheckedGen, genBefore)
+	}
+
+	plan.Levels[79][0].PrintsProofs = true
+	store.Update(layout, plan, okMods, edited)
+	snap := NewBaselineStore().Load(layout)
+	if got, ok := snap.ObservedSourceHash("Demo.C0079", "Demo.C0000"); !ok || got != "source-only-edit" {
+		t.Fatalf("top proof printer ObservedSourceHash = (%q, %v), want (source-only-edit, true)", got, ok)
+	}
+
+	nonModPlan, nonModOK, nonModRes := buildSyntheticChainPlan(6, false)
+	pmTop := &nonModPlan.Levels[5][0]
+	allPriv, _, irregular := classifyBaselinePrivateDeps(pmTop, canonicalUniqueStrings(pmTop.LocalDeps))
+	if !allPriv || irregular {
+		t.Fatalf("derived non-module chain top classified as allPriv=%v irregular=%v, want true/false", allPriv, irregular)
+	}
+	pmTop.PrivateExportDeps = map[string]bool{"Demo.C0000": true}
+	allPrivMut, _, irregularMut := classifyBaselinePrivateDeps(pmTop, canonicalUniqueStrings(pmTop.LocalDeps))
+	if allPrivMut || !irregularMut {
+		t.Fatalf("mutated PrivateExportDeps classified as allPriv=%v irregular=%v, want false/true", allPrivMut, irregularMut)
+	}
+	_ = nonModOK
+	_ = nonModRes
+}
+
+func TestMergeBaselineFilesShadowedDepOnlyStaysCompactAcrossChainAndV1Donor(t *testing.T) {
+	const chainLen = 60
+	donor := &baselineFile{
+		Version: baselineSchemaVersion,
+		Gen:     5,
+		Modules: map[string]baselineRecord{
+			"Demo.C0000": {
+				OleanExportHash: "pub-donor-0",
+				SourceHash:      "src-donor-0",
+				CheckedGen:      5,
+				AllDepsPrivate:  true,
+			},
+			"Demo.DonorConsumer": {
+				OleanExportHash: "pub-donor-consumer",
+				SourceHash:      "src-donor-consumer",
+				CheckedGen:      5,
+				AllDepsPrivate:  true,
+				LocalDeps:       []string{"Demo.C0000"},
+			},
+		},
+	}
+	local := &baselineFile{
+		Version: baselineSchemaVersion,
+		Gen:     2,
+		Modules: make(map[string]baselineRecord, chainLen),
+	}
+	local.Modules["Demo.C0000"] = baselineRecord{
+		OleanExportHash: "pub-local-0-v2",
+		SourceHash:      "src-local-0-v2",
+		DepOnly:         true,
+		AllDepsPrivate:  true,
+		HashHistory: []baselineHashSpan{
+			{UntilGen: 2, OleanExportHash: "pub-local-0-v1", SourceHash: "src-local-0-v1"},
+		},
+	}
+	for i := 1; i < chainLen; i++ {
+		mod := fmt.Sprintf("Demo.C%04d", i)
+		prev := fmt.Sprintf("Demo.C%04d", i-1)
+		gen := uint64(2)
+		if i == 1 {
+			gen = 1
+		}
+		local.Modules[mod] = baselineRecord{
+			OleanExportHash: fmt.Sprintf("pub-%d", i),
+			SourceHash:      fmt.Sprintf("src-%d", i),
+			CheckedGen:      gen,
+			AllDepsPrivate:  true,
+			LocalDeps:       []string{prev},
+		}
+	}
+
+	merged := mergeBaselineFiles(donor, local, "", "", false, "")
+	for i := 1; i < chainLen; i++ {
+		mod := fmt.Sprintf("Demo.C%04d", i)
+		rec := merged.Modules[mod]
+		if rec.CheckedGen == 0 || rec.hasOverrides() {
+			t.Fatalf("%s lost compact epoch representation: CheckedGen=%d overrides=%v", mod, rec.CheckedGen, rec.hasOverrides())
+		}
+	}
+	snap := newBaselineSnapshot(merged)
+	if mb, ok := snap.Get("Demo.C0000"); !ok || mb.OleanExportHash != "pub-donor-0" {
+		t.Fatalf("Get(Demo.C0000) = (%+v, %v), want donor pub-donor-0", mb, ok)
+	}
+	if h, isPriv, ok := snap.ObservedExportHash("Demo.DonorConsumer", "Demo.C0000"); !ok || !isPriv || h != "pub-donor-0" {
+		t.Fatalf("donor consumer observed (%q, %v, %v), want (pub-donor-0, true, true)", h, isPriv, ok)
+	}
+	if h, isPriv, ok := snap.ObservedExportHash("Demo.C0001", "Demo.C0000"); !ok || !isPriv || h != "pub-local-0-v1" {
+		t.Fatalf("C0001 observed (%q, %v, %v), want (pub-local-0-v1, true, true)", h, isPriv, ok)
+	}
+	if h, isPriv, ok := snap.ObservedExportHash("Demo.C0059", "Demo.C0000"); !ok || !isPriv || h != "pub-local-0-v2" {
+		t.Fatalf("C0059 observed (%q, %v, %v), want (pub-local-0-v2, true, true)", h, isPriv, ok)
+	}
+
+	legacyDonor := &baselineFile{
+		Version: 1,
+		Modules: map[string]baselineRecord{
+			"Demo.C0000": {
+				OleanExportHash: "pub-v1-donor-0",
+				SourceHash:      "src-v1-donor-0",
+			},
+			"Demo.LegacyConsumer": {
+				OleanExportHash:      "pub-v1-consumer",
+				PrivateExportDeps:    map[string]bool{"Demo.C0000": true},
+				UpstreamExportHashes: map[string]string{"Demo.C0000": "pub-v1-donor-0"},
+			},
+		},
+	}
+	mergedLegacy := mergeBaselineFiles(legacyDonor, local, "", "", false, "")
+	snapLegacy := newBaselineSnapshot(mergedLegacy)
+	if mb, ok := snapLegacy.Get("Demo.C0000"); !ok || mb.OleanExportHash != "pub-v1-donor-0" {
+		t.Fatalf("legacy Get(Demo.C0000) = (%+v, %v), want pub-v1-donor-0", mb, ok)
+	}
+	if h, isPriv, ok := snapLegacy.ObservedExportHash("Demo.LegacyConsumer", "Demo.C0000"); !ok || !isPriv || h != "pub-v1-donor-0" {
+		t.Fatalf("legacy consumer observed (%q, %v, %v), want (pub-v1-donor-0, true, true)", h, isPriv, ok)
+	}
+	if h, isPriv, ok := snapLegacy.ObservedExportHash("Demo.C0059", "Demo.C0000"); !ok || !isPriv || h != "pub-local-0-v2" {
+		t.Fatalf("v2 consumer over legacy donor observed (%q, %v, %v), want (pub-local-0-v2, true, true)", h, isPriv, ok)
+	}
+}
+
+func TestBaselineStoreShadowedDepOnlyMaterializeAndCatchUpGC(t *testing.T) {
+	donorRepo := t.TempDir()
+	mustWriteFile(t, filepath.Join(donorRepo, "A.lean"), "def a := 1\n")
+	mustWriteFile(t, filepath.Join(donorRepo, "B.lean"), "import A\ndef b := a\n")
+	mustWriteFile(t, filepath.Join(donorRepo, "C.lean"), "import B\ndef c := b\n")
+	mustWriteFile(t, filepath.Join(donorRepo, "D.lean"), "def d := 1\n")
+	runGit(t, donorRepo, "init")
+	runGit(t, donorRepo, "add", ".")
+	runGit(t, donorRepo, "commit", "-m", "init")
+	head := runGit(t, donorRepo, "rev-parse", "HEAD")
+
+	donorOverlay := t.TempDir()
+	wtOverlay := t.TempDir()
+	donorLayout := &ProjectLayout{ProjectRoot: donorRepo, OverlayRoot: OverlayDir(donorOverlay)}
+	wtNoDonorLayout := &ProjectLayout{ProjectRoot: donorRepo, OverlayRoot: OverlayDir(wtOverlay)}
+	wtLayout := &ProjectLayout{
+		ProjectRoot:     donorRepo,
+		OverlayRoot:     OverlayDir(wtOverlay),
+		DonorOverlayLib: OverlayLibDir(filepath.Join(donorOverlay, "lib", "lean")),
+	}
+
+	headers := map[string]ParsedHeader{
+		"A": {IsModule: false},
+		"B": {IsModule: false, Imports: []leanlex.ImportSpec{{Module: "A"}}},
+		"C": {IsModule: false, Imports: []leanlex.ImportSpec{{Module: "B"}}},
+		"D": {IsModule: false},
+	}
+	buildPlan := func(layout *ProjectLayout) *CheckPlan {
+		nodes := make(map[string]*PlannedModule, len(headers))
+		for mod, hdr := range headers {
+			var local []string
+			for _, imp := range hdr.Imports {
+				local = append(local, imp.Module)
+			}
+			abs := filepath.Join(donorRepo, mod+".lean")
+			src, err := os.ReadFile(abs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			nodes[mod] = &PlannedModule{
+				Module:      mod,
+				AbsFile:     abs,
+				Source:      src,
+				HasAnalysis: true,
+				Header:      hdr,
+				LocalDeps:   local,
+				IsTarget:    true,
+			}
+		}
+		lvls, err := levelModuleGraph(nodes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := &CheckPlan{All: true, Layout: layout, Levels: make([][]PlannedModule, len(lvls))}
+		for i, names := range lvls {
+			for _, m := range names {
+				p.Levels[i] = append(p.Levels[i], *nodes[m])
+			}
+		}
+		return p
+	}
+
+	donorRes := map[string]ResolvedModuleArtifact{
+		"A": {Module: "A", OleanExportHash: "a1", PrivateExportHash: "a1", SourceHash: "sa1"},
+		"B": {Module: "B", OleanExportHash: "b1", PrivateExportHash: "b1", SourceHash: "sb1"},
+		"C": {Module: "C", OleanExportHash: "c1", PrivateExportHash: "c1", SourceHash: "sc1"},
+		"D": {Module: "D", OleanExportHash: "d1", PrivateExportHash: "d1", SourceHash: "sd1"},
+	}
+	NewBaselineStore().Update(donorLayout, buildPlan(donorLayout), map[string]bool{"A": true, "B": true}, donorRes)
+
+	localRes := mapsCloneResolved(donorRes)
+	localRes["A"] = ResolvedModuleArtifact{Module: "A", OleanExportHash: "a2", PrivateExportHash: "a2", SourceHash: "sa2"}
+	localRes["B"] = ResolvedModuleArtifact{Module: "B", OleanExportHash: "b2", PrivateExportHash: "b2", SourceHash: "sb2"}
+	NewBaselineStore().Update(wtNoDonorLayout, buildPlan(wtNoDonorLayout), map[string]bool{"C": true}, localRes)
+
+	wtStore := NewBaselineStore()
+	wtStore.Update(wtLayout, buildPlan(wtLayout), map[string]bool{"D": true}, localRes)
+
+	rawMat, ok := wtStore.readFile(filepath.Join(wtOverlay, "last_hashes.json"))
+	if !ok {
+		t.Fatal("failed to read materialized baseline")
+	}
+	if rawMat.Modules["C"].CheckedGen == 0 || rawMat.Modules["C"].hasOverrides() {
+		t.Fatalf("expected materialized C to stay compact without overrides, got %+v", rawMat.Modules["C"])
+	}
+
+	snap1 := NewBaselineStore().Load(wtLayout)
+	if mb, ok := snap1.Get("A"); !ok || mb.OleanExportHash != "a1" || mb.GitHead != head {
+		t.Fatalf("after materialize Get(A) = (%+v, %v), want a1 at head %s", mb, ok, head)
+	}
+	if h, isPriv, ok := snap1.ObservedExportHash("B", "A"); !ok || !isPriv || h != "a1" {
+		t.Fatalf("donor B->A = (%q, %v, %v), want (a1, true, true)", h, isPriv, ok)
+	}
+	if h, isPriv, ok := snap1.ObservedExportHash("C", "A"); !ok || !isPriv || h != "a2" {
+		t.Fatalf("local C->A = (%q, %v, %v), want (a2, true, true)", h, isPriv, ok)
+	}
+	if h, isPriv, ok := snap1.ObservedExportHash("C", "B"); !ok || !isPriv || h != "b2" {
+		t.Fatalf("local C->B = (%q, %v, %v), want (b2, true, true)", h, isPriv, ok)
+	}
+
+	wtStore.Update(wtLayout, buildPlan(wtLayout), map[string]bool{"A": true, "B": true, "C": true}, localRes)
+	rawAfter, ok := wtStore.readFile(filepath.Join(wtOverlay, "last_hashes.json"))
+	if !ok {
+		t.Fatal("failed to read materialized baseline after catch-up")
+	}
+	for _, mod := range []string{"A", "B", "C", "D"} {
+		rec := rawAfter.Modules[mod]
+		if len(rec.HashHistory) != 0 || len(rec.DepsHistory) != 0 || rec.hasOverrides() {
+			t.Fatalf("expected clean compacted %s after catch-up, got %+v", mod, rec)
+		}
+	}
+}
+
 func TestBaselineStoreRandomizedOracleEquivalence(t *testing.T) {
 	rng := rand.New(rand.NewSource(99))
 
@@ -2417,5 +2698,133 @@ func BenchmarkBaselineStore1000Modules(b *testing.B) {
 		}
 		b.StopTimer()
 		b.ReportMetric(float64(fileBytes), "baseline-bytes")
+	})
+}
+
+func buildSyntheticChainPlan(n int, isModule bool) (*CheckPlan, map[string]bool, map[string]ResolvedModuleArtifact) {
+	nodes := make(map[string]*PlannedModule, n)
+	okMods := make(map[string]bool, n)
+	resolved := make(map[string]ResolvedModuleArtifact, n)
+	for i := 0; i < n; i++ {
+		mod := fmt.Sprintf("Demo.C%04d", i)
+		var imps []leanlex.ImportSpec
+		var localDeps []string
+		if i > 0 {
+			prev := fmt.Sprintf("Demo.C%04d", i-1)
+			imps = []leanlex.ImportSpec{{Module: prev}}
+			localDeps = []string{prev}
+		}
+		nodes[mod] = &PlannedModule{
+			Module:      mod,
+			AbsFile:     "/ws/" + mod + ".lean",
+			HasAnalysis: true,
+			Header:      ParsedHeader{IsModule: isModule, Imports: imps},
+			LocalDeps:   localDeps,
+			IsTarget:    true,
+		}
+		okMods[mod] = true
+		h := fmt.Sprintf("%064x", i+1)
+		resolved[mod] = ResolvedModuleArtifact{
+			Module:            mod,
+			IsModule:          isModule,
+			OleanExportHash:   h,
+			PrivateExportHash: h,
+			AxiomDigest:       h,
+			SourceHash:        h,
+		}
+	}
+	levelNames, err := levelModuleGraph(nodes)
+	if err != nil {
+		panic(err)
+	}
+	plan := &CheckPlan{All: true, Levels: make([][]PlannedModule, len(levelNames))}
+	for lv, names := range levelNames {
+		plan.Levels[lv] = make([]PlannedModule, 0, len(names))
+		for _, mod := range names {
+			plan.Levels[lv] = append(plan.Levels[lv], *nodes[mod])
+		}
+	}
+	return plan, okMods, resolved
+}
+
+func BenchmarkBaselineStoreChainScaling(b *testing.B) {
+	const chainLen = 400
+
+	b.Run("UpdateNoopNonModuleChain400", func(b *testing.B) {
+		plan, okMods, resolved := buildSyntheticChainPlan(chainLen, false)
+		wtDir := b.TempDir()
+		layout := &ProjectLayout{OverlayRoot: OverlayDir(wtDir)}
+		plan.Layout = layout
+		store := NewBaselineStore()
+		store.Update(layout, plan, okMods, resolved)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			store.Update(layout, plan, okMods, resolved)
+		}
+	})
+
+	b.Run("UpdateBottomSourceEditModuleChain400", func(b *testing.B) {
+		plan, okMods, resolved := buildSyntheticChainPlan(chainLen, true)
+		wtDir := b.TempDir()
+		layout := &ProjectLayout{OverlayRoot: OverlayDir(wtDir)}
+		plan.Layout = layout
+		store := NewBaselineStore()
+		store.Update(layout, plan, okMods, resolved)
+		edited := mapsCloneResolved(resolved)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			r0 := edited["Demo.C0000"]
+			r0.SourceHash = fmt.Sprintf("%064x", i+100000)
+			edited["Demo.C0000"] = r0
+			store.Update(layout, plan, okMods, edited)
+		}
+	})
+
+	b.Run("MergeShadowedDepOnlyNonModuleChain200", func(b *testing.B) {
+		const mergeLen = 200
+		donor := &baselineFile{
+			Version: baselineSchemaVersion,
+			Gen:     1,
+			Modules: map[string]baselineRecord{
+				"Demo.C0000": {
+					OleanExportHash: "pub-donor-0",
+					SourceHash:      "src-donor-0",
+					CheckedGen:      1,
+					AllDepsPrivate:  true,
+				},
+			},
+		}
+		local := &baselineFile{
+			Version: baselineSchemaVersion,
+			Gen:     1,
+			Modules: make(map[string]baselineRecord, mergeLen),
+		}
+		local.Modules["Demo.C0000"] = baselineRecord{
+			OleanExportHash: "pub-local-0",
+			SourceHash:      "src-local-0",
+			DepOnly:         true,
+			AllDepsPrivate:  true,
+		}
+		for i := 1; i < mergeLen; i++ {
+			mod := fmt.Sprintf("Demo.C%04d", i)
+			prev := fmt.Sprintf("Demo.C%04d", i-1)
+			local.Modules[mod] = baselineRecord{
+				OleanExportHash: fmt.Sprintf("pub-%d", i),
+				SourceHash:      fmt.Sprintf("src-%d", i),
+				CheckedGen:      1,
+				AllDepsPrivate:  true,
+				LocalDeps:       []string{prev},
+			}
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			merged := mergeBaselineFiles(donor, local, "", "", false, "")
+			if len(merged.Modules) != mergeLen {
+				b.Fatalf("modules=%d", len(merged.Modules))
+			}
+		}
 	})
 }

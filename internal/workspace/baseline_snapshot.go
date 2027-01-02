@@ -737,44 +737,66 @@ func appendDepsSpan(hist []baselineDepsSpan, sp baselineDepsSpan) []baselineDeps
 	return append(hist, sp)
 }
 
-func collectReachableDepsAtGen(modules map[string]baselineRecord, mod string, gen uint64) map[string]struct{} {
-	rec, ok := modules[mod]
-	if !ok {
-		return nil
+func mergeRecordHistories(
+	drec, lrec baselineRecord,
+	donorHasEpoch bool,
+	offset uint64,
+	tailUntil uint64,
+) ([]baselineHashSpan, []baselineDepsSpan) {
+	var combinedHash []baselineHashSpan
+	if donorHasEpoch {
+		combinedHash = append(combinedHash, drec.HashHistory...)
+		combinedHash = appendHashSpan(combinedHash, baselineHashSpan{
+			UntilGen:          offset + 1,
+			OleanExportHash:   drec.OleanExportHash,
+			PrivateExportHash: drec.PrivateExportHash,
+			AxiomDigest:       drec.AxiomDigest,
+			SourceHash:        drec.SourceHash,
+		})
 	}
-	visited := make(map[string]struct{}, len(rec.LocalDeps)+len(rec.ImportAllDeps)+len(rec.UpstreamExportHashes))
-	var queue []string
-	enq := func(deps []string) {
-		for _, d := range deps {
-			if _, seen := visited[d]; !seen {
-				visited[d] = struct{}{}
-				queue = append(queue, d)
-			}
+	for _, sp := range lrec.HashHistory {
+		if donorHasEpoch && sp.UntilGen <= offset+1 {
+			continue
 		}
+		combinedHash = appendHashSpan(combinedHash, sp)
 	}
-	enq(rec.LocalDeps)
-	enq(rec.ImportAllDeps)
-	for head := 0; head < len(queue); head++ {
-		if dRec, exists := modules[queue[head]]; exists {
-			ld, _, imp := depsAtGen(dRec, gen)
-			enq(ld)
-			enq(imp)
+	if tailUntil > 0 {
+		combinedHash = appendHashSpan(combinedHash, baselineHashSpan{
+			UntilGen:          tailUntil,
+			OleanExportHash:   lrec.OleanExportHash,
+			PrivateExportHash: lrec.PrivateExportHash,
+			AxiomDigest:       lrec.AxiomDigest,
+			SourceHash:        lrec.SourceHash,
+		})
+	}
+
+	var combinedDeps []baselineDepsSpan
+	if donorHasEpoch {
+		combinedDeps = append(combinedDeps, drec.DepsHistory...)
+		combinedDeps = appendDepsSpan(combinedDeps, baselineDepsSpan{
+			UntilGen:       offset + 1,
+			LocalDeps:      slices.Clone(drec.LocalDeps),
+			AllDepsPrivate: drec.AllDepsPrivate,
+			ImportAllDeps:  slices.Clone(drec.ImportAllDeps),
+		})
+	}
+	for _, sp := range lrec.DepsHistory {
+		if donorHasEpoch && sp.UntilGen <= offset+1 {
+			continue
 		}
+		sp.LocalDeps = slices.Clone(sp.LocalDeps)
+		sp.ImportAllDeps = slices.Clone(sp.ImportAllDeps)
+		combinedDeps = appendDepsSpan(combinedDeps, sp)
 	}
-	for d := range rec.UpstreamExportHashes {
-		visited[d] = struct{}{}
+	if tailUntil > 0 {
+		combinedDeps = appendDepsSpan(combinedDeps, baselineDepsSpan{
+			UntilGen:       tailUntil,
+			LocalDeps:      slices.Clone(lrec.LocalDeps),
+			AllDepsPrivate: lrec.AllDepsPrivate,
+			ImportAllDeps:  slices.Clone(lrec.ImportAllDeps),
+		})
 	}
-	for d := range rec.PrivateExportDeps {
-		visited[d] = struct{}{}
-	}
-	for d := range rec.UpstreamAxiomDigests {
-		visited[d] = struct{}{}
-	}
-	for d := range rec.UpstreamSourceHashes {
-		visited[d] = struct{}{}
-	}
-	delete(visited, mod)
-	return visited
+	return combinedHash, combinedDeps
 }
 
 func mergeBaselineFiles(
@@ -833,6 +855,9 @@ func mergeBaselineFiles(
 
 	shiftedLocal := make(map[string]baselineRecord, len(filteredLocal))
 	maxGen := offset
+	if local.Gen+offset > maxGen {
+		maxGen = local.Gen + offset
+	}
 	for mod, lrec := range filteredLocal {
 		shifted := shiftRecordGens(lrec, offset)
 		if g := maxRecordGen(shifted); g > maxGen {
@@ -841,7 +866,8 @@ func mergeBaselineFiles(
 		shiftedLocal[mod] = shifted
 	}
 
-	var shadowedDepOnly map[string]struct{}
+	tailUntil := maxGen + 1
+	hasShadowedTail := false
 	for mod, lrec := range shiftedLocal {
 		drec, inDonor := out.Modules[mod]
 		if !inDonor {
@@ -854,110 +880,25 @@ func mergeBaselineFiles(
 			continue
 		}
 		if lrec.DepOnly && !drec.DepOnly {
-			if !recordHashesEqual(lrec, drec) || !recordDepsEqual(lrec, drec) ||
-				len(lrec.HashHistory) > 0 || len(lrec.DepsHistory) > 0 {
-				if shadowedDepOnly == nil {
-					shadowedDepOnly = make(map[string]struct{})
-				}
-				shadowedDepOnly[mod] = struct{}{}
+			if recordHashesEqual(lrec, drec) && recordDepsEqual(lrec, drec) &&
+				len(lrec.HashHistory) == 0 && len(lrec.DepsHistory) == 0 {
+				continue
 			}
+			rec := cloneBaselineRecord(drec)
+			rec.HashHistory, rec.DepsHistory = mergeRecordHistories(drec, lrec, donorHasEpoch, offset, tailUntil)
+			out.Modules[mod] = rec
+			hasShadowedTail = true
 			continue
 		}
 		rec := cloneBaselineRecord(lrec)
 		if donorHasEpoch {
-			var combinedHash []baselineHashSpan
-			combinedHash = append(combinedHash, drec.HashHistory...)
-			combinedHash = appendHashSpan(combinedHash, baselineHashSpan{
-				UntilGen:          offset + 1,
-				OleanExportHash:   drec.OleanExportHash,
-				PrivateExportHash: drec.PrivateExportHash,
-				AxiomDigest:       drec.AxiomDigest,
-				SourceHash:        drec.SourceHash,
-			})
-			combinedHash = append(combinedHash, rec.HashHistory...)
-			rec.HashHistory = combinedHash
-
-			var combinedDeps []baselineDepsSpan
-			combinedDeps = append(combinedDeps, drec.DepsHistory...)
-			combinedDeps = appendDepsSpan(combinedDeps, baselineDepsSpan{
-				UntilGen:       offset + 1,
-				LocalDeps:      slices.Clone(drec.LocalDeps),
-				AllDepsPrivate: drec.AllDepsPrivate,
-				ImportAllDeps:  slices.Clone(drec.ImportAllDeps),
-			})
-			combinedDeps = append(combinedDeps, rec.DepsHistory...)
-			rec.DepsHistory = combinedDeps
+			rec.HashHistory, rec.DepsHistory = mergeRecordHistories(drec, rec, true, offset, 0)
 		}
 		out.Modules[mod] = rec
 	}
 
-	if len(shadowedDepOnly) > 0 {
-		localOnly := &baselineFile{Version: baselineSchemaVersion, Gen: maxGen, Modules: shiftedLocal}
-		localSnap := newBaselineSnapshot(localOnly)
-		outSnap := newBaselineSnapshot(out)
-		localSnap.ensureRevGraph()
-		outSnap.ensureRevGraph()
-
-		affected := make(map[string]struct{})
-		markRev := func(rev map[string][]string, root string) {
-			for u := range walkRevMap(rev, root) {
-				affected[u] = struct{}{}
-			}
-		}
-		for dep := range shadowedDepOnly {
-			markRev(outSnap.revAll, dep)
-			markRev(outSnap.revImportAll, dep)
-			markRev(localSnap.revAll, dep)
-			markRev(localSnap.revImportAll, dep)
-		}
-
-		for mod := range affected {
-			rec, ok := out.Modules[mod]
-			if !ok || rec.DepOnly || rec.CheckedGen <= offset {
-				continue
-			}
-			reachableDeps := collectReachableDepsAtGen(localOnly.Modules, mod, rec.CheckedGen)
-			var upExp map[string]string
-			var privDeps map[string]bool
-			var upAx map[string]string
-			var upSrc map[string]string
-			for dep := range reachableDeps {
-				if h, isPriv, ok := localSnap.ObservedExportHash(mod, dep); ok {
-					if upExp == nil {
-						upExp = make(map[string]string)
-					}
-					upExp[dep] = h
-					if isPriv {
-						if privDeps == nil {
-							privDeps = make(map[string]bool)
-						}
-						privDeps[dep] = true
-					}
-				}
-				if ax, ok := localSnap.ObservedAxiomDigest(mod, dep); ok {
-					if upAx == nil {
-						upAx = make(map[string]string)
-					}
-					upAx[dep] = ax
-				}
-				if src, ok := localSnap.ObservedSourceHash(mod, dep); ok {
-					if upSrc == nil {
-						upSrc = make(map[string]string)
-					}
-					upSrc[dep] = src
-				}
-			}
-			rec.UpstreamExportHashes = upExp
-			rec.PrivateExportDeps = privDeps
-			rec.UpstreamAxiomDigests = upAx
-			rec.UpstreamSourceHashes = upSrc
-			rec.CheckedGen = 0
-			out.Modules[mod] = rec
-		}
-	}
-
-	if local.Gen+offset > maxGen {
-		maxGen = local.Gen + offset
+	if hasShadowedTail && tailUntil > maxGen {
+		maxGen = tailUntil
 	}
 	out.Version = baselineSchemaVersion
 	out.Gen = maxGen
