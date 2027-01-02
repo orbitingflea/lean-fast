@@ -297,7 +297,19 @@ private def mkThmHeaderDigest (mods idStx sigStx valStx : Syntax) : ByteArray :=
   b := HashBuf.putBool b (isSyntacticRfl valStx)
   return sha256 b
 
-private def matchSingleTheoremStx? (stx : Syntax) (sc : Scope) : Option (ByteArray × Bool) := Id.run do
+private def resolveDeclIdName (currNs : Name) (idStx : Syntax) : Option Name :=
+  if idStx.isOfKind ``Parser.Command.declId && idStx.getNumArgs >= 1 then
+    let id := idStx[0].getId.eraseMacroScopes
+    if id.isAnonymous then
+      none
+    else if id.getRoot == rootNamespace then
+      some (id.replacePrefix rootNamespace .anonymous)
+    else
+      some (currNs ++ id)
+  else
+    none
+
+private def matchSingleTheoremStx? (stx : Syntax) (sc : Scope) : Option (ByteArray × Bool × Option Name) := Id.run do
   if stx.isOfKind ``Parser.Command.declaration && stx.getNumArgs == 2 then
     let mods := stx[0]
     let decl := stx[1]
@@ -305,7 +317,7 @@ private def matchSingleTheoremStx? (stx : Syntax) (sc : Scope) : Option (ByteArr
        decl.isOfKind ``Parser.Command.theorem && decl.getNumArgs == 4 &&
        !hasNestedAttributes decl then
       let hasAuto := declModsHaveAttrs mods sc || isSyntacticRfl decl[3]
-      return some (mkThmHeaderDigest mods decl[1] decl[2] decl[3], hasAuto)
+      return some (mkThmHeaderDigest mods decl[1] decl[2] decl[3], hasAuto, resolveDeclIdName sc.currNamespace decl[1])
   if stx.getNumArgs == 2 && stx[0].isOfKind ``Parser.Command.declModifiers then
     let mods := stx[0]
     let body := stx[1]
@@ -315,7 +327,7 @@ private def matchSingleTheoremStx? (stx : Syntax) (sc : Scope) : Option (ByteArr
            body[2].isOfKind ``Parser.Command.declSig &&
            isDeclValSyntax body[3] then
           let hasAuto := declModsHaveAttrs mods sc || isSyntacticRfl body[3]
-          return some (mkThmHeaderDigest mods body[1] body[2] body[3], hasAuto)
+          return some (mkThmHeaderDigest mods body[1] body[2] body[3], hasAuto, resolveDeclIdName sc.currNamespace body[1])
   if stx.getNumArgs == 5 && stx[0].isOfKind ``Parser.Command.declModifiers then
     if let .atom _ "lemma" := stx[1] then
       if stx[2].isOfKind ``Parser.Command.declId &&
@@ -324,7 +336,7 @@ private def matchSingleTheoremStx? (stx : Syntax) (sc : Scope) : Option (ByteArr
          !hasNestedAttributes stx[3] &&
          !hasNestedAttributes stx[4] then
         let hasAuto := declModsHaveAttrs stx[0] sc || isSyntacticRfl stx[4]
-        return some (mkThmHeaderDigest stx[0] stx[2] stx[3] stx[4], hasAuto)
+        return some (mkThmHeaderDigest stx[0] stx[2] stx[3] stx[4], hasAuto, resolveDeclIdName sc.currNamespace stx[2])
   return none
 
 private def isPureScopeOnlyCmd (k : Name) : Bool :=
@@ -412,30 +424,38 @@ private def declModsAttrsSafe (mods : Syntax) (sc : Scope) : Bool :=
   else
     false
 
-private def cmdMayMutateExistingModifiers (stx : Syntax) (sc : Scope) : Bool :=
+partial def isStandardDeclCmd (stx : Syntax) (sc : Scope) : Bool :=
   if stx.isOfKind ``Parser.Command.declaration && stx.getNumArgs == 2 then
     let mods := stx[0]
     let decl := stx[1]
-    !(mods.isOfKind ``Parser.Command.declModifiers &&
+    mods.isOfKind ``Parser.Command.declModifiers &&
       isStandardDeclKind decl.getKind &&
       !hasNestedAttributes decl &&
-      declModsAttrsSafe mods sc)
+      declModsAttrsSafe mods sc
+  else if stx.isOfKind ``Parser.Command.in && stx.getNumArgs == 3 then
+    isPureInPrefixCmd stx[0].getKind &&
+      isStandardDeclCmd stx[2] { sc with opts := applySetOptionStx sc.opts stx[0] }
+  else
+    false
+
+def isScopeStructureCmd (stx : Syntax) : Bool :=
+  let k := stx.getKind
+  k == ``Parser.Command.section ||
+  k == ``Parser.Command.namespace ||
+  k == ``Parser.Command.end ||
+  k == ``Parser.Command.open
+
+private def cmdMayMutateExistingModifiers (stx : Syntax) (sc : Scope) : Bool :=
+  if isStandardDeclCmd stx sc then
+    false
   else if stx.isOfKind ``Parser.Command.attribute && stx.getNumArgs >= 3 && sc.attrs.isEmpty then
     !stx[2].getArgs.all (isSafeAttrItem false)
   else
     true
 
-partial def isAttributeCmd (stx : Syntax) : Bool :=
-  if stx.isOfKind ``Parser.Command.attribute then
-    true
-  else if stx.isOfKind ``Parser.Command.in && stx.getNumArgs == 3 then
-    isAttributeCmd stx[2]
-  else
-    false
-
 inductive CmdClass where
   | pureNoop
-  | stubbableTheorem (headerDigest : ByteArray) (fullDigest : ByteArray) (hasAutomation : Bool)
+  | stubbableTheorem (headerDigest : ByteArray) (fullDigest : ByteArray) (hasAutomation : Bool) (explicitNames : Array Name)
   | plainValueDecl
   | automationMutator (fullDigest : ByteArray) (mayMutateExisting : Bool)
   deriving Inhabited
@@ -451,32 +471,36 @@ partial def classifyCommand (stx : Syntax) (sc : Scope) (parseHadErr : Bool) : C
     !(sc.opts.getBool `deprecated.oldSectionVars false) &&
     sc.opts.getBool `backward.dsimp.useDefEqAttr true
   if allowStub then
-    if let some (hdr, hasAuto) := matchSingleTheoremStx? stx sc then
-      return .stubbableTheorem hdr full hasAuto
+    if let some (hdr, hasAuto, declName?) := matchSingleTheoremStx? stx sc then
+      let explicitNames := match declName? with | some n => #[n] | none => #[]
+      return .stubbableTheorem hdr full hasAuto explicitNames
     if k == ``Parser.Command.mutual && stx.getNumArgs >= 3 then
       let elems := stx[1].getArgs
       if !elems.isEmpty then
         let mut allThms := true
         let mut anyAuto := false
+        let mut explicitNames : Array Name := Array.mkEmpty elems.size
         let mut hb := HashBuf.putStr HashBuf.empty "LFMUTTHMv1"
         hb := HashBuf.putNat hb elems.size
         for e in elems do
           match matchSingleTheoremStx? e sc with
-          | some (hd, ea) =>
+          | some (hd, ea, declName?) =>
             hb := HashBuf.putRaw32 hb hd
             anyAuto := anyAuto || ea
+            if let some n := declName? then
+              explicitNames := explicitNames.push n
           | none => allThms := false
         if allThms then
-          return .stubbableTheorem (sha256 hb) full anyAuto
+          return .stubbableTheorem (sha256 hb) full anyAuto explicitNames
     if k == ``Parser.Command.in && stx.getNumArgs == 3 then
       let c1 := stx[0]
       let c2 := stx[2]
       if isPureInPrefixCmd c1.getKind then
         let sc2 := { sc with opts := applySetOptionStx sc.opts c1 }
         match classifyCommand c2 sc2 false with
-        | .stubbableTheorem hdr _ hasAuto =>
+        | .stubbableTheorem hdr _ hasAuto explicitNames =>
           let hb := HashBuf.putRaw32 (HashBuf.putRaw32 (HashBuf.putStr HashBuf.empty "LFINv1") (syntaxDoclessDigest c1)) hdr
-          return .stubbableTheorem (sha256 hb) full hasAuto
+          return .stubbableTheorem (sha256 hb) full hasAuto explicitNames
         | _ => pure ()
   if k == ``Parser.Command.declaration && stx.getNumArgs == 2 then
     let mods := stx[0]

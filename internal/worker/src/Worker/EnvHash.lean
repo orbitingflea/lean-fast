@@ -393,6 +393,70 @@ def foldTrackedConstSigs
     b := HashBuf.putRaw32 b dd
   return b
 
+private unsafe def ptrEqUnsafe {α : Type u} (a b : α) : Bool :=
+  ptrAddrUnsafe a == ptrAddrUnsafe b
+
+private partial def collectPHashNode {α : Type} {β : Type} [BEq α] [Hashable α]
+    (pred : α → β → Bool) (node : PersistentHashMap.Node α β) (acc : Array (α × β)) : Array (α × β) :=
+  match node with
+  | .collision ks vs h => Id.run do
+    let mut out := acc
+    for i in *...ks.size do
+      if hi : i < ks.size then
+        let k := ks[i]
+        let v := vs[i]'(h ▸ hi)
+        if pred k v then
+          out := out.push (k, v)
+    return out
+  | .entries arr => Id.run do
+    let mut out := acc
+    for e in arr do
+      match e with
+      | .null => pure ()
+      | .entry k v =>
+        if pred k v then
+          out := out.push (k, v)
+      | .ref child =>
+        out := collectPHashNode pred child out
+    return out
+
+private unsafe def diffPHashNodeUnsafe {α : Type} {β : Type} [BEq α] [Hashable α]
+    (pred : α → β → Bool)
+    (preNode postNode : PersistentHashMap.Node α β)
+    (acc : Array (α × β)) : Array (α × β) :=
+  if ptrEqUnsafe preNode postNode then
+    acc
+  else
+    match preNode, postNode with
+    | .entries preArr, .entries postArr => Id.run do
+      if hsz : preArr.size = postArr.size then
+        let mut out := acc
+        for i in *...postArr.size do
+          if hi : i < postArr.size then
+            match preArr[i]'(hsz ▸ hi), postArr[i] with
+            | _, .null => pure ()
+            | .ref p1, .ref p2 =>
+              out := diffPHashNodeUnsafe pred p1 p2 out
+            | _, .entry k2 v2 =>
+              if pred k2 v2 then
+                out := out.push (k2, v2)
+            | _, .ref child =>
+              out := collectPHashNode pred child out
+        return out
+      else
+        return collectPHashNode pred postNode acc
+    | _, _ =>
+      collectPHashNode pred postNode acc
+
+private unsafe def phashMapDiffNewUnsafe {α : Type} {β : Type} [BEq α] [Hashable α]
+    (pre post : PHashMap α β) (pred : α → β → Bool) : Array (α × β) :=
+  diffPHashNodeUnsafe pred pre.root post.root #[]
+
+@[implemented_by phashMapDiffNewUnsafe]
+def phashMapDiffNew {α : Type} {β : Type} [BEq α] [Hashable α]
+    (_pre post : PHashMap α β) (pred : α → β → Bool) : Array (α × β) :=
+  post.foldl (init := #[]) fun acc k v => if pred k v then acc.push (k, v) else acc
+
 private def isTheoremSubDeclCore (thmSet : NameSet) : Name → Bool
   | .anonymous => false
   | .str p s =>
@@ -405,16 +469,21 @@ def isTheoremSubDecl (thmSet : NameSet) (n : Name) : Bool :=
     | some un => isTheoremSubDeclCore thmSet un
     | none => false
 
-private def filterPrincipalDecls (decls : Array AsyncConstantInfo) : Array AsyncConstantInfo := Id.run do
+private def isExplicitDeclName (explicitNames : NameSet) (n : Name) : Bool :=
+  explicitNames.contains n ||
+    match Lean.privateToUserName? n with
+    | some un => explicitNames.contains un
+    | none => false
+
+def filterPrincipalDecls
+    (decls : Array AsyncConstantInfo) (explicitNames : NameSet := {}) : Array AsyncConstantInfo := Id.run do
   let mut thms : NameSet := {}
   for d in decls do
     if d.kind == .thm then
       thms := thms.insert d.name
-  return decls.filter (fun d => !isTheoremSubDecl thms d.name)
+  return decls.filter (fun d => isExplicitDeclName explicitNames d.name || !isTheoremSubDecl thms d.name)
 
--- Avoids `Environment.getLocalConstantInfos`, whose recursive `AsyncConst.aconsts` walk revisits
--- inherited sibling constants across definitions in `O(D * N)` time per call.
-private def collectAddedLocalDecls (env : Environment) (baseGen : Nat) : Array (Nat × AsyncConstantInfo) :=
+private def collectAddedLocalDeclsSince (env : Environment) (baseGen : Nat) : Array (Nat × AsyncConstantInfo) :=
   if env.constGen <= baseGen then
     #[]
   else
@@ -427,20 +496,38 @@ private def collectAddedLocalDecls (env : Environment) (baseGen : Nat) : Array (
       else
         acc
 
-def collectNewMainDecls (preEnv postEnv : Environment) : Array AsyncConstantInfo :=
-  let sorted := (collectAddedLocalDecls postEnv preEnv.constGen).qsort fun a b =>
-    if a.1 != b.1 then a.1 < b.1 else Name.lt a.2.name b.2.name
-  filterPrincipalDecls (sorted.map (·.2))
+private def collectAddedLocalDeclsDiff (preEnv postEnv : Environment) : Array (Nat × AsyncConstantInfo) :=
+  if postEnv.constGen <= preEnv.constGen then
+    #[]
+  else Id.run do
+    let baseGen := preEnv.constGen
+    let envPriv := postEnv.setExporting false
+    let fresh := phashMapDiffNew preEnv.constAddedGens postEnv.constAddedGens fun _ g => g > baseGen
+    let mut acc : Array (Nat × AsyncConstantInfo) := Array.mkEmpty fresh.size
+    for (n, g) in fresh do
+      if !Lean.isReservedName envPriv n then
+        if let some a := envPriv.findAsync? n (skipRealize := true) then
+          if (envPriv.getModuleIdxFor? n).isNone then
+            acc := acc.push (g, a)
+    return acc
 
-def diffCheckedLocalConsts (preEnv postEnv : Environment) : Array ConstantInfo := Id.run do
+def collectAllAddedLocalDecls (preEnv postEnv : Environment) : Array AsyncConstantInfo :=
+  let sorted := (collectAddedLocalDeclsDiff preEnv postEnv).qsort fun a b =>
+    if a.1 != b.1 then a.1 < b.1 else Name.lt a.2.name b.2.name
+  sorted.map (·.2)
+
+def collectNewMainDecls
+    (preEnv postEnv : Environment) (explicitNames : NameSet := {}) : Array AsyncConstantInfo :=
+  filterPrincipalDecls (collectAllAddedLocalDecls preEnv postEnv) explicitNames
+
+def diffCheckedLocalConsts (preEnv postEnv : Environment) : Array ConstantInfo :=
   let preMap := preEnv.constants.map₂
-  return postEnv.constants.map₂.foldl (init := #[]) fun acc n ci =>
-    if preMap.contains n then acc else acc.push ci
+  (phashMapDiffNew preMap postEnv.constants.map₂ fun n _ => !preMap.contains n).map Prod.snd
 
 def collectRawLocalAsyncDecls (finalEnv : Environment) (baseGen : Nat) : Array AsyncConstantInfo := Id.run do
   let envPriv := finalEnv.setExporting false
   let mut byName : NameMap AsyncConstantInfo := {}
-  for (_, a) in collectAddedLocalDecls finalEnv baseGen do
+  for (_, a) in collectAddedLocalDeclsSince finalEnv baseGen do
     byName := byName.insert a.name a
   for (n, _) in envPriv.constants.map₂ do
     if !byName.contains n && !Lean.isReservedName envPriv n && (envPriv.getModuleIdxFor? n).isNone then

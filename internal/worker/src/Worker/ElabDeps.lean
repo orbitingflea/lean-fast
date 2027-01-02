@@ -280,6 +280,24 @@ private partial def collectExprConsts
         collectExprConsts struct (consts.insert typeName) visited
       | _ => (consts, visited)
 
+def collectSyncInfoConsts (trees : PersistentArray InfoTree) : Array Name := Id.run do
+  let mut consts : NameSet := {}
+  let mut visited : Std.HashSet Expr := {}
+  for tree in trees do
+    let (cs, vis) := tree.foldInfo (init := (consts, visited)) fun _ info (cs, vis) =>
+      match info with
+      | .ofTermInfo ti =>
+        let (cs, vis) := collectExprConsts ti.expr cs vis
+        match ti.expectedType? with
+        | some ety => collectExprConsts ety cs vis
+        | none => (cs, vis)
+      | .ofFieldInfo fi =>
+        (cs.insert fi.projName, vis)
+      | _ => (cs, vis)
+    consts := cs
+    visited := vis
+  return consts.toArray
+
 open Lean.Server.Completion in
 def collectElabDeps (state : InfoState) : IO ElabDeps := do
   let (deps, overloads, _) ← state.trees.foldlM
