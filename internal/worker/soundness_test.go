@@ -540,6 +540,68 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		}
 	})
 
+	t.Run("non_safe_attr_decl_binder_does_not_alias_global_def", func(t *testing.T) {
+		proofs := make(map[string]string)
+		mkSrc := func(nVal string) string {
+			return strings.Join([]string{
+				"def n : Nat := " + nVal,
+				"@[macro_inline] def f (n : Nat) := n",
+				"theorem unrelated : 1 + 1 = 2 := rfl",
+				"",
+			}, "\n")
+		}
+		r1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("1"))
+		if !r1.OK || r1.TheoremsTotal != 1 || len(proofs) == 0 {
+			t.Fatalf("v1 should pass and store proof, ok=%v total=%d stored=%d diags=%+v", r1.OK, r1.TheoremsTotal, len(proofs), r1.Diags)
+		}
+		r2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("2"))
+		if !r2.OK || r2.TheoremHits != 1 {
+			t.Fatalf("editing unrelated global def shadowed by @[macro_inline] def binder must preserve hit, ok=%v hits=%d diags=%+v", r2.OK, r2.TheoremHits, r2.Diags)
+		}
+
+		implProofs := make(map[string]string)
+		mkImplSrc := func(nVal, implBody string) string {
+			return strings.Join([]string{
+				"def n : Nat := " + nVal,
+				"def impl (x : Nat) : Nat := " + implBody,
+				"@[implemented_by impl] def g (n : Nat) : Nat := n",
+				"theorem downstream : 2 + 2 = 4 := rfl",
+				"",
+			}, "\n")
+		}
+		ri1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, implProofs, nil, mkImplSrc("1", "x + 1"))
+		if !ri1.OK || ri1.TheoremsTotal != 1 || len(implProofs) == 0 {
+			t.Fatalf("impl v1 should pass and store proof, ok=%v total=%d stored=%d diags=%+v", ri1.OK, ri1.TheoremsTotal, len(implProofs), ri1.Diags)
+		}
+		ri2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, implProofs, nil, mkImplSrc("2", "x + 1"))
+		if !ri2.OK || ri2.TheoremHits != 1 {
+			t.Fatalf("editing unrelated global def shadowed by @[implemented_by] def binder must preserve hit, ok=%v hits=%d diags=%+v", ri2.OK, ri2.TheoremHits, ri2.Diags)
+		}
+		ri3 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, implProofs, nil, mkImplSrc("2", "x + 2"))
+		if !ri3.OK || ri3.TheoremHits != 0 {
+			t.Fatalf("editing @[implemented_by] target impl must invalidate downstream proof, ok=%v hits=%d diags=%+v", ri3.OK, ri3.TheoremHits, ri3.Diags)
+		}
+
+		specProofs := make(map[string]string)
+		mkSpecSrc := func(nVal string) string {
+			return strings.Join([]string{
+				"def n : Nat := " + nVal,
+				"@[specialize n] def h (n : Nat) := n",
+				"@[deprecated (since := \"2026-01-01\")] def d (n : Nat) := n",
+				"theorem specDownstream : 3 + 3 = 6 := rfl",
+				"",
+			}, "\n")
+		}
+		rs1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, specProofs, nil, mkSpecSrc("1"))
+		if !rs1.OK || rs1.TheoremsTotal != 1 || len(specProofs) == 0 {
+			t.Fatalf("spec v1 should pass and store proof, ok=%v total=%d stored=%d diags=%+v", rs1.OK, rs1.TheoremsTotal, len(specProofs), rs1.Diags)
+		}
+		rs2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, specProofs, nil, mkSpecSrc("2"))
+		if !rs2.OK || rs2.TheoremHits != 1 {
+			t.Fatalf("editing unrelated global def shadowed by @[specialize n] or @[deprecated] decl binder must preserve hit, ok=%v hits=%d diags=%+v", rs2.OK, rs2.TheoremHits, rs2.Diags)
+		}
+	})
+
 	t.Run("attribute_irreducible_after_hashed_def_invalidates_downstream", func(t *testing.T) {
 		mkReducibleSrc := func(warmProof string) string {
 			return strings.Join([]string{

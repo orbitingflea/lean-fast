@@ -404,8 +404,10 @@ private def isSafeAttrItem (allowModifierTags : Bool) (item : Syntax) : Bool :=
     let k := attr.getKind
     if k == ``Parser.Attr.simp || k == ``Parser.Attr.instance || k == `Lean.Parser.Attr.ext then
       true
-    else if allowModifierTags && k == ``Parser.Attr.simple && attr.getNumArgs >= 1 then
-      isSafeSimpleDeclAttr attr[0].getId.eraseMacroScopes
+    else if allowModifierTags && (k == ``Parser.Attr.specialize ||
+        (k == ``Parser.Attr.simple && attr.getNumArgs >= 1 &&
+          isSafeSimpleDeclAttr attr[0].getId.eraseMacroScopes)) then
+      true
     else
       false
   else
@@ -424,32 +426,86 @@ private def declModsAttrsSafe (mods : Syntax) (sc : Scope) : Bool :=
   else
     false
 
-partial def isStandardDeclCmd (stx : Syntax) (sc : Scope) : Bool :=
+private partial def isDeclCmd (stx : Syntax) (safeAttrsIn? : Option Scope := none) : Bool :=
   if stx.isOfKind ``Parser.Command.declaration && stx.getNumArgs == 2 then
     let mods := stx[0]
     let decl := stx[1]
     mods.isOfKind ``Parser.Command.declModifiers &&
       isStandardDeclKind decl.getKind &&
-      !hasNestedAttributes decl &&
-      declModsAttrsSafe mods sc
+      match safeAttrsIn? with
+      | none => true
+      | some sc => !hasNestedAttributes decl && declModsAttrsSafe mods sc
   else if stx.isOfKind ``Parser.Command.mutual && stx.getNumArgs >= 3 then
     let elems := stx[1].getArgs
-    !elems.isEmpty && elems.all (fun e => isStandardDeclCmd e sc)
+    !elems.isEmpty && elems.all (fun e => isDeclCmd e safeAttrsIn?)
   else if stx.isOfKind ``Parser.Command.in && stx.getNumArgs == 3 then
     isPureInPrefixCmd stx[0].getKind &&
-      isStandardDeclCmd stx[2] { sc with opts := applySetOptionStx sc.opts stx[0] }
+      isDeclCmd stx[2] (safeAttrsIn?.map fun sc => { sc with opts := applySetOptionStx sc.opts stx[0] })
   else
     false
 
-def isScopeStructureCmd (stx : Syntax) : Bool :=
+private def isScopeStructureCmd (stx : Syntax) : Bool :=
   let k := stx.getKind
   k == ``Parser.Command.section ||
   k == ``Parser.Command.namespace ||
   k == ``Parser.Command.end ||
   k == ``Parser.Command.open
 
+private partial def hasAnyIdent (stx : Syntax) : Bool :=
+  match stx with
+  | .ident _ _ val _ => !val.eraseMacroScopes.isAnonymous
+  | .node _ kind args => !isDocSyntaxKind kind && args.any hasAnyIdent
+  | _ => false
+
+private partial def collectUnsafeAttrNodes (stx : Syntax) (acc : Array Syntax) : Array Syntax := Id.run do
+  match stx with
+  | .node _ kind args =>
+    if isDocSyntaxKind kind then
+      return acc
+    if kind == ``Parser.Term.attrInstance && args.size >= 2 then
+      if isSafeAttrItem true stx then
+        return acc
+      let attr := args[1]!
+      if attr.isOfKind ``Parser.Attr.simple && attr.getNumArgs >= 1 then
+        let mut out := acc
+        for i in [1:attr.getNumArgs] do
+          if hasAnyIdent attr[i]! then
+            out := out.push attr[i]!
+        return out
+      if hasAnyIdent attr then
+        return acc.push attr
+      return acc
+    let mut out := acc
+    for a in args do
+      out := collectUnsafeAttrNodes a out
+    return out
+  | _ => acc
+
+def surfaceFallbackSyntax? (stx : Syntax) (sc : Scope) : Option Syntax := Id.run do
+  if isScopeStructureCmd stx then
+    return none
+  else if isDeclCmd stx then
+    let mut attrs := collectUnsafeAttrNodes stx #[]
+    for a in sc.attrs do
+      if a.raw.isOfKind ``Parser.Term.attrInstance then
+        attrs := collectUnsafeAttrNodes a.raw attrs
+      else if hasAnyIdent a.raw then
+        attrs := attrs.push a.raw
+    if attrs.isEmpty then
+      return none
+    else
+      let mut parts : Array Syntax := #[]
+      let mut cur := stx
+      while cur.isOfKind ``Parser.Command.in && cur.getNumArgs == 3 do
+        if cur[0].isOfKind ``Parser.Command.open then
+          parts := parts.push cur[0]
+        cur := cur[2]
+      return some (Syntax.node .none nullKind (parts ++ attrs))
+  else
+    return some stx
+
 private def cmdMayMutateExistingModifiers (stx : Syntax) (sc : Scope) : Bool :=
-  if isStandardDeclCmd stx sc then
+  if isDeclCmd stx (some sc) then
     false
   else if stx.isOfKind ``Parser.Command.attribute && stx.getNumArgs >= 3 && sc.attrs.isEmpty then
     !stx[2].getArgs.all (isSafeAttrItem false)
