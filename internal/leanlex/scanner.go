@@ -542,6 +542,9 @@ func IsInterpStringStart(s string, quoteIdx int) bool {
 // StripCommentsPreserveLines removes `--` and nested `/- ... -/` comments while keeping line
 // counts intact and skipping comments inside string, raw-string, and guillemet literals.
 func StripCommentsPreserveLines(src []byte) string {
+	if !bytes.Contains(src, []byte("--")) && !bytes.Contains(src, []byte("/-")) {
+		return string(src)
+	}
 	var out strings.Builder
 	out.Grow(len(src))
 	stripLeanCode(string(src), 0, len(src), false, &out)
@@ -550,93 +553,116 @@ func StripCommentsPreserveLines(src []byte) string {
 
 func stripLeanCode(s string, i, limit int, stopAtRBrace bool, out *strings.Builder) int {
 	braceDepth := 0
+	runStart := i
 	for i < limit {
-		if stopAtRBrace && s[i] == '}' && braceDepth == 0 {
-			return i
-		}
-		if end, ok := ScanGuillemetEnd(s, i); ok {
-			out.WriteString(s[i:end])
-			i = end
-			continue
-		}
-		if _, _, end, ok := ScanRawStringEnd(s, i); ok {
-			out.WriteString(s[i:end])
-			i = end
-			continue
-		}
-		if end, ok := ScanCharLiteralEnd(s, i); ok {
-			out.WriteString(s[i:end])
-			i = end
-			continue
-		}
-		if s[i] == '"' {
+		b := s[i]
+		switch b {
+		case '}':
+			if stopAtRBrace {
+				if braceDepth == 0 {
+					out.WriteString(s[runStart:i])
+					return i
+				}
+				braceDepth--
+			}
+			i++
+		case '{':
+			if stopAtRBrace {
+				braceDepth++
+			}
+			i++
+		case 0xC2:
+			if i+1 < limit && s[i+1] == 0xAB {
+				if end, ok := ScanGuillemetEnd(s, i); ok {
+					i = end
+					continue
+				}
+			}
+			i++
+		case 'r':
+			if i+1 < limit && (s[i+1] == '"' || s[i+1] == '#') {
+				if _, _, end, ok := ScanRawStringEnd(s, i); ok {
+					i = end
+					continue
+				}
+			}
+			i++
+		case '\'':
+			if end, ok := ScanCharLiteralEnd(s, i); ok {
+				i = end
+				continue
+			}
+			i++
+		case '"':
 			interp := IsInterpStringStart(s, i)
-			out.WriteByte('"')
 			i++
 			for i < limit {
-				if s[i] == '\\' && i+1 < limit {
-					out.WriteString(s[i : i+2])
+				c := s[i]
+				if c == '\\' && i+1 < limit {
 					i += 2
 					continue
 				}
-				if interp && s[i] == '{' {
-					out.WriteByte('{')
-					i = stripLeanCode(s, i+1, limit, true, out)
+				if interp && c == '{' {
+					i++
+					out.WriteString(s[runStart:i])
+					i = stripLeanCode(s, i, limit, true, out)
 					if i < limit && s[i] == '}' {
 						out.WriteByte('}')
 						i++
 					}
+					runStart = i
 					continue
 				}
-				out.WriteByte(s[i])
-				if s[i] == '"' {
-					i++
+				i++
+				if c == '"' {
 					break
 				}
-				i++
 			}
-			continue
-		}
-		if s[i] == '-' && i+1 < limit && s[i+1] == '-' {
-			for i < limit && s[i] != '\n' {
-				i++
-			}
-			continue
-		}
-		if s[i] == '/' && i+1 < limit && s[i+1] == '-' {
-			depth := 1
-			i += 2
-			for i < limit && depth > 0 {
-				if s[i] == '\n' {
-					out.WriteByte('\n')
+		case '-':
+			if i+1 < limit && s[i+1] == '-' {
+				out.WriteString(s[runStart:i])
+				i += 2
+				for i < limit && s[i] != '\n' {
 					i++
-					continue
 				}
-				if s[i] == '/' && i+1 < limit && s[i+1] == '-' {
-					depth++
-					i += 2
-					continue
-				}
-				if s[i] == '-' && i+1 < limit && s[i+1] == '/' {
-					depth--
-					i += 2
-					out.WriteByte(' ')
-					continue
-				}
-				i++
+				runStart = i
+				continue
 			}
-			continue
-		}
-		if stopAtRBrace {
-			if s[i] == '{' {
-				braceDepth++
-			} else if s[i] == '}' {
-				braceDepth--
+			i++
+		case '/':
+			if i+1 < limit && s[i+1] == '-' {
+				out.WriteString(s[runStart:i])
+				depth := 1
+				i += 2
+				for i < limit && depth > 0 {
+					c := s[i]
+					if c == '\n' {
+						out.WriteByte('\n')
+						i++
+						continue
+					}
+					if c == '/' && i+1 < limit && s[i+1] == '-' {
+						depth++
+						i += 2
+						continue
+					}
+					if c == '-' && i+1 < limit && s[i+1] == '/' {
+						depth--
+						i += 2
+						out.WriteByte(' ')
+						continue
+					}
+					i++
+				}
+				runStart = i
+				continue
 			}
+			i++
+		default:
+			i++
 		}
-		out.WriteByte(s[i])
-		i++
 	}
+	out.WriteString(s[runStart:i])
 	return i
 }
 

@@ -3,6 +3,7 @@ package leanlex
 import (
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // SourceAnalysis summarizes statically detectable side-effect, environment, asset, axiom, and
@@ -145,6 +146,232 @@ var (
 	}
 )
 
+const (
+	tokAmbientIO uint32 = 1 << iota
+	tokDotAmbientIO
+	tokMetaType
+	tokAxiomInsp
+	tokEvalExecKw
+	tokIOMetaKw
+	tokDeclMetaKw
+	tokOpenFSWord
+	tokOpenFSHandleKw
+	tokOpenPrimKw
+	tokOpenProcKw
+	tokOpenPathKw
+	tokOpenIOKw
+	tokMultiPrefix
+	tokSpecialKw
+	tokCallSuffix
+)
+
+const (
+	openNSIO uint16 = 1 << iota
+	openNSSystem
+	openNSIOFS
+	openNSFS
+	openNSIOFSHandle
+	openNSFSHandle
+	openNSHandle
+	openNSIOPrim
+	openNSPrim
+	openNSIOPrimHandle
+	openNSPrimHandle
+	openNSIOProcess
+	openNSProcess
+	openNSSystemFilePath
+	openNSFilePath
+)
+
+var (
+	asciiIdentStart      [128]bool
+	asciiIdentCont       [128]bool
+	singleSegLenMask     [128]uint64
+	singleSegFlags       map[string]uint32
+	multiSegTokenFlags   map[string]uint32
+	multiSegExactKwFlags map[string]uint32
+	openNamespaceBits    = map[string]uint16{
+		"IO":              openNSIO,
+		"System":          openNSSystem,
+		"IO.FS":           openNSIOFS,
+		"FS":              openNSFS,
+		"IO.FS.Handle":    openNSIOFSHandle,
+		"FS.Handle":       openNSFSHandle,
+		"Handle":          openNSHandle,
+		"IO.Prim":         openNSIOPrim,
+		"Prim":            openNSPrim,
+		"IO.Prim.Handle":  openNSIOPrimHandle,
+		"Prim.Handle":     openNSPrimHandle,
+		"IO.Process":      openNSIOProcess,
+		"Process":         openNSProcess,
+		"System.FilePath": openNSSystemFilePath,
+		"FilePath":        openNSFilePath,
+	}
+)
+
+func init() {
+	for c := 'a'; c <= 'z'; c++ {
+		asciiIdentStart[c] = true
+		asciiIdentCont[c] = true
+	}
+	for c := 'A'; c <= 'Z'; c++ {
+		asciiIdentStart[c] = true
+		asciiIdentCont[c] = true
+	}
+	for c := '0'; c <= '9'; c++ {
+		asciiIdentStart[c] = true
+		asciiIdentCont[c] = true
+	}
+	asciiIdentStart['_'] = true
+	asciiIdentCont['_'] = true
+	asciiIdentStart['\''] = true
+	asciiIdentCont['\''] = true
+	asciiIdentCont['!'] = true
+	asciiIdentCont['?'] = true
+
+	singleSegFlags = make(map[string]uint32, 256)
+	multiSegTokenFlags = make(map[string]uint32, 128)
+	multiSegExactKwFlags = make(map[string]uint32, 32)
+
+	addTokenList := func(tokens []string, flag uint32) {
+		for _, tok := range tokens {
+			if strings.HasPrefix(tok, ".") {
+				singleSegFlags[tok[1:]] |= tokDotAmbientIO
+				continue
+			}
+			if dot := strings.IndexByte(tok, '.'); dot >= 0 {
+				multiSegTokenFlags[tok] |= flag
+				singleSegFlags[tok[:dot]] |= tokMultiPrefix
+				continue
+			}
+			singleSegFlags[tok] |= flag
+		}
+	}
+	addKeywordList := func(tokens []string, flag uint32) {
+		for _, tok := range tokens {
+			if dot := strings.IndexByte(tok, '.'); dot >= 0 {
+				multiSegExactKwFlags[tok] |= flag
+				singleSegFlags[tok[:dot]] |= tokMultiPrefix
+				continue
+			}
+			singleSegFlags[tok] |= flag
+		}
+	}
+
+	addTokenList(ambientIOTokens, tokAmbientIO)
+	addTokenList(metaprogramTypeTokens, tokMetaType)
+	addTokenList(axiomInspectorTokens, tokAxiomInsp)
+	addTokenList(openedIOFSBareTokens, tokOpenFSWord)
+
+	addKeywordList(evalExecKeywords, tokEvalExecKw)
+	addKeywordList(ioMetaprogramKeywords, tokIOMetaKw)
+	addKeywordList(declMetaprogramKeywords, tokDeclMetaKw)
+	addKeywordList(openedIOFSHandleBareTokens, tokOpenFSHandleKw)
+	addKeywordList(openedIOPrimBareTokens, tokOpenPrimKw)
+	addKeywordList(openedIOProcessBareTokens, tokOpenProcKw)
+	addKeywordList(openedFilePathBareTokens, tokOpenPathKw)
+	addKeywordList(openedIOBareTokens, tokOpenIOKw)
+
+	for _, kw := range []string{
+		"open", "attribute", "native_decide", "unsafe", "macro",
+		"initialize", "builtin_initialize", "renaming",
+		"namespace", "structure", "inductive", "class",
+		"def", "abbrev", "opaque", "axiom", "constant", "export",
+	} {
+		singleSegFlags[kw] |= tokSpecialKw
+	}
+	for _, call := range []string{"getEnv", "include_str", "include_bin"} {
+		singleSegFlags[call] |= tokCallSuffix
+	}
+	for tok := range singleSegFlags {
+		if len(tok) > 0 && len(tok) < 64 && tok[0] < utf8.RuneSelf {
+			singleSegLenMask[tok[0]] |= uint64(1) << uint(len(tok))
+		}
+	}
+}
+
+type tokSpan struct {
+	start, end int
+}
+
+func isSegStartAt(s string, i int) bool {
+	b := s[i]
+	if b < utf8.RuneSelf {
+		return asciiIdentStart[b]
+	}
+	r, _ := utf8.DecodeRuneInString(s[i:])
+	return isIdentRune(r)
+}
+
+func scanIdentSegEnd(s string, i int) int {
+	n := len(s)
+	for i < n {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if !asciiIdentCont[b] {
+				break
+			}
+			i++
+			continue
+		}
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		if !isIdentRune(r) {
+			break
+		}
+		i += sz
+	}
+	return i
+}
+
+func scanOpenClauseNamespaces(clause string) uint16 {
+	var mask uint16
+	n := len(clause)
+	for i := 0; i < n; {
+		hasLeadingDot := false
+		if clause[i] == '.' {
+			if i+1 < n && isSegStartAt(clause, i+1) {
+				hasLeadingDot = true
+				i++
+			} else {
+				i++
+				continue
+			}
+		} else if !isSegStartAt(clause, i) {
+			i++
+			continue
+		}
+		chainStart := i
+		hasTrailingDot := false
+		for {
+			i = scanIdentSegEnd(clause, i)
+			if i < n && clause[i] == '.' {
+				if i+1 < n && isSegStartAt(clause, i+1) {
+					i++
+					continue
+				}
+				hasTrailingDot = true
+				i++
+			}
+			break
+		}
+		chainEnd := i
+		if hasTrailingDot {
+			chainEnd--
+		}
+		if hasLeadingDot || hasTrailingDot {
+			continue
+		}
+		chain := clause[chainStart:chainEnd]
+		if chain == "in" {
+			break
+		}
+		if bits, ok := openNamespaceBits[strings.TrimPrefix(chain, "_root_.")]; ok {
+			mask |= bits
+		}
+	}
+	return mask
+}
+
 // AnalyzeSource inspects Lean source code after stripping comments and masking string literals,
 // eliminating drift between planner, CLI env capture, CAS tainting, and worker replay gates.
 func AnalyzeSource(src []byte) SourceAnalysis {
@@ -153,148 +380,471 @@ func AnalyzeSource(src []byte) SourceAnalysis {
 	}
 	noComments := StripCommentsPreserveLines(src)
 	masked := maskStrings(noComments)
+	return analyzeMaskedSinglePass(masked, noComments)
+}
 
+func analyzeMaskedSinglePass(masked, noComments string) SourceAnalysis {
 	var out SourceAnalysis
-	out.LiteralGetEnvKeys = extractLiteralCallsFromStripped(masked, noComments, []string{"IO.getEnv", "getEnv"})
-	out.LiteralIncludePaths = extractLiteralCallsFromStripped(masked, noComments, []string{"include_str", "include_bin"})
-	out.DynamicIOGetEnv = hasNonLiteralCallArg(masked, noComments, "IO.getEnv") ||
-		(hasOpenNamespace(masked, "IO") && hasNonLiteralCallArg(masked, noComments, "getEnv"))
-	out.NonLiteralInclude = hasNonLiteralCallArg(masked, noComments, "include_str") ||
-		hasNonLiteralCallArg(masked, noComments, "include_bin")
+	var (
+		literalGetEnv        []string
+		seenGetEnv           map[string]bool
+		literalInclude       []string
+		seenInclude          map[string]bool
+		seenNonLitBareGetEnv bool
+		openedNS             uint16
+		seenOpened           uint32
+		attrSkipUntil        int
+		initSpans            []tokSpan
+		builtinInitSpans     []tokSpan
+		macroSpans           []tokSpan
+		segBuf               [16]tokSpan
+	)
 
-	out.HasRelativeIO = out.DynamicIOGetEnv || out.NonLiteralInclude ||
-		containsAnyToken(masked, ambientIOTokens) || hasOpenedAmbientNamespaceCall(masked)
-	out.HasEvalOrRunCmd = containsEvalHashCmd(masked) || containsAnyKeyword(masked, evalExecKeywords)
-	out.HasNativeDecide = containsKeyword(masked, "native_decide")
-	out.HasUnsafeOrExtern = containsKeyword(masked, "unsafe")
-	out.ShadowsInitAlloc = shadowsPureInitAllocator(masked)
-
-	attrMeta, attrInit, attrExtern := scanAttributeDecls(masked)
-	if attrExtern {
-		out.HasUnsafeOrExtern = true
-	}
-	if attrInit {
-		out.HasImpureInit, out.HasOpaqueInit = true, true
-		out.DefinesMetaprogram, out.DefinesIOMetaprogram = true, true
-	}
-	if attrMeta {
-		out.DefinesMetaprogram, out.DefinesIOMetaprogram = true, true
-	}
-
-	pureInit, impureInit, opaqueInit := classifyInitializers(masked, out.ShadowsInitAlloc)
-	out.HasPureInit = pureInit
-	if impureInit {
-		out.HasImpureInit = true
-		out.DefinesMetaprogram, out.DefinesIOMetaprogram = true, true
-	}
-	if opaqueInit {
-		out.HasOpaqueInit = true
+	recordLiteral := func(dst *[]string, seen *map[string]bool, val string) {
+		if val == "" {
+			return
+		}
+		if *seen == nil {
+			*seen = make(map[string]bool, 4)
+		}
+		if !(*seen)[val] {
+			(*seen)[val] = true
+			*dst = append(*dst, val)
+		}
 	}
 
-	for _, kw := range ioMetaprogramKeywords {
-		if containsKeyword(masked, kw) {
+	applyAttr := func(openBracket int) {
+		nextPos, aMeta, aInit, aExtern := classifyAttributeList(masked, openBracket)
+		attrSkipUntil = nextPos
+		if aExtern {
+			out.HasUnsafeOrExtern = true
+		}
+		if aInit {
+			out.HasImpureInit, out.HasOpaqueInit = true, true
 			out.DefinesMetaprogram, out.DefinesIOMetaprogram = true, true
-			break
 		}
-	}
-	if !out.DefinesIOMetaprogram && containsAnyToken(masked, metaprogramTypeTokens) {
-		out.DefinesMetaprogram, out.DefinesIOMetaprogram = true, true
-	}
-	for _, kw := range declMetaprogramKeywords {
-		if containsKeyword(masked, kw) {
-			out.DefinesMetaprogram = true
-			break
-		}
-	}
-	if containsKeyword(masked, "macro") {
-		out.DefinesMetaprogram = true
-		if !out.DefinesIOMetaprogram {
-			// Pure `macro ... => \`(...)` tactics run in pure `MacroM` and cannot lift `IO`.
-			hasTracked := len(out.LiteralGetEnvKeys) > 0 || len(out.LiteralIncludePaths) > 0
-			if out.HasEvalOrRunCmd || out.HasNativeDecide || out.HasImpureInit ||
-				out.HasAmbientSource() || hasTracked || !allMacrosArePureQuotations(masked) {
-				out.DefinesIOMetaprogram = true
-			}
+		if aMeta {
+			out.DefinesMetaprogram, out.DefinesIOMetaprogram = true, true
 		}
 	}
 
-	out.InspectsAxioms = containsAnyToken(masked, axiomInspectorTokens)
-	for rest := masked; ; {
-		_, cmd, found := strings.Cut(rest, "#print")
-		if !found {
-			break
+	n := len(masked)
+	for i := 0; i < n; {
+		b := masked[i]
+		if b == '#' {
+			rem := masked[i:]
+			if strings.HasPrefix(rem, "#eval!") {
+				out.HasEvalOrRunCmd = true
+				i += len("#eval!")
+				continue
+			}
+			if strings.HasPrefix(rem, "#eval") {
+				out.HasEvalOrRunCmd = true
+				i += len("#eval")
+				continue
+			}
+			if strings.HasPrefix(rem, "#guard") && (len(rem) == len("#guard") || rem[len("#guard")] != '_') {
+				out.HasEvalOrRunCmd = true
+				i += len("#guard")
+				continue
+			}
+			if !out.PrintsProofs && strings.HasPrefix(rem, "#print") {
+				cmd := rem[len("#print"):]
+				p := skipWS(cmd, 0)
+				word := readBareIdent(cmd, p)
+				handled := false
+				if word == "sig" || word == "axioms" {
+					q := skipWS(cmd, p+len(word))
+					name := readBareIdent(cmd, q)
+					if (name != "" && !declStarterKeywords[name]) || strings.HasPrefix(cmd[q:], "«") {
+						out.InspectsAxioms = out.InspectsAxioms || word == "axioms"
+						handled = true
+					}
+				}
+				if !handled {
+					out.InspectsAxioms, out.PrintsProofs = true, true
+				}
+			}
+			i++
+			continue
 		}
-		rest = cmd
-		p := skipWS(cmd, 0)
-		word := readBareIdent(cmd, p)
-		if word == "sig" || word == "axioms" {
-			q := skipWS(cmd, p+len(word))
-			name := readBareIdent(cmd, q)
-			if (name != "" && !declStarterKeywords[name]) || strings.HasPrefix(cmd[q:], "«") {
-				out.InspectsAxioms = out.InspectsAxioms || word == "axioms"
+		if b == '@' && i+1 < n && masked[i+1] == '[' {
+			if i >= attrSkipUntil {
+				applyAttr(i + 1)
+			}
+			i += 2
+			continue
+		}
+
+		hasLeadingDot := false
+		if b == '.' {
+			if i+1 < n && isSegStartAt(masked, i+1) {
+				hasLeadingDot = true
+				i++
+			} else {
+				i++
+				continue
+			}
+		} else if b < utf8.RuneSelf {
+			if !asciiIdentStart[b] {
+				i++
+				continue
+			}
+		} else {
+			r, sz := utf8.DecodeRuneInString(masked[i:])
+			if !isIdentRune(r) {
+				i += sz
 				continue
 			}
 		}
-		out.InspectsAxioms, out.PrintsProofs = true, true
-		break
+
+		segs := segBuf[:0]
+		hasTrailingDot := false
+		for {
+			segStart := i
+			for i < n && masked[i] < utf8.RuneSelf && asciiIdentCont[masked[i]] {
+				i++
+			}
+			if i < n && masked[i] >= utf8.RuneSelf {
+				i = scanIdentSegEnd(masked, i)
+			}
+			segs = append(segs, tokSpan{start: segStart, end: i})
+			if i < n && masked[i] == '.' {
+				if i+1 < n && isSegStartAt(masked, i+1) {
+					i++
+					continue
+				}
+				hasTrailingDot = true
+				i++
+			}
+			break
+		}
+
+		var firstFlags, lastFlags uint32
+		numSegs := len(segs)
+		for k := 0; k < numSegs; k++ {
+			sp := segs[k]
+			segLen := sp.end - sp.start
+			var f uint32
+			if b0 := masked[sp.start]; b0 < utf8.RuneSelf && segLen < 64 && singleSegLenMask[b0]&(uint64(1)<<uint(segLen)) != 0 {
+				f = singleSegFlags[masked[sp.start:sp.end]]
+			}
+			if k == 0 {
+				firstFlags = f
+			}
+			if k == numSegs-1 {
+				lastFlags = f
+			}
+			if f == 0 {
+				continue
+			}
+			if f&tokAmbientIO != 0 {
+				out.HasRelativeIO = true
+			}
+			if f&tokDotAmbientIO != 0 && (k > 0 || hasLeadingDot) {
+				out.HasRelativeIO = true
+			}
+			if f&tokMetaType != 0 {
+				out.DefinesMetaprogram, out.DefinesIOMetaprogram = true, true
+			}
+			if f&tokAxiomInsp != 0 {
+				out.InspectsAxioms = true
+			}
+			if f&tokOpenFSWord != 0 {
+				seenOpened |= tokOpenFSWord
+			}
+			if f&tokMultiPrefix != 0 && k+1 < numSegs {
+				maxEnd := min(k+4, numSegs)
+				for endIdx := k + 2; endIdx <= maxEnd; endIdx++ {
+					if mf := multiSegTokenFlags[masked[sp.start:segs[endIdx-1].end]]; mf != 0 {
+						if mf&tokAmbientIO != 0 {
+							out.HasRelativeIO = true
+						}
+						if mf&tokMetaType != 0 {
+							out.DefinesMetaprogram, out.DefinesIOMetaprogram = true, true
+						}
+						if mf&tokOpenFSWord != 0 {
+							seenOpened |= tokOpenFSWord
+						}
+					}
+				}
+			}
+		}
+
+		chainStart := segs[0].start
+		chainEnd := segs[numSegs-1].end
+
+		if !hasTrailingDot && lastFlags&tokCallSuffix != 0 {
+			lastSeg := masked[segs[numSegs-1].start:chainEnd]
+			val, isLit := scanLiteralCallArg(noComments, chainEnd)
+			switch lastSeg {
+			case "getEnv":
+				if isLit {
+					recordLiteral(&literalGetEnv, &seenGetEnv, val)
+				} else if numSegs >= 2 && masked[segs[numSegs-2].start:segs[numSegs-2].end] == "IO" {
+					out.DynamicIOGetEnv = true
+				} else {
+					seenNonLitBareGetEnv = true
+				}
+			case "include_str", "include_bin":
+				if isLit {
+					recordLiteral(&literalInclude, &seenInclude, val)
+				} else {
+					out.NonLiteralInclude = true
+				}
+			}
+		}
+
+		if hasLeadingDot || hasTrailingDot {
+			continue
+		}
+
+		if numSegs == 1 {
+			if firstFlags == 0 {
+				continue
+			}
+			if firstFlags&tokEvalExecKw != 0 {
+				out.HasEvalOrRunCmd = true
+			}
+			if firstFlags&tokIOMetaKw != 0 {
+				out.DefinesMetaprogram, out.DefinesIOMetaprogram = true, true
+			}
+			if firstFlags&tokDeclMetaKw != 0 {
+				out.DefinesMetaprogram = true
+			}
+			if openMask := firstFlags & (tokOpenFSHandleKw | tokOpenPrimKw | tokOpenProcKw | tokOpenPathKw | tokOpenIOKw); openMask != 0 {
+				seenOpened |= openMask
+			}
+			if firstFlags&tokSpecialKw != 0 {
+				kw := masked[chainStart:chainEnd]
+				switch kw {
+				case "native_decide":
+					out.HasNativeDecide = true
+				case "unsafe":
+					out.HasUnsafeOrExtern = true
+				case "macro":
+					out.DefinesMetaprogram = true
+					macroSpans = append(macroSpans, tokSpan{start: chainStart, end: chainEnd})
+				case "initialize":
+					initSpans = append(initSpans, tokSpan{start: chainStart, end: chainEnd})
+				case "builtin_initialize":
+					builtinInitSpans = append(builtinInitSpans, tokSpan{start: chainStart, end: chainEnd})
+				case "renaming":
+					out.ShadowsInitAlloc = true
+				case "attribute":
+					if chainStart >= attrSkipUntil {
+						p := skipWS(masked, chainEnd)
+						if p < n && masked[p] == '[' {
+							applyAttr(p)
+						}
+					}
+				case "open":
+					if chainEnd < n && isASCIIWS(masked[chainEnd]) {
+						indent := lineIndentOf(masked, chainStart)
+						clauseEnd := scanDeclBlockEnd(masked, chainEnd, indent)
+						openedNS |= scanOpenClauseNamespaces(masked[chainEnd:clauseEnd])
+					}
+				case "namespace", "structure", "inductive", "class":
+					if !out.ShadowsInitAlloc {
+						name := readUnwrappedIdent(masked, skipWS(masked, chainEnd))
+						last := name
+						if dot := strings.LastIndexByte(name, '.'); dot >= 0 {
+							last = name[dot+1:]
+						}
+						if last == "IO" || last == "Std" || last == "Mutex" {
+							out.ShadowsInitAlloc = true
+						}
+					}
+				case "def", "abbrev", "opaque", "axiom", "constant":
+					if !out.ShadowsInitAlloc {
+						name := readUnwrappedIdent(masked, skipWS(masked, chainEnd))
+						if name == "mkRef" || name == "Mutex.new" ||
+							strings.HasSuffix(name, ".mkRef") || strings.HasSuffix(name, ".Mutex.new") {
+							out.ShadowsInitAlloc = true
+						}
+					}
+				case "export":
+					if !out.ShadowsInitAlloc && exportShadowsInitAlloc(masked, chainStart, chainEnd) {
+						out.ShadowsInitAlloc = true
+					}
+				}
+			}
+		} else if numSegs <= 3 && firstFlags&tokMultiPrefix != 0 {
+			if mf := multiSegExactKwFlags[masked[chainStart:chainEnd]]; mf != 0 {
+				seenOpened |= mf
+			}
+		}
+	}
+
+	sort.Strings(literalGetEnv)
+	sort.Strings(literalInclude)
+	out.LiteralGetEnvKeys = literalGetEnv
+	out.LiteralIncludePaths = literalInclude
+
+	openedIO := openedNS&openNSIO != 0
+	if openedIO && seenNonLitBareGetEnv {
+		out.DynamicIOGetEnv = true
+	}
+	if out.DynamicIOGetEnv || out.NonLiteralInclude {
+		out.HasRelativeIO = true
+	}
+	if !out.HasRelativeIO && openedNS != 0 && seenOpened != 0 {
+		openedSys := openedNS&openNSSystem != 0
+		openedFS := openedNS&openNSIOFS != 0 || (openedIO && openedNS&openNSFS != 0)
+		openedFSHandle := openedNS&openNSIOFSHandle != 0 ||
+			(openedIO && openedNS&openNSFSHandle != 0) ||
+			(openedFS && openedNS&openNSHandle != 0)
+		openedPrim := openedNS&openNSIOPrim != 0 || (openedIO && openedNS&openNSPrim != 0)
+		openedPrimHandle := openedNS&openNSIOPrimHandle != 0 ||
+			(openedIO && openedNS&openNSPrimHandle != 0) ||
+			(openedPrim && openedNS&openNSHandle != 0)
+		openedProc := openedNS&openNSIOProcess != 0 || (openedIO && openedNS&openNSProcess != 0)
+		openedPath := openedNS&openNSSystemFilePath != 0 || (openedSys && openedNS&openNSFilePath != 0)
+		if (openedFS && seenOpened&tokOpenFSWord != 0) ||
+			((openedFSHandle || openedPrimHandle) && seenOpened&tokOpenFSHandleKw != 0) ||
+			(openedPrim && seenOpened&tokOpenPrimKw != 0) ||
+			(openedProc && seenOpened&tokOpenProcKw != 0) ||
+			(openedPath && seenOpened&tokOpenPathKw != 0) ||
+			(openedIO && seenOpened&tokOpenIOKw != 0) {
+			out.HasRelativeIO = true
+		}
+	}
+
+	classifyInitGroup := func(spans []tokSpan) {
+		for _, sp := range spans {
+			if out.ShadowsInitAlloc || parenDepthAt(masked, sp.start) > 0 {
+				out.HasImpureInit, out.HasOpaqueInit = true, true
+				out.DefinesMetaprogram, out.DefinesIOMetaprogram = true, true
+				return
+			}
+			pure, opaque := classifySingleInit(masked, sp.start, sp.end)
+			if pure {
+				out.HasPureInit = true
+			} else {
+				out.HasImpureInit = true
+				out.DefinesMetaprogram, out.DefinesIOMetaprogram = true, true
+			}
+			if opaque {
+				out.HasOpaqueInit = true
+			}
+		}
+	}
+	if len(initSpans) > 0 {
+		classifyInitGroup(initSpans)
+	}
+	if len(builtinInitSpans) > 0 {
+		classifyInitGroup(builtinInitSpans)
+	}
+
+	if len(macroSpans) > 0 && !out.DefinesIOMetaprogram {
+		hasTracked := len(out.LiteralGetEnvKeys) > 0 || len(out.LiteralIncludePaths) > 0
+		if out.HasEvalOrRunCmd || out.HasNativeDecide || out.HasImpureInit ||
+			out.HasAmbientSource() || hasTracked {
+			out.DefinesIOMetaprogram = true
+		} else {
+			for _, sp := range macroSpans {
+				if !isSinglePureMacro(masked, sp.start, sp.end) {
+					out.DefinesIOMetaprogram = true
+					break
+				}
+			}
+		}
 	}
 	return out
 }
 
 // maskStrings preserves exact byte offsets into noComments so literal extraction can index both.
 func maskStrings(noComments string) string {
+	if strings.IndexByte(noComments, '"') < 0 {
+		return noComments
+	}
 	var b strings.Builder
 	b.Grow(len(noComments))
 	maskStringsRange(noComments, 0, len(noComments), false, &b)
 	return b.String()
 }
 
+const maskSpaces64 = "                                                                "
+
+func writeMaskedSpaces(n int, b *strings.Builder) {
+	for n >= len(maskSpaces64) {
+		b.WriteString(maskSpaces64)
+		n -= len(maskSpaces64)
+	}
+	if n > 0 {
+		b.WriteString(maskSpaces64[:n])
+	}
+}
+
 func writeMaskedSpan(s string, start, end int, b *strings.Builder) {
-	for j := start; j < end; j++ {
-		if s[j] == '\n' {
-			b.WriteByte('\n')
-		} else {
-			b.WriteByte(' ')
+	for start < end {
+		nl := strings.IndexByte(s[start:end], '\n')
+		if nl < 0 {
+			writeMaskedSpaces(end-start, b)
+			return
 		}
+		writeMaskedSpaces(nl, b)
+		b.WriteByte('\n')
+		start += nl + 1
 	}
 }
 
 func maskStringsRange(s string, i, limit int, stopAtRBrace bool, b *strings.Builder) int {
 	braceDepth := 0
+	runStart := i
 	for i < limit {
-		if stopAtRBrace && s[i] == '}' && braceDepth == 0 {
-			return i
-		}
-		if end, ok := ScanGuillemetEnd(s, i); ok {
-			b.WriteString(s[i:end])
-			i = end
-			continue
-		}
-		if openQ, closeQ, end, ok := ScanRawStringEnd(s, i); ok {
-			b.WriteString(s[i : openQ+1])
-			writeMaskedSpan(s, openQ+1, closeQ, b)
-			if closeQ < end {
-				b.WriteString(s[closeQ:end])
+		switch s[i] {
+		case '}':
+			if stopAtRBrace {
+				if braceDepth == 0 {
+					b.WriteString(s[runStart:i])
+					return i
+				}
+				braceDepth--
 			}
-			i = end
-			continue
-		}
-		if end, ok := ScanCharLiteralEnd(s, i); ok {
-			b.WriteString(s[i:end])
-			i = end
-			continue
-		}
-		if s[i] == '"' {
+			i++
+		case '{':
+			if stopAtRBrace {
+				braceDepth++
+			}
+			i++
+		case 0xC2:
+			if i+1 < limit && s[i+1] == 0xAB {
+				if end, ok := ScanGuillemetEnd(s, i); ok {
+					i = end
+					continue
+				}
+			}
+			i++
+		case 'r':
+			if i+1 < limit && (s[i+1] == '"' || s[i+1] == '#') {
+				if openQ, closeQ, end, ok := ScanRawStringEnd(s, i); ok {
+					b.WriteString(s[runStart : openQ+1])
+					writeMaskedSpan(s, openQ+1, closeQ, b)
+					runStart = closeQ
+					i = end
+					continue
+				}
+			}
+			i++
+		case '\'':
+			if end, ok := ScanCharLiteralEnd(s, i); ok {
+				i = end
+				continue
+			}
+			i++
+		case '"':
 			if IsInterpStringStart(s, i) {
-				b.WriteByte('"')
+				b.WriteString(s[runStart : i+1])
 				i++
 				for i < limit {
-					if s[i] == '\\' && i+1 < limit {
+					c := s[i]
+					if c == '\\' && i+1 < limit {
 						writeMaskedSpan(s, i, i+2, b)
 						i += 2
 						continue
 					}
-					if s[i] == '{' {
+					if c == '{' {
 						b.WriteByte('{')
 						i = maskStringsRange(s, i+1, limit, true, b)
 						if i < limit && s[i] == '}' {
@@ -303,34 +853,35 @@ func maskStringsRange(s string, i, limit int, stopAtRBrace bool, b *strings.Buil
 						}
 						continue
 					}
-					if s[i] == '"' {
+					if c == '"' {
 						b.WriteByte('"')
 						i++
 						break
 					}
-					writeMaskedSpan(s, i, i+1, b)
+					if c == '\n' {
+						b.WriteByte('\n')
+					} else {
+						b.WriteByte(' ')
+					}
 					i++
 				}
+				runStart = i
 				continue
 			}
 			if _, end, ok := ParseLeanStringAt(s, i); ok && end >= i+2 {
-				b.WriteByte('"')
+				b.WriteString(s[runStart : i+1])
 				writeMaskedSpan(s, i+1, end-1, b)
 				b.WriteByte('"')
+				runStart = end
 				i = end
 				continue
 			}
+			i++
+		default:
+			i++
 		}
-		if stopAtRBrace {
-			if s[i] == '{' {
-				braceDepth++
-			} else if s[i] == '}' {
-				braceDepth--
-			}
-		}
-		b.WriteByte(s[i])
-		i++
 	}
+	b.WriteString(s[runStart:i])
 	return i
 }
 
@@ -360,79 +911,6 @@ func scanLiteralCallArg(noComments string, pos int) (string, bool) {
 	return val, true
 }
 
-func extractLiteralCallsFromStripped(masked, noComments string, markers []string) []string {
-	var out []string
-	seen := make(map[string]bool)
-	for _, marker := range markers {
-		forEachCallPos(masked, marker, func(pos int) bool {
-			if val, ok := scanLiteralCallArg(noComments, pos); ok && val != "" && !seen[val] {
-				seen[val] = true
-				out = append(out, val)
-			}
-			return true
-		})
-	}
-	sort.Strings(out)
-	return out
-}
-
-func hasNonLiteralCallArg(masked, noComments, marker string) bool {
-	found := false
-	forEachCallPos(masked, marker, func(pos int) bool {
-		if _, ok := scanLiteralCallArg(noComments, pos); !ok {
-			found = true
-			return false
-		}
-		return true
-	})
-	return found
-}
-
-func forEachCallPos(masked, marker string, fn func(afterMarker int) bool) {
-	off := 0
-	for {
-		idx := strings.Index(masked[off:], marker)
-		if idx < 0 {
-			return
-		}
-		start := off + idx
-		pos := start + len(marker)
-		off = pos
-		prevOK := !prevContinuesIdent(masked, start) || masked[start-1] == '.'
-		nextOK := !nextContinuesIdent(masked, pos)
-		if prevOK && nextOK && !fn(pos) {
-			return
-		}
-	}
-}
-
-func containsAnyToken(masked string, tokens []string) bool {
-	for _, tok := range tokens {
-		if containsQualifiedOrWordToken(masked, tok) {
-			return true
-		}
-	}
-	return false
-}
-
-func containsQualifiedOrWordToken(masked, token string) bool {
-	off := 0
-	for {
-		idx := strings.Index(masked[off:], token)
-		if idx < 0 {
-			return false
-		}
-		start := off + idx
-		end := start + len(token)
-		off = end
-		prevOK := !prevContinuesIdent(masked, start) || masked[start-1] == '.' || strings.HasPrefix(token, ".")
-		nextOK := !nextContinuesIdent(masked, end) || masked[end] == '.' || strings.HasSuffix(token, ".")
-		if prevOK && nextOK {
-			return true
-		}
-	}
-}
-
 func forEachKeywordPos(masked, kw string, fn func(start, end int) bool) {
 	off := 0
 	for {
@@ -452,80 +930,10 @@ func forEachKeywordPos(masked, kw string, fn func(start, end int) bool) {
 }
 
 func containsKeyword(masked, kw string) bool {
-	return indexKeyword(masked, kw) >= 0
-}
-
-func containsAnyKeyword(masked string, tokens []string) bool {
-	for _, tok := range tokens {
-		if containsKeyword(masked, tok) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasOpenedAmbientNamespaceCall(masked string) bool {
-	openedIO := hasOpenNamespace(masked, "IO")
-	openedSys := hasOpenNamespace(masked, "System")
-	openedFS := hasOpenNamespace(masked, "IO.FS") || (openedIO && hasOpenNamespace(masked, "FS"))
-	openedFSHandle := hasOpenNamespace(masked, "IO.FS.Handle") ||
-		(openedIO && hasOpenNamespace(masked, "FS.Handle")) ||
-		(openedFS && hasOpenNamespace(masked, "Handle"))
-	openedPrim := hasOpenNamespace(masked, "IO.Prim") || (openedIO && hasOpenNamespace(masked, "Prim"))
-	openedPrimHandle := hasOpenNamespace(masked, "IO.Prim.Handle") ||
-		(openedIO && hasOpenNamespace(masked, "Prim.Handle")) ||
-		(openedPrim && hasOpenNamespace(masked, "Handle"))
-	openedProc := hasOpenNamespace(masked, "IO.Process") || (openedIO && hasOpenNamespace(masked, "Process"))
-	openedPath := hasOpenNamespace(masked, "System.FilePath") || (openedSys && hasOpenNamespace(masked, "FilePath"))
-	if openedFS && containsAnyToken(masked, openedIOFSBareTokens) {
-		return true
-	}
-	if (openedFSHandle || openedPrimHandle) && containsAnyKeyword(masked, openedIOFSHandleBareTokens) {
-		return true
-	}
-	if openedPrim && containsAnyKeyword(masked, openedIOPrimBareTokens) {
-		return true
-	}
-	if openedProc && containsAnyKeyword(masked, openedIOProcessBareTokens) {
-		return true
-	}
-	if openedPath && containsAnyKeyword(masked, openedFilePathBareTokens) {
-		return true
-	}
-	if openedIO && containsAnyKeyword(masked, openedIOBareTokens) {
-		return true
-	}
-	return false
-}
-
-func hasOpenNamespace(masked, ns string) bool {
 	found := false
-	rootNS := "_root_." + ns
-	forEachKeywordPos(masked, "open", func(start, end int) bool {
-		p := end
-		if p >= len(masked) || (masked[p] != ' ' && masked[p] != '\t' && masked[p] != '\r' && masked[p] != '\n') {
-			return true
-		}
-		indent := lineIndentOf(masked, start)
-		clauseEnd := scanDeclBlockEnd(masked, p, indent)
-		clause := masked[p:clauseEnd]
-		if inIdx := indexKeyword(clause, "in"); inIdx >= 0 {
-			clause = clause[:inIdx]
-		}
-		if containsKeyword(clause, ns) || containsKeyword(clause, rootNS) {
-			found = true
-			return false
-		}
-		return true
-	})
-	return found
-}
-
-func indexKeyword(s, kw string) int {
-	pos := -1
-	forEachKeywordPos(s, kw, func(start, _ int) bool {
-		pos = start
+	forEachKeywordPos(masked, kw, func(_, _ int) bool {
+		found = true
 		return false
 	})
-	return pos
+	return found
 }
