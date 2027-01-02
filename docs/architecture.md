@@ -244,7 +244,10 @@ persistent `OleanImportsCache` (backed by SQLite `file_stamps` in
 ## Modular Lean worker (`internal/worker`)
 
 `internal/worker` compiles the embedded `Worker/*.lean` sources on cache miss
-under a build lock inside `<cacheDir>/toolchains/<key>/`. Each one-shot worker:
+under a build lock inside `<cacheDir>/toolchains/<key>/`, bounded in `check`
+by a dedicated cold-build timeout (`max(5m, ModuleTimeout)`) so short per-file
+timeouts do not cause spurious cold-start failures while hung builds fail with
+`timed_out`. Each one-shot worker:
 
 - Enforces one-shot execution: a single `init` followed by a single `check`
   and `shutdown` per subprocess; duplicate `init` or `check` frames are
