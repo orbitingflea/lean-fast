@@ -31,9 +31,13 @@ func TestAcquireExecMemgateRespectsBudgetAtLoopTop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const maxClaim = int64(4096) * bytesPerMiB
+	const (
+		maxClaim = int64(4096) * bytesPerMiB
+		budget   = 500 * time.Millisecond
+	)
 	var claims atomic.Int32
 	firstReleased := make(chan struct{})
+	budgetDeadline := make(chan time.Time, 1)
 	var releaseOnce sync.Once
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -71,7 +75,9 @@ func TestAcquireExecMemgateRespectsBudgetAtLoopTop(t *testing.T) {
 					_, _ = r.ReadByte()
 					releaseOnce.Do(func() { close(firstReleased) })
 				case 2:
-					time.Sleep(80 * time.Millisecond)
+					if d := time.Until(<-budgetDeadline); d > 0 {
+						time.Sleep(d)
+					}
 					_, _ = c.Write([]byte("{\"event\":\"queued\"}\n"))
 				default:
 					_, _ = c.Write([]byte("{\"event\":\"admitted\"}\n"))
@@ -93,7 +99,8 @@ func TestAcquireExecMemgateRespectsBudgetAtLoopTop(t *testing.T) {
 	}
 	go func() { <-firstReleased; _ = session.Release() }()
 
-	_, release, fail := acquireExecMemgate(ctx, cacheDir, 260*time.Millisecond, mg, 128*bytesPerMiB, "test", true)
+	budgetDeadline <- time.Now().Add(budget + 25*time.Millisecond)
+	_, release, fail := acquireExecMemgate(ctx, cacheDir, budget, mg, 128*bytesPerMiB, "test", true)
 	if release != nil {
 		release()
 	}
