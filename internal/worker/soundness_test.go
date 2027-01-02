@@ -602,6 +602,105 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		}
 	})
 
+	t.Run("dotted_decl_non_safe_attr_resolves_in_decl_namespace", func(t *testing.T) {
+		runWithPropagator := func(proofs map[string]string, content string) workerCheckResp {
+			initFrame := map[string]any{
+				"op":                  "init",
+				"toolchain_digest":    tc.Digest.Hex(),
+				"external_env_digest": "test-ext",
+				"is_module":           false,
+				"prelude":             false,
+				"imports":             []any{map[string]any{"module": "Lean.Meta.Tactic.Grind.PropagatorAttr"}},
+				"local_arts":          []any{},
+				"semantic_opts":       []any{},
+			}
+			checkFrame := map[string]any{
+				"op":            "check",
+				"req_id":        1,
+				"module":        "TestMod",
+				"file_name":     "TestMod.lean",
+				"content":       content,
+				"local_modules": []string{},
+			}
+			return runWorkerCheckFrames(t, ctx, binPath, tc, proofs, initFrame, checkFrame)
+		}
+
+		proofs := make(map[string]string)
+		mkSrc := func(nVal, targetBody string) string {
+			return strings.Join([]string{
+				"import Lean.Meta.Tactic.Grind.PropagatorAttr",
+				"def n : Nat := " + nVal,
+				"namespace Foo",
+				"def target (x : Nat) : Nat := " + targetBody,
+				"end Foo",
+				"@[builtin_grind_propagator ↑target] def Foo.prop : Lean.Meta.Grind.Propagator := fun n => let _ := n; pure ()",
+				"theorem downstream : 2 + 2 = 4 := rfl",
+				"",
+			}, "\n")
+		}
+		r1 := runWithPropagator(proofs, mkSrc("1", "x + 1"))
+		if !r1.OK || r1.TheoremsTotal != 1 || len(proofs) == 0 {
+			t.Fatalf("dotted v1 should pass and store proof, ok=%v total=%d stored=%d diags=%+v", r1.OK, r1.TheoremsTotal, len(proofs), r1.Diags)
+		}
+		r2 := runWithPropagator(proofs, mkSrc("2", "x + 1"))
+		if !r2.OK || r2.TheoremHits != 1 {
+			t.Fatalf("editing unrelated global def shadowed by dotted decl binder must preserve hit, ok=%v hits=%d diags=%+v", r2.OK, r2.TheoremHits, r2.Diags)
+		}
+		r3 := runWithPropagator(proofs, mkSrc("2", "x + 2"))
+		if !r3.OK || r3.TheoremHits != 0 {
+			t.Fatalf("editing Foo.target targeted via @[builtin_grind_propagator ↑target] on Foo.prop must invalidate downstream proof, ok=%v hits=%d diags=%+v", r3.OK, r3.TheoremHits, r3.Diags)
+		}
+
+		nestedProofs := make(map[string]string)
+		mkNestedSrc := func(nVal, targetBody string) string {
+			return strings.Join([]string{
+				"import Lean.Meta.Tactic.Grind.PropagatorAttr",
+				"def n : Nat := " + nVal,
+				"namespace Outer",
+				"namespace Foo",
+				"def target (x : Nat) : Nat := " + targetBody,
+				"end Foo",
+				"@[builtin_grind_propagator ↑target] def Foo.prop : Lean.Meta.Grind.Propagator := fun n => let _ := n; pure ()",
+				"end Outer",
+				"theorem nestedDownstream : 3 + 3 = 6 := rfl",
+				"",
+			}, "\n")
+		}
+		rn1 := runWithPropagator(nestedProofs, mkNestedSrc("1", "x + 1"))
+		if !rn1.OK || rn1.TheoremsTotal != 1 || len(nestedProofs) == 0 {
+			t.Fatalf("nested v1 should pass and store proof, ok=%v total=%d stored=%d diags=%+v", rn1.OK, rn1.TheoremsTotal, len(nestedProofs), rn1.Diags)
+		}
+		rn2 := runWithPropagator(nestedProofs, mkNestedSrc("2", "x + 1"))
+		if !rn2.OK || rn2.TheoremHits != 1 {
+			t.Fatalf("editing unrelated global def shadowed by nested dotted decl binder must preserve hit, ok=%v hits=%d diags=%+v", rn2.OK, rn2.TheoremHits, rn2.Diags)
+		}
+		rn3 := runWithPropagator(nestedProofs, mkNestedSrc("2", "x + 2"))
+		if !rn3.OK || rn3.TheoremHits != 0 {
+			t.Fatalf("editing Outer.Foo.target targeted via @[builtin_grind_propagator ↑target] on nested Foo.prop must invalidate downstream proof, ok=%v hits=%d diags=%+v", rn3.OK, rn3.TheoremHits, rn3.Diags)
+		}
+
+		univProofs := make(map[string]string)
+		mkUnivSrc := func(nVal string) string {
+			return strings.Join([]string{
+				"def n : Nat := " + nVal,
+				"namespace Foo",
+				"def impl.{u} (x : PUnit.{u + 1}) : PUnit.{u + 1} := x",
+				"end Foo",
+				"@[implemented_by impl] def Foo.g.{n} (x : PUnit.{n + 1}) : PUnit.{n + 1} := x",
+				"theorem univDownstream : 4 + 4 = 8 := rfl",
+				"",
+			}, "\n")
+		}
+		ru1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, univProofs, nil, mkUnivSrc("1"))
+		if !ru1.OK || ru1.TheoremsTotal != 1 || len(univProofs) == 0 {
+			t.Fatalf("univ v1 should pass and store proof, ok=%v total=%d stored=%d diags=%+v", ru1.OK, ru1.TheoremsTotal, len(univProofs), ru1.Diags)
+		}
+		ru2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, univProofs, nil, mkUnivSrc("2"))
+		if !ru2.OK || ru2.TheoremHits != 1 {
+			t.Fatalf("editing unrelated global def shadowed by dotted decl universe param must preserve hit, ok=%v hits=%d diags=%+v", ru2.OK, ru2.TheoremHits, ru2.Diags)
+		}
+	})
+
 	t.Run("attribute_irreducible_after_hashed_def_invalidates_downstream", func(t *testing.T) {
 		mkReducibleSrc := func(warmProof string) string {
 			return strings.Join([]string{

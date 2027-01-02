@@ -210,12 +210,13 @@ private partial def collectDeclIdNsScopes (currNs : Name) (stx : Syntax) (acc : 
     out
   | _ => acc
 
-def computeIdentResolutionHashAndSurfaceConsts (env : Environment) (sc : Scope) (cmdStx : Syntax) :
+def computeIdentResolutionHashAndSurfaceConsts (env : Environment) (sc : Scope) (cmdStx : Syntax)
+    (scopeStx : Syntax := cmdStx) :
     ByteArray × Array Name := Id.run do
   let (rawIds, extraNs) := collectSurfaceIdentsAndOpens cmdStx #[] #[]
   let dedupIds := dedupSortNames rawIds
   let envLookup := env.setExporting false
-  let scopes := collectDeclIdNsScopes sc.currNamespace cmdStx #[sc.currNamespace]
+  let scopes := collectDeclIdNsScopes sc.currNamespace scopeStx #[sc.currNamespace]
   let mut nsAncestors : Array Name := #[]
   if !extraNs.isEmpty then
     let mut seenAnc : NameSet := {}
@@ -481,7 +482,7 @@ private partial def collectUnsafeAttrNodes (stx : Syntax) (acc : Array Syntax) :
     return out
   | _ => acc
 
-def surfaceFallbackSyntax? (stx : Syntax) (sc : Scope) : Option Syntax := Id.run do
+private def surfaceFallbackSyntax? (stx : Syntax) (sc : Scope) : Option Syntax := Id.run do
   if isScopeStructureCmd stx then
     return none
   else if isDeclCmd stx then
@@ -503,6 +504,12 @@ def surfaceFallbackSyntax? (stx : Syntax) (sc : Scope) : Option Syntax := Id.run
       return some (Syntax.node .none nullKind (parts ++ attrs))
   else
     return some stx
+
+def computeMutatorFallbackSurfaceConsts (env : Environment) (sc : Scope) (cmdStx : Syntax) :
+    Array Name :=
+  match surfaceFallbackSyntax? cmdStx sc with
+  | none => #[]
+  | some fbStx => (computeIdentResolutionHashAndSurfaceConsts env sc fbStx cmdStx).2
 
 private def cmdMayMutateExistingModifiers (stx : Syntax) (sc : Scope) : Bool :=
   if isDeclCmd stx (some sc) then
