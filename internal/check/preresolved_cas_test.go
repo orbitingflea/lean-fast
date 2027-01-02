@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/orbitingflea/lean-fast/abstract"
+	"github.com/orbitingflea/lean-fast/internal/leanlex"
 	"github.com/orbitingflea/lean-fast/internal/store"
 	"github.com/orbitingflea/lean-fast/internal/tickets"
 	"github.com/orbitingflea/lean-fast/internal/workspace"
@@ -901,6 +902,33 @@ func TestPreResolvedCASKeyTrustedRejectsPostPlanMutations(t *testing.T) {
 			pm.RequireUnstubbed = !pm.RequireUnstubbed
 			return pm.PreResolvedCASKeyTrusted(cacheDir, pkg, tcDig)
 		}},
+		{"mutated_header_imports", func() bool {
+			pm := basePM
+			pm.Header.Imports = append(append([]leanlex.ImportSpec(nil), pm.Header.Imports...), leanlex.ImportSpec{Module: "Demo.Extra"})
+			return pm.PreResolvedCASKeyTrusted(cacheDir, pkg, tcDig)
+		}},
+		{"mutated_transitive_deps", func() bool {
+			pm := basePM
+			pm.TransitiveDeps = append(append([]string(nil), pm.TransitiveDeps...), "Demo.Extra")
+			return pm.PreResolvedCASKeyTrusted(cacheDir, pkg, tcDig)
+		}},
+		{"mutated_private_export_deps", func() bool {
+			pm := basePM
+			priv := make(map[string]bool, len(pm.PrivateExportDeps)+1)
+			for k, v := range pm.PrivateExportDeps {
+				priv[k] = v
+			}
+			priv["Demo.Extra"] = true
+			pm.PrivateExportDeps = priv
+			return pm.PreResolvedCASKeyTrusted(cacheDir, pkg, tcDig)
+		}},
+		{"mutated_pre_resolved_hashes_in_place", func() bool {
+			pm := basePM
+			orig := pm.PreResolved.OleanExportHash
+			pm.PreResolved.OleanExportHash = "tampered-export-hash"
+			defer func() { pm.PreResolved.OleanExportHash = orig }()
+			return pm.PreResolvedCASKeyTrusted(cacheDir, pkg, tcDig)
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -909,6 +937,32 @@ func TestPreResolvedCASKeyTrustedRejectsPostPlanMutations(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("tracker_snapshots_preresolved_hashes_by_value", func(t *testing.T) {
+		artA := &workspace.ResolvedModuleArtifact{
+			OleanExportHash:   "exp-a-1",
+			PrivateExportHash: "priv-a-1",
+			AxiomDigest:       "ax-a-1",
+		}
+		pmA := workspace.PlannedModule{
+			Module:      "Demo.A",
+			InitialPlan: workspace.PlanSkipOverlay,
+			PreResolved: artA,
+		}
+		pmB := workspace.PlannedModule{
+			Module:         "Demo.B",
+			InitialPlan:    workspace.PlanSkipOverlay,
+			LocalDeps:      []string{"Demo.A"},
+			TransitiveDeps: []string{"Demo.A"},
+		}
+		plan := &workspace.CheckPlan{Levels: [][]workspace.PlannedModule{{pmA}, {pmB}}}
+		tr := newPreResolvedTracker(plan, 2)
+		artA.OleanExportHash = "exp-a-mutated"
+		tr.record(&pmA, *artA)
+		if tr.depsUnchanged(&pmB, map[string]workspace.ResolvedModuleArtifact{"Demo.A": *artA}) {
+			t.Fatalf("expected tracker to reject mutated PreResolved artifact hashes")
+		}
+	})
 }
 
 func BenchmarkCheckWarmAll1000ModulesStaleTouch(b *testing.B) {

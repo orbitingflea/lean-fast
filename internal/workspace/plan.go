@@ -3,6 +3,7 @@ package workspace
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -103,9 +104,13 @@ type preResolvedCASProof struct {
 	pkgName     string
 	module      string
 	preResolved *ResolvedModuleArtifact
+	preExport   string
+	prePrivate  string
+	preAxiom    string
 	tcDigest    Hash256
 	sourceHash  Hash256
 	optsHash    Hash256
+	depsDigest  [32]byte
 	isModule    bool
 	prelude     bool
 	rootStatus  HeaderRootStatus
@@ -115,6 +120,77 @@ type preResolvedCASProof struct {
 	needsIR     bool
 	needsBack   bool
 	reqUnstub   bool
+}
+
+func preResolvedDepsDigest(pm *PlannedModule) [32]byte {
+	h := sha256.New()
+	var buf [8]byte
+	writeLen := func(n int) {
+		binary.LittleEndian.PutUint64(buf[:], uint64(n))
+		_, _ = h.Write(buf[:])
+	}
+	writeStr := func(s string) {
+		writeLen(len(s))
+		_, _ = h.Write([]byte(s))
+	}
+	writeLen(len(pm.Header.Imports))
+	for _, imp := range pm.Header.Imports {
+		writeStr(imp.Module)
+		var flags byte
+		if imp.ImportAll {
+			flags |= 1
+		}
+		if imp.IsExported {
+			flags |= 2
+		}
+		if imp.IsMeta {
+			flags |= 4
+		}
+		buf[0] = flags
+		_, _ = h.Write(buf[:1])
+	}
+	writeLen(len(pm.TransitiveDeps))
+	matchedPriv := 0
+	for _, d := range pm.TransitiveDeps {
+		writeStr(d)
+		if pm.PrivateExportDeps[d] {
+			buf[0] = 1
+			matchedPriv++
+		} else {
+			buf[0] = 0
+		}
+		_, _ = h.Write(buf[:1])
+	}
+	truePriv := 0
+	for _, v := range pm.PrivateExportDeps {
+		if v {
+			truePriv++
+		}
+	}
+	if truePriv != matchedPriv {
+		inTrans := make(map[string]struct{}, len(pm.TransitiveDeps))
+		for _, d := range pm.TransitiveDeps {
+			inTrans[d] = struct{}{}
+		}
+		var extras []string
+		for d, v := range pm.PrivateExportDeps {
+			if v {
+				if _, ok := inTrans[d]; !ok {
+					extras = append(extras, d)
+				}
+			}
+		}
+		sort.Strings(extras)
+		writeLen(len(extras))
+		for _, d := range extras {
+			writeStr(d)
+		}
+	} else {
+		writeLen(0)
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
 }
 
 // PreResolvedCASKeyTrusted reports whether pm.PreResolvedCASKey was verified by
@@ -129,6 +205,9 @@ func (pm *PlannedModule) PreResolvedCASKeyTrusted(cacheRoot, pkgName string, tcD
 		pkgName == p.pkgName &&
 		pm.Module == p.module &&
 		pm.PreResolved == p.preResolved &&
+		pm.PreResolved.OleanExportHash == p.preExport &&
+		pm.PreResolved.PrivateExportHash == p.prePrivate &&
+		pm.PreResolved.AxiomDigest == p.preAxiom &&
 		tcDigest == p.tcDigest &&
 		pm.SourceHash == p.sourceHash &&
 		pm.OptsHash == p.optsHash &&
@@ -140,7 +219,8 @@ func (pm *PlannedModule) PreResolvedCASKeyTrusted(cacheRoot, pkgName string, tcD
 		pm.InspectsAxioms == p.inspectsAx &&
 		pm.NeedsRuntimeIR == p.needsIR &&
 		pm.NeedsBackendCompile == p.needsBack &&
-		pm.RequireUnstubbed == p.reqUnstub
+		pm.RequireUnstubbed == p.reqUnstub &&
+		preResolvedDepsDigest(pm) == p.depsDigest
 }
 
 // CheckPlan is the topologically leveled module check plan produced by PlanCheck.
@@ -473,9 +553,13 @@ func classifyCachedOrDonor(
 				pkgName:     layout.PackageName,
 				module:      pm.Module,
 				preResolved: pm.PreResolved,
+				preExport:   art.OleanExportHash,
+				prePrivate:  art.PrivateExportHash,
+				preAxiom:    art.AxiomDigest,
 				tcDigest:    layout.Toolchain.Digest,
 				sourceHash:  pm.SourceHash,
 				optsHash:    pm.OptsHash,
+				depsDigest:  preResolvedDepsDigest(pm),
 				isModule:    pm.Header.IsModule,
 				prelude:     pm.Header.Prelude,
 				rootStatus:  pm.HeaderRootStatus,
