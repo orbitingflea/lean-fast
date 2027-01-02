@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -428,6 +429,47 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		r1 := runWorkerCheckWithProofCache(t, cliqueCtx, binPath, tc, proofs, nil, src)
 		if !r1.OK || r1.TheoremsTotal != 1 {
 			t.Fatalf("dense mutual clique should complete cleanly, ok=%v total=%d diags=%+v", r1.OK, r1.TheoremsTotal, r1.Diags)
+		}
+	})
+
+	t.Run("instance_chain_reuses_merkle_memo_without_quadratic_blowup", func(t *testing.T) {
+		proofs := make(map[string]string)
+		var b strings.Builder
+		b.WriteString("class Tag (n : Nat) where val : Nat\n")
+		b.WriteString("def d0 : Nat := 1\n")
+		for i := 1; i <= 80; i++ {
+			fmt.Fprintf(&b, "def d%d : Nat := d%d + 1\n", i, i-1)
+		}
+		for i := 1; i <= 80; i++ {
+			fmt.Fprintf(&b, "instance inst%d : Tag %d := ⟨d80⟩\n", i, i)
+		}
+		b.WriteString("theorem useChain : (Tag.val 80) = d80 := rfl\n")
+		chainCtx, chainCancel := context.WithTimeout(ctx, 20*time.Second)
+		defer chainCancel()
+		r1 := runWorkerCheckWithProofCache(t, chainCtx, binPath, tc, proofs, nil, b.String())
+		if !r1.OK || r1.TheoremsTotal != 1 {
+			t.Fatalf("instance chain should complete cleanly, ok=%v total=%d diags=%+v", r1.OK, r1.TheoremsTotal, r1.Diags)
+		}
+	})
+
+	t.Run("attribute_irreducible_after_hashed_def_invalidates_downstream", func(t *testing.T) {
+		proofs := make(map[string]string)
+		mkSrc := func(attrLine string) string {
+			return strings.Join([]string{
+				"def base : Nat := 1",
+				"theorem warmBase : base = 1 := rfl",
+				attrLine,
+				"theorem useBase : base = 1 := rfl",
+				"",
+			}, "\n")
+		}
+		r1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("def pad : Nat := 0"))
+		if !r1.OK || r1.TheoremsTotal != 2 || len(proofs) < 2 {
+			t.Fatalf("initial run should pass and store both proofs, ok=%v total=%d stored=%d diags=%+v", r1.OK, r1.TheoremsTotal, len(proofs), r1.Diags)
+		}
+		r2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("attribute [irreducible] base"))
+		if r2.OK || r2.TheoremHits != 1 {
+			t.Fatalf("attribute [irreducible] must invalidate useBase while reusing warmBase, got ok=%v hits=%d diags=%+v", r2.OK, r2.TheoremHits, r2.Diags)
 		}
 	})
 

@@ -363,17 +363,76 @@ def applySetOptionStx (opts : Options) (stx : Syntax) : Options :=
   else
     opts
 
+private def isStandardDeclKind (dk : Name) : Bool :=
+  dk == ``Parser.Command.instance ||
+  dk == ``Parser.Command.structure ||
+  dk == ``Parser.Command.inductive ||
+  dk == ``Parser.Command.classInductive ||
+  dk == ``Parser.Command.definition ||
+  dk == ``Parser.Command.abbrev ||
+  dk == ``Parser.Command.opaque ||
+  dk == ``Parser.Command.axiom ||
+  dk == ``Parser.Command.theorem
+
+private def isSafeSimpleDeclAttr (n : Name) : Bool :=
+  n == `reducible || n == `semireducible || n == `irreducible ||
+  n == `implicit_reducible || n == `instance_reducible ||
+  n == `defeq || n == `coe || n == `inline || n == `noinline ||
+  n == `always_inline || n == `specialize || n == `nospecialize ||
+  n == `expose || n == `default_instance || n == `refl || n == `symm || n == `trans
+
+private def isSafeAttrItem (allowModifierTags : Bool) (item : Syntax) : Bool :=
+  if item.isAtom then
+    true
+  else if item.isOfKind ``Parser.Term.attrInstance && item.getNumArgs >= 2 then
+    let attr := item[1]
+    let k := attr.getKind
+    if k == ``Parser.Attr.simp || k == ``Parser.Attr.instance || k == `Lean.Parser.Attr.ext then
+      true
+    else if allowModifierTags && k == ``Parser.Attr.simple && attr.getNumArgs >= 1 then
+      isSafeSimpleDeclAttr attr[0].getId.eraseMacroScopes
+    else
+      false
+  else
+    false
+
+private def declModsAttrsSafe (mods : Syntax) (sc : Scope) : Bool :=
+  if !sc.attrs.isEmpty then
+    false
+  else if mods.getNumArgs <= 1 || mods[1].isNone then
+    true
+  else if mods[1].getNumArgs == 1 then
+    let attrs := mods[1][0]
+    attrs.isOfKind ``Parser.Term.attributes &&
+      attrs.getNumArgs >= 2 &&
+      attrs[1].getArgs.all (isSafeAttrItem true)
+  else
+    false
+
+private def cmdMayMutateExistingModifiers (stx : Syntax) (sc : Scope) : Bool :=
+  if stx.isOfKind ``Parser.Command.declaration && stx.getNumArgs == 2 then
+    let mods := stx[0]
+    let decl := stx[1]
+    !(mods.isOfKind ``Parser.Command.declModifiers &&
+      isStandardDeclKind decl.getKind &&
+      !hasNestedAttributes decl &&
+      declModsAttrsSafe mods sc)
+  else if stx.isOfKind ``Parser.Command.attribute && stx.getNumArgs >= 3 && sc.attrs.isEmpty then
+    !stx[2].getArgs.all (isSafeAttrItem false)
+  else
+    true
+
 inductive CmdClass where
   | pureNoop
   | stubbableTheorem (headerDigest : ByteArray) (fullDigest : ByteArray)
   | plainValueDecl
-  | automationMutator (fullDigest : ByteArray)
+  | automationMutator (fullDigest : ByteArray) (mayMutateExisting : Bool)
   deriving Inhabited
 
 partial def classifyCommand (stx : Syntax) (sc : Scope) (parseHadErr : Bool) : CmdClass := Id.run do
   let full := syntaxDoclessDigest stx
   if parseHadErr || stx.hasMissing then
-    return .automationMutator full
+    return .automationMutator full true
   let k := stx.getKind
   if isPureQueryCmd k || isPureScopeOnlyCmd k then
     return .pureNoop
@@ -417,6 +476,6 @@ partial def classifyCommand (stx : Syntax) (sc : Scope) (parseHadErr : Bool) : C
         (dk == ``Parser.Command.definition && !(decl.getNumArgs >= 5 && !decl[4].isNone))
       if isPlain then
         return .plainValueDecl
-  return .automationMutator full
+  return .automationMutator full (cmdMayMutateExistingModifiers stx sc)
 
 end LeanFastWorker

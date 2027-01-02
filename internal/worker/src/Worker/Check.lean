@@ -285,7 +285,7 @@ def runCheck
         localModIdxs loopMemoRef addedNames
       fileAutoDigest := sha256 hb
 
-    | .pureNoop | .plainValueDecl | .automationMutator _ =>
+    | .pureNoop | .plainValueDecl | .automationMutator _ _ =>
       let preEnv := cstate.env
       let (stAfter, raw) ← elabOneCmdAsync ictx cstate beginPos cmdStx cancelTk
       if (← cancelTk.isSet) then
@@ -296,13 +296,15 @@ def runCheck
       let (checkDecls, resetMemoAfter) := match cls with
         | .pureNoop => (false, false)
         | .plainValueDecl => (true, false)
+        | .automationMutator _ mayMutateExisting => (true, mayMutateExisting)
         | _ => (true, true)
       outcomes := outcomes.push (some {
         cmdStx, parseMsgs := parseMsgArr, parseErr
         payload := .asyncCmd raw parseHadErr preEnv cstate.env checkDecls resetMemoAfter none
       })
-      if let .automationMutator fullDigest := cls then
-        loopMemoRef.set {}
+      if let .automationMutator fullDigest mayMutateExisting := cls then
+        if mayMutateExisting then
+          loopMemoRef.set {}
         let addedTop := collectNewMainDecls preEnv cstate.env
         let targetNames :=
           if !addedTop.isEmpty then
