@@ -28,6 +28,11 @@ type EvictionReport struct {
 // BudgetOptions configures optional EnforceBudgetWithOptions behavior.
 type BudgetOptions struct {
 	SkipModules bool
+	// PrepareModuleEviction, when non-nil and SkipModules is false, runs only
+	// after live bytes remain over budget following dead-worktree and
+	// freelist/WAL reclamation; returning false falls back to SkipModules.
+	// Callbacks must not invoke methods on the same *Store instance.
+	PrepareModuleEviction func(ctx context.Context) bool
 }
 
 // CleanOptions selects which cache artifacts Clean should target.
@@ -159,7 +164,33 @@ func (s *Store) EnforceBudgetWithOptions(ctx context.Context, maxDiskBytes int64
 		return finishUnderBudget(walBusy)
 	}
 
-	if !opts.SkipModules {
+	skipModules := opts.SkipModules
+	if !skipModules && opts.PrepareModuleEviction != nil {
+		if !opts.PrepareModuleEviction(ctx) {
+			skipModules = true
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			report.DiskBytesAfter = curBytes
+			return report, cerr
+		}
+		if !skipModules {
+			reclaimed, walBusy, err = s.reclaimFreelistAndWAL(ctx)
+			if err != nil {
+				return report, err
+			}
+			report.VacuumPagesReclaimed += reclaimed
+			dbBytes, modBytes, err = s.measureLiveDiskSplit()
+			if err != nil {
+				return report, err
+			}
+			curBytes = dbBytes + modBytes
+			if curBytes <= maxDiskBytes {
+				return finishUnderBudget(walBusy)
+			}
+		}
+	}
+
+	if !skipModules {
 		sweptOrphans, serr := s.sweepUnregisteredModulesLocked(ctx, now)
 		if serr != nil {
 			return report, serr
@@ -239,7 +270,7 @@ func (s *Store) EnforceBudgetWithOptions(ctx context.Context, maxDiskBytes int64
 
 		targetFree := max(min(estimatedBytes, curBytes-modulesFreed-lastFreelist)-maxDiskBytes, 1)
 		freelistStop := curBytes - modulesFreed - maxDiskBytes
-		batch, serr := s.evictCandidatesBatchTx(ctx, nowUnix, evictTxBatchLimit, fileStampEvictBatchLimit, targetFree, pageSize, freelistStop, opts.SkipModules)
+		batch, serr := s.evictCandidatesBatchTx(ctx, nowUnix, evictTxBatchLimit, fileStampEvictBatchLimit, targetFree, pageSize, freelistStop, skipModules)
 		if serr != nil {
 			loopErr = serr
 			break
@@ -285,7 +316,7 @@ func (s *Store) EnforceBudgetWithOptions(ctx context.Context, maxDiskBytes int64
 	}
 
 	recordedWalk := false
-	if loopErr == nil && !walBusy && recordWalk && !opts.SkipModules {
+	if loopErr == nil && !walBusy && recordWalk && !skipModules {
 		if rerr := s.recordExactWalk(ctx, nowUnix, pendingDeletes == 0); rerr != nil {
 			loopErr = rerr
 		} else {

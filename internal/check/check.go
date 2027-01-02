@@ -805,11 +805,17 @@ func (r *checkRun) enforceDiskBudget(ctx context.Context, eligible bool) int {
 		return 0
 	}
 	maxBytes := int64(r.budget.limits.MaxCacheDiskMiB) * mibBytes
-	opts := store.BudgetOptions{SkipModules: true}
+	opts := store.BudgetOptions{
+		SkipModules: r.session == nil,
+	}
 	if r.session != nil {
-		if excl, f := r.session.TryUpgradeExclusive(ctx); f == nil && excl != nil {
+		opts.PrepareModuleEviction = func(evictCtx context.Context) bool {
+			excl, f := r.session.TryUpgradeExclusive(evictCtx)
+			if f != nil || excl == nil {
+				return false
+			}
 			r.exclLease = excl
-			opts.SkipModules = false
+			return true
 		}
 	}
 	rep, err := r.store.EnforceBudgetWithOptions(ctx, maxBytes, r.opts.nowFn(), opts)
