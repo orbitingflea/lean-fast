@@ -1091,22 +1091,31 @@ func (c *externalImportCache) ensureOrderedSorted() {
 }
 
 func (c *externalImportCache) computeDigestWithMTime(tc Toolchain, seedModules []string, localMods map[string]bool) (Hash256, time.Time, error) {
+	out, maxMTime, _, err := c.computeDigestWithMTimeChecked(tc, seedModules, localMods, c.hasLocalCollision(localMods))
+	return out, maxMTime, err
+}
+
+func (c *externalImportCache) computeDigestWithMTimeChecked(
+	tc Toolchain,
+	seedModules []string,
+	localMods map[string]bool,
+	localCollision bool,
+) (Hash256, time.Time, bool, error) {
 	cacheKey, cacheable := c.seedCacheKey(tc, seedModules, localMods)
-	localCollision := c.hasLocalCollision(localMods)
 	if cacheable && !localCollision {
 		if res, hit := c.digestBySeeds[cacheKey]; hit {
-			return res.sum, res.maxMTime, nil
+			return res.sum, res.maxMTime, false, nil
 		}
 	}
 	extDigestComputeCounter.Add(1)
 	out, maxMTime, stoppedByLocal, err := c.computeDigestUncached(tc, seedModules, localMods, localCollision)
 	if err != nil {
-		return Hash256{}, time.Time{}, err
+		return Hash256{}, time.Time{}, stoppedByLocal, err
 	}
 	if cacheable && !stoppedByLocal {
 		c.digestBySeeds[cacheKey] = externalDigestResult{sum: out, maxMTime: maxMTime}
 	}
-	return out, maxMTime, nil
+	return out, maxMTime, stoppedByLocal, nil
 }
 
 func (c *externalImportCache) computeDigestUncached(
@@ -1545,86 +1554,287 @@ func collectExternalSeedsForModule(pm *PlannedModule, nodes map[string]*PlannedM
 	return seeds
 }
 
-type seedSetInterner struct {
-	sets        [][]string
-	hasNodeSeed []bool
-	digestDone  []bool
-	digestVal   []Hash256
-	digestMTime []time.Time
-	bySingle    map[string]int
-	byMulti     map[string]int
-	keyBuf      []byte
+type seedDAGNode struct {
+	direct               []int
+	children             []int
+	hasInit              bool
+	hasNodeSeed          bool
+	digestDone           bool
+	digestStoppedByLocal bool
+	digestVal            Hash256
+	digestMTime          time.Time
 }
 
-func newSeedSetInterner() *seedSetInterner {
-	return &seedSetInterner{
-		sets:        [][]string{nil},
-		hasNodeSeed: []bool{false},
-		digestDone:  []bool{false},
-		digestVal:   []Hash256{{}},
-		digestMTime: []time.Time{{}},
-		bySingle:    make(map[string]int, 8),
+type seedSetDAG struct {
+	nodes         []seedDAGNode
+	seedNameToID  map[string]int
+	seedIDToName  []string
+	seedIsNode    []bool
+	initID        int
+	byStruct      map[Hash256]int
+	bySeedHash    map[Hash256]int
+	nodeStamp     []int
+	seedStamp     []int
+	stamp         int
+	dfsStack      []int
+	seedsBuf      []int
+	seedNamesBuf  []string
+	structHashBuf []byte
+	seedHashBuf   []byte
+	dfsNodeVisits int
+}
+
+func newSeedSetDAG() *seedSetDAG {
+	return &seedSetDAG{
+		nodes:        []seedDAGNode{{}},
+		seedNameToID: make(map[string]int, 16),
+		seedIDToName: []string{""},
+		seedIsNode:   []bool{false},
+		byStruct:     make(map[Hash256]int, 16),
+		bySeedHash:   make(map[Hash256]int, 16),
+		nodeStamp:    []int{0},
+		seedStamp:    []int{0},
 	}
 }
 
-func (si *seedSetInterner) internSorted(sorted []string, nodes map[string]*PlannedModule) int {
-	if len(sorted) == 0 {
-		return 0
+func (d *seedSetDAG) internSeedName(name string, isNode bool) int {
+	if id, ok := d.seedNameToID[name]; ok {
+		return id
 	}
-	if len(sorted) == 1 {
-		if id, ok := si.bySingle[sorted[0]]; ok {
-			return id
-		}
-	} else {
-		si.keyBuf = si.keyBuf[:0]
-		for _, s := range sorted {
-			si.keyBuf = strconv.AppendInt(si.keyBuf, int64(len(s)), 10)
-			si.keyBuf = append(si.keyBuf, ':')
-			si.keyBuf = append(si.keyBuf, s...)
-		}
-		if id, ok := si.byMulti[string(si.keyBuf)]; ok {
-			return id
-		}
-	}
-	cp := make([]string, len(sorted))
-	copy(cp, sorted)
-	hasNode := false
-	for _, s := range cp {
-		if _, ok := nodes[s]; ok {
-			hasNode = true
-			break
-		}
-	}
-	id := len(si.sets)
-	si.sets = append(si.sets, cp)
-	si.hasNodeSeed = append(si.hasNodeSeed, hasNode)
-	si.digestDone = append(si.digestDone, false)
-	si.digestVal = append(si.digestVal, Hash256{})
-	si.digestMTime = append(si.digestMTime, time.Time{})
-	if len(cp) == 1 {
-		si.bySingle[cp[0]] = id
-	} else {
-		if si.byMulti == nil {
-			si.byMulti = make(map[string]int, 8)
-		}
-		si.byMulti[string(si.keyBuf)] = id
+	id := len(d.seedIDToName)
+	d.seedNameToID[name] = id
+	d.seedIDToName = append(d.seedIDToName, name)
+	d.seedIsNode = append(d.seedIsNode, isNode)
+	d.seedStamp = append(d.seedStamp, 0)
+	if name == "Init" {
+		d.initID = id
 	}
 	return id
 }
 
-func allSeedsInSorted(direct, sorted []string) bool {
+func (d *seedSetDAG) directAllInNode(direct []int, node *seedDAGNode) bool {
 	if len(direct) == 0 {
 		return true
 	}
-	if len(direct) == 1 && len(sorted) == 1 {
-		return direct[0] == sorted[0]
+	if len(direct) == 1 && direct[0] == d.initID && node.hasInit {
+		return true
 	}
-	for _, s := range direct {
-		if _, ok := slices.BinarySearch(sorted, s); !ok {
+	for _, id := range direct {
+		if id == d.initID && node.hasInit {
+			continue
+		}
+		if _, ok := slices.BinarySearch(node.direct, id); !ok {
 			return false
 		}
 	}
 	return true
+}
+
+func (d *seedSetDAG) hashStruct(direct, children []int) Hash256 {
+	need := (2 + len(direct) + len(children)) * 8
+	if cap(d.structHashBuf) < need {
+		d.structHashBuf = make([]byte, need)
+	}
+	buf := d.structHashBuf[:need]
+	off := 0
+	binary.LittleEndian.PutUint64(buf[off:], uint64(len(direct)))
+	off += 8
+	for _, id := range direct {
+		binary.LittleEndian.PutUint64(buf[off:], uint64(id))
+		off += 8
+	}
+	binary.LittleEndian.PutUint64(buf[off:], uint64(len(children)))
+	off += 8
+	for _, cid := range children {
+		binary.LittleEndian.PutUint64(buf[off:], uint64(cid))
+		off += 8
+	}
+	return sha256.Sum256(buf)
+}
+
+func (d *seedSetDAG) hashSeeds(seeds []int) Hash256 {
+	need := (1 + len(seeds)) * 8
+	if cap(d.seedHashBuf) < need {
+		d.seedHashBuf = make([]byte, need)
+	}
+	buf := d.seedHashBuf[:need]
+	binary.LittleEndian.PutUint64(buf[0:], uint64(len(seeds)))
+	off := 8
+	for _, id := range seeds {
+		binary.LittleEndian.PutUint64(buf[off:], uint64(id))
+		off += 8
+	}
+	return sha256.Sum256(buf)
+}
+
+func (d *seedSetDAG) collectSeeds(direct, children []int) []int {
+	d.stamp++
+	step := d.stamp
+	seeds := d.seedsBuf[:0]
+	for _, sid := range direct {
+		if d.seedStamp[sid] != step {
+			d.seedStamp[sid] = step
+			seeds = append(seeds, sid)
+		}
+	}
+	stack := d.dfsStack[:0]
+	for _, cid := range children {
+		if d.nodeStamp[cid] != step {
+			d.nodeStamp[cid] = step
+			stack = append(stack, cid)
+		}
+	}
+	for len(stack) > 0 {
+		nid := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		d.dfsNodeVisits++
+		nd := &d.nodes[nid]
+		for _, sid := range nd.direct {
+			if d.seedStamp[sid] != step {
+				d.seedStamp[sid] = step
+				seeds = append(seeds, sid)
+			}
+		}
+		for _, cid := range nd.children {
+			if d.nodeStamp[cid] != step {
+				d.nodeStamp[cid] = step
+				stack = append(stack, cid)
+			}
+		}
+	}
+	d.dfsStack = stack[:0]
+	slices.Sort(seeds)
+	d.seedsBuf = seeds
+	return seeds
+}
+
+func (d *seedSetDAG) intern(direct, children []int) (int, bool) {
+	if len(direct) > 1 {
+		slices.Sort(direct)
+		direct = slices.Compact(direct)
+	}
+	if len(children) > 1 {
+		slices.Sort(children)
+		children = slices.Compact(children)
+	}
+	if len(children) == 0 {
+		if len(direct) == 0 {
+			return 0, false
+		}
+		seedHash := d.hashSeeds(direct)
+		if rep, ok := d.bySeedHash[seedHash]; ok {
+			return rep, false
+		}
+		directCopy := make([]int, len(direct))
+		copy(directCopy, direct)
+		hasInit := false
+		if d.initID != 0 {
+			_, hasInit = slices.BinarySearch(directCopy, d.initID)
+		}
+		hasNode := false
+		for _, sid := range directCopy {
+			if d.seedIsNode[sid] {
+				hasNode = true
+				break
+			}
+		}
+		rep := len(d.nodes)
+		d.nodes = append(d.nodes, seedDAGNode{
+			direct:      directCopy,
+			hasInit:     hasInit,
+			hasNodeSeed: hasNode,
+		})
+		d.nodeStamp = append(d.nodeStamp, 0)
+		d.bySeedHash[seedHash] = rep
+		d.seedsBuf = append(d.seedsBuf[:0], directCopy...)
+		return rep, true
+	}
+
+	if len(children) == 1 && d.directAllInNode(direct, &d.nodes[children[0]]) {
+		return children[0], false
+	}
+
+	structHash := d.hashStruct(direct, children)
+	if rep, ok := d.byStruct[structHash]; ok {
+		return rep, false
+	}
+
+	seeds := d.collectSeeds(direct, children)
+	if len(seeds) == 0 {
+		d.byStruct[structHash] = 0
+		return 0, false
+	}
+	seedHash := d.hashSeeds(seeds)
+	if rep, ok := d.bySeedHash[seedHash]; ok {
+		d.byStruct[structHash] = rep
+		return rep, false
+	}
+
+	var directCopy []int
+	if len(direct) > 0 {
+		directCopy = make([]int, len(direct))
+		copy(directCopy, direct)
+	}
+	childrenCopy := make([]int, len(children))
+	copy(childrenCopy, children)
+	hasInit := d.initID != 0 && d.seedStamp[d.initID] == d.stamp
+	hasNode := false
+	for _, sid := range directCopy {
+		if d.seedIsNode[sid] {
+			hasNode = true
+			break
+		}
+	}
+	if !hasNode {
+		for _, cid := range childrenCopy {
+			if d.nodes[cid].hasNodeSeed {
+				hasNode = true
+				break
+			}
+		}
+	}
+	rep := len(d.nodes)
+	d.nodes = append(d.nodes, seedDAGNode{
+		direct:      directCopy,
+		children:    childrenCopy,
+		hasInit:     hasInit,
+		hasNodeSeed: hasNode,
+	})
+	d.nodeStamp = append(d.nodeStamp, 0)
+	d.byStruct[structHash] = rep
+	d.bySeedHash[seedHash] = rep
+	return rep, true
+}
+
+func (d *seedSetDAG) seedNamesFor(rep int, fresh bool) []string {
+	if rep == 0 {
+		return nil
+	}
+	var seeds []int
+	if fresh {
+		seeds = d.seedsBuf
+	} else {
+		nd := &d.nodes[rep]
+		if len(nd.children) == 0 {
+			seeds = nd.direct
+		} else {
+			seeds = d.collectSeeds(nd.direct, nd.children)
+		}
+	}
+	names := d.seedNamesBuf[:0]
+	for _, sid := range seeds {
+		names = append(names, d.seedIDToName[sid])
+	}
+	d.seedNamesBuf = names
+	return names
+}
+
+func (d *seedSetDAG) storedEntries() int {
+	total := 0
+	for i := range d.nodes {
+		total += len(d.nodes[i].direct) + len(d.nodes[i].children)
+	}
+	return total
 }
 
 func buildModLocalMap(transDeps []string) map[string]bool {
@@ -1723,11 +1933,15 @@ func (c *externalImportCache) computePlanExternalDigests(
 		return extMaxMTime, nil
 	}
 
-	interner := newSeedSetInterner()
+	allNodesLocal := make(map[string]bool, n)
+	for mod := range nodes {
+		allNodesLocal[mod] = true
+	}
+
+	dag := newSeedSetDAG()
 	seedSetID := make([]int, len(nodeByID))
-	var directBuf []string
-	var mergeBuf []string
-	var seenSID map[int]struct{}
+	var directBuf []int
+	var childBuf []int
 
 	checkedModCount := 0
 	nodesCollided := false
@@ -1751,7 +1965,8 @@ func (c *externalImportCache) computePlanExternalDigests(
 
 			directBuf = directBuf[:0]
 			if !pm.Header.Prelude {
-				directBuf = append(directBuf, "Init")
+				_, initIsNode := idByMod["Init"]
+				directBuf = append(directBuf, dag.internSeedName("Init", initIsNode))
 			}
 			for _, imp := range pm.Header.Imports {
 				if imp.Module == "" {
@@ -1760,97 +1975,54 @@ func (c *externalImportCache) computePlanExternalDigests(
 				if _, isNode := idByMod[imp.Module]; isNode {
 					continue
 				}
-				directBuf = append(directBuf, imp.Module)
+				directBuf = append(directBuf, dag.internSeedName(imp.Module, false))
 			}
 
-			singleChildSID := 0
-			multipleChildSIDs := false
+			childBuf = childBuf[:0]
 			for _, d := range pm.LocalDeps {
 				did, ok := idByMod[d]
 				if !ok {
 					continue
 				}
 				csid := seedSetID[did]
-				if csid == 0 {
-					continue
-				}
-				if singleChildSID == 0 {
-					singleChildSID = csid
-				} else if singleChildSID != csid {
-					multipleChildSIDs = true
-					break
+				if csid != 0 {
+					childBuf = append(childBuf, csid)
 				}
 			}
 
-			var sid int
-			if !multipleChildSIDs && singleChildSID != 0 && allSeedsInSorted(directBuf, interner.sets[singleChildSID]) {
-				sid = singleChildSID
-			} else if !multipleChildSIDs && singleChildSID == 0 {
-				if len(directBuf) > 1 {
-					slices.Sort(directBuf)
-					directBuf = slices.Compact(directBuf)
-				}
-				sid = interner.internSorted(directBuf, nodes)
-			} else {
-				mergeBuf = append(mergeBuf[:0], directBuf...)
-				if !multipleChildSIDs {
-					if singleChildSID != 0 {
-						mergeBuf = append(mergeBuf, interner.sets[singleChildSID]...)
-					}
-				} else {
-					if seenSID == nil {
-						seenSID = make(map[int]struct{}, 8)
-					} else {
-						clear(seenSID)
-					}
-					for _, d := range pm.LocalDeps {
-						did, ok := idByMod[d]
-						if !ok {
-							continue
-						}
-						csid := seedSetID[did]
-						if csid == 0 {
-							continue
-						}
-						if _, dup := seenSID[csid]; dup {
-							continue
-						}
-						seenSID[csid] = struct{}{}
-						mergeBuf = append(mergeBuf, interner.sets[csid]...)
-					}
-				}
-				slices.Sort(mergeBuf)
-				mergeBuf = slices.Compact(mergeBuf)
-				sid = interner.internSorted(mergeBuf, nodes)
-			}
+			sid, fresh := dag.intern(directBuf, childBuf)
 			seedSetID[uid] = sid
 
+			nd := &dag.nodes[sid]
 			var (
 				extDig   Hash256
 				extMTime time.Time
 				err      error
 				usedFast bool
 			)
-			if !interner.hasNodeSeed[sid] && !hasAnyNodeCollision() {
-				if interner.digestDone[sid] {
-					extDig = interner.digestVal[sid]
-					extMTime = interner.digestMTime[sid]
+			if !nd.hasNodeSeed && !nd.digestStoppedByLocal {
+				if nd.digestDone {
+					extDig = nd.digestVal
+					extMTime = nd.digestMTime
 					usedFast = true
 				} else {
-					extDig, extMTime, err = c.computeDigestWithMTime(tc, interner.sets[sid], nil)
-					if err == nil && !hasAnyNodeCollision() {
-						interner.digestDone[sid] = true
-						interner.digestVal[sid] = extDig
-						interner.digestMTime[sid] = extMTime
+					seedNames := dag.seedNamesFor(sid, fresh)
+					var stoppedByLocal bool
+					extDig, extMTime, stoppedByLocal, err = c.computeDigestWithMTimeChecked(tc, seedNames, allNodesLocal, hasAnyNodeCollision())
+					if err == nil && !stoppedByLocal {
+						nd.digestDone = true
+						nd.digestVal = extDig
+						nd.digestMTime = extMTime
 						usedFast = true
-					} else if err != nil && len(pm.TransitiveDeps) == 0 {
-						return nil, fmt.Errorf("%s: external import hash: %w", pm.AbsFile, err)
+					} else if err == nil && stoppedByLocal {
+						nd.digestStoppedByLocal = true
 					}
 				}
 			}
 			if !usedFast {
 				modLocal := buildModLocalMap(pm.TransitiveDeps)
-				extDig, extMTime, err = c.computeDigestWithMTime(tc, interner.sets[sid], modLocal)
+				seeds := collectExternalSeedsForModule(pm, nodes, modLocal)
+				extDig, extMTime, err = c.computeDigestWithMTime(tc, seeds, modLocal)
 				if err != nil {
 					return nil, fmt.Errorf("%s: external import hash: %w", pm.AbsFile, err)
 				}

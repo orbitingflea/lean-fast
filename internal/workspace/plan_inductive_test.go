@@ -517,6 +517,7 @@ func TestComputeModuleKeysLocalExternalCollisionAndFallbacks(t *testing.T) {
 			"Init": nil,
 			"A":    nil,
 			"B":    nil,
+			"C":    nil,
 		})
 		layout := &ProjectLayout{Toolchain: tc, PackageSearchDirs: pkgDirs}
 		nodes := map[string]*PlannedModule{
@@ -534,6 +535,30 @@ func TestComputeModuleKeysLocalExternalCollisionAndFallbacks(t *testing.T) {
 				Header: ParsedHeader{
 					Prelude: true,
 					Imports: []leanlex.ImportSpec{{Module: "A"}, {Module: "B"}},
+				},
+			},
+			"MultiLeft": {
+				Module:  "MultiLeft",
+				AbsFile: "MultiLeft.lean",
+				Header: ParsedHeader{
+					Prelude: true,
+					Imports: []leanlex.ImportSpec{{Module: "A\x00B"}, {Module: "C"}},
+				},
+			},
+			"MultiRight": {
+				Module:  "MultiRight",
+				AbsFile: "MultiRight.lean",
+				Header: ParsedHeader{
+					Prelude: true,
+					Imports: []leanlex.ImportSpec{{Module: "A"}, {Module: "B\x00C"}},
+				},
+			},
+			"TripleABC": {
+				Module:  "TripleABC",
+				AbsFile: "TripleABC.lean",
+				Header: ParsedHeader{
+					Prelude: true,
+					Imports: []leanlex.ImportSpec{{Module: "A"}, {Module: "B"}, {Module: "C"}},
 				},
 			},
 		}
@@ -558,6 +583,211 @@ func TestComputeModuleKeysLocalExternalCollisionAndFallbacks(t *testing.T) {
 		}
 		if gotNodes["SingleNul"].ExternalEnvDigest == gotNodes["PairAB"].ExternalEnvDigest {
 			t.Fatalf("expected A\\x00B and {A, B} to produce distinct ExternalEnvDigests")
+		}
+		if gotNodes["MultiLeft"].ExternalEnvDigest == gotNodes["MultiRight"].ExternalEnvDigest {
+			t.Fatalf("expected {A\\x00B, C} and {A, B\\x00C} to produce distinct ExternalEnvDigests")
+		}
+		if gotNodes["MultiLeft"].ExternalEnvDigest == gotNodes["TripleABC"].ExternalEnvDigest {
+			t.Fatalf("expected {A\\x00B, C} and {A, B, C} to produce distinct ExternalEnvDigests")
+		}
+		if gotNodes["MultiRight"].ExternalEnvDigest == gotNodes["TripleABC"].ExternalEnvDigest {
+			t.Fatalf("expected {A, B\\x00C} and {A, B, C} to produce distinct ExternalEnvDigests")
+		}
+	})
+
+	t.Run("error_order_matches_header_order_across_unreadable_imports", func(t *testing.T) {
+		tc, pkgDirs, pkgDir := makeTestExternalToolchain(t, map[string][]string{
+			"Init": nil,
+		})
+		if err := os.WriteFile(filepath.Join(pkgDir, "Z"), []byte("not-a-dir"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pkgDir, "A"), []byte("not-a-dir"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		layout := &ProjectLayout{Toolchain: tc, PackageSearchDirs: pkgDirs}
+		nodes := map[string]*PlannedModule{
+			"M": {
+				Module:  "M",
+				AbsFile: "M.lean",
+				Header: ParsedHeader{
+					Prelude: true,
+					Imports: []leanlex.ImportSpec{{Module: "Z.Bad"}, {Module: "A.Bad"}},
+				},
+			},
+		}
+		levelNames, err := levelModuleGraph(nodes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotNodes := cloneInductiveNodes(nodes)
+		refNodes := cloneInductiveNodes(nodes)
+		_, gotErr := computeModuleKeys(layout, gotNodes, levelNames, newExternalImportCache(tc, pkgDirs, nil, nil, false))
+		_, refErr := referenceComputeModuleKeys(layout, refNodes, levelNames, newExternalImportCache(tc, pkgDirs, nil, nil, false))
+		if gotErr == nil || refErr == nil {
+			t.Fatalf("expected both implementations to fail: gotErr=%v refErr=%v", gotErr, refErr)
+		}
+		if gotErr.Error() != refErr.Error() {
+			t.Fatalf("error order mismatch:\ngot:  %v\nwant: %v", gotErr, refErr)
+		}
+	})
+
+	t.Run("chain_of_distinct_external_imports_keeps_linear_dag_storage", func(t *testing.T) {
+		const n = 120
+		extGraph := make(map[string][]string, n+1)
+		extGraph["Init"] = nil
+		for i := 0; i < n; i++ {
+			extGraph[fmt.Sprintf("Ext%03d", i)] = nil
+		}
+		tc, pkgDirs, _ := makeTestExternalToolchain(t, extGraph)
+		layout := &ProjectLayout{Toolchain: tc, PackageSearchDirs: pkgDirs}
+
+		nodes := make(map[string]*PlannedModule, n)
+		dag := newSeedSetDAG()
+		prevRep := 0
+		for i := 0; i < n; i++ {
+			mod := fmt.Sprintf("Chain.M%03d", i)
+			extName := fmt.Sprintf("Ext%03d", i)
+			hdr := ParsedHeader{Prelude: true, Imports: []leanlex.ImportSpec{{Module: extName}}}
+			var localDeps []string
+			var childReps []int
+			if i > 0 {
+				prev := fmt.Sprintf("Chain.M%03d", i-1)
+				localDeps = []string{prev}
+				hdr.Imports = append(hdr.Imports, leanlex.ImportSpec{Module: prev})
+				childReps = []int{prevRep}
+			}
+			nodes[mod] = &PlannedModule{Module: mod, AbsFile: mod + ".lean", Header: hdr, LocalDeps: localDeps}
+			prevRep, _ = dag.intern([]int{dag.internSeedName(extName, false)}, childReps)
+		}
+		if stored := dag.storedEntries(); stored > 2*n {
+			t.Fatalf("expected O(N) DAG storage (<= %d), got %d", 2*n, stored)
+		}
+
+		levelNames, err := levelModuleGraph(nodes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotNodes := cloneInductiveNodes(nodes)
+		refNodes := cloneInductiveNodes(nodes)
+		if _, err := computeModuleKeys(layout, gotNodes, levelNames, newExternalImportCache(tc, pkgDirs, nil, nil, false)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := referenceComputeModuleKeys(layout, refNodes, levelNames, newExternalImportCache(tc, pkgDirs, nil, nil, false)); err != nil {
+			t.Fatal(err)
+		}
+		for mod := range nodes {
+			if gotNodes[mod].ExternalEnvDigest != refNodes[mod].ExternalEnvDigest || gotNodes[mod].OptsHash != refNodes[mod].OptsHash {
+				t.Fatalf("%s mismatch: got (%x, %x) want (%x, %x)", mod,
+					gotNodes[mod].ExternalEnvDigest, gotNodes[mod].OptsHash,
+					refNodes[mod].ExternalEnvDigest, refNodes[mod].OptsHash)
+			}
+		}
+	})
+
+	t.Run("shared_base_fanin_deduplicates_inherited_subgraphs", func(t *testing.T) {
+		const n = 60
+		extGraph := make(map[string][]string, 3*n+1)
+		extGraph["Init"] = nil
+		baseImports := make([]leanlex.ImportSpec, n)
+		baseSeedIDs := make([]int, n)
+		dag := newSeedSetDAG()
+		for i := 0; i < n; i++ {
+			bName := fmt.Sprintf("BaseExt%03d", i)
+			uName := fmt.Sprintf("ChildExt%03d", i)
+			pName := fmt.Sprintf("ParentExt%03d", i)
+			extGraph[bName] = nil
+			extGraph[uName] = nil
+			extGraph[pName] = nil
+			baseImports[i] = leanlex.ImportSpec{Module: bName}
+			baseSeedIDs[i] = dag.internSeedName(bName, false)
+		}
+
+		baseRep, _ := dag.intern(baseSeedIDs, nil)
+		childReps := make([]int, n)
+		for i := 0; i < n; i++ {
+			uID := dag.internSeedName(fmt.Sprintf("ChildExt%03d", i), false)
+			childReps[i], _ = dag.intern([]int{uID}, []int{baseRep})
+		}
+		visitsBeforeParents := dag.dfsNodeVisits
+		for i := 0; i < n; i++ {
+			childrenCopy := append([]int(nil), childReps...)
+			dag.intern(nil, childrenCopy)
+		}
+		sharedVisits := dag.dfsNodeVisits - visitsBeforeParents
+		if sharedVisits > n+1 {
+			t.Fatalf("expected identical fan-in parents to visit <= %d DAG nodes total, got %d", n+1, sharedVisits)
+		}
+
+		visitsBeforeUnique := dag.dfsNodeVisits
+		for i := 0; i < n; i++ {
+			pID := dag.internSeedName(fmt.Sprintf("ParentExt%03d", i), false)
+			childrenCopy := append([]int(nil), childReps...)
+			dag.intern([]int{pID}, childrenCopy)
+		}
+		uniqueVisits := dag.dfsNodeVisits - visitsBeforeUnique
+		if uniqueVisits > n*(n+1) {
+			t.Fatalf("expected unique fan-in parents to visit <= %d DAG nodes total, got %d", n*(n+1), uniqueVisits)
+		}
+
+		tc, pkgDirs, _ := makeTestExternalToolchain(t, extGraph)
+		layout := &ProjectLayout{Toolchain: tc, PackageSearchDirs: pkgDirs}
+		nodes := make(map[string]*PlannedModule, 2*n+1)
+		nodes["Base"] = &PlannedModule{
+			Module:  "Base",
+			AbsFile: "Base.lean",
+			Header:  ParsedHeader{Prelude: true, Imports: baseImports},
+		}
+		childNames := make([]string, n)
+		childImps := make([]leanlex.ImportSpec, n)
+		for i := 0; i < n; i++ {
+			cMod := fmt.Sprintf("Child%03d", i)
+			childNames[i] = cMod
+			childImps[i] = leanlex.ImportSpec{Module: cMod}
+			nodes[cMod] = &PlannedModule{
+				Module:    cMod,
+				AbsFile:   cMod + ".lean",
+				LocalDeps: []string{"Base"},
+				Header: ParsedHeader{
+					Prelude: true,
+					Imports: []leanlex.ImportSpec{
+						{Module: "Base"},
+						{Module: fmt.Sprintf("ChildExt%03d", i)},
+					},
+				},
+			}
+		}
+		for i := 0; i < n; i++ {
+			pMod := fmt.Sprintf("Parent%03d", i)
+			nodes[pMod] = &PlannedModule{
+				Module:    pMod,
+				AbsFile:   pMod + ".lean",
+				LocalDeps: append([]string(nil), childNames...),
+				Header:    ParsedHeader{Prelude: true, Imports: append([]leanlex.ImportSpec(nil), childImps...)},
+			}
+		}
+		levelNames, err := levelModuleGraph(nodes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotNodes := cloneInductiveNodes(nodes)
+		refNodes := cloneInductiveNodes(nodes)
+		before := extDigestComputeCounter.Load()
+		if _, err := computeModuleKeys(layout, gotNodes, levelNames, newExternalImportCache(tc, pkgDirs, nil, nil, false)); err != nil {
+			t.Fatal(err)
+		}
+		if delta := extDigestComputeCounter.Load() - before; delta != n+2 {
+			t.Fatalf("expected %d external digest computations (1 base + %d children + 1 shared parent), got %d", n+2, n, delta)
+		}
+		if _, err := referenceComputeModuleKeys(layout, refNodes, levelNames, newExternalImportCache(tc, pkgDirs, nil, nil, false)); err != nil {
+			t.Fatal(err)
+		}
+		for mod := range nodes {
+			if gotNodes[mod].ExternalEnvDigest != refNodes[mod].ExternalEnvDigest || gotNodes[mod].OptsHash != refNodes[mod].OptsHash {
+				t.Fatalf("%s mismatch: got (%x, %x) want (%x, %x)", mod,
+					gotNodes[mod].ExternalEnvDigest, gotNodes[mod].OptsHash,
+					refNodes[mod].ExternalEnvDigest, refNodes[mod].OptsHash)
+			}
 		}
 	})
 }
