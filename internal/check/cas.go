@@ -99,16 +99,6 @@ func (dr displayRoot) filePath(absFile string) string {
 	return clean
 }
 
-func displayFilePath(layout *workspace.ProjectLayout, canonProj, absFile string) string {
-	if absFile == "" {
-		return ""
-	}
-	if absFile[0] == '<' {
-		return absFile
-	}
-	return resolveDisplayRoot(layout, canonProj).filePath(absFile)
-}
-
 func mapWorkerSeverity(raw string) abstract.Severity {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "error":
@@ -129,13 +119,6 @@ func cachedSeverityString(s abstract.Severity) string {
 	default:
 		return "info"
 	}
-}
-
-func normalizeWorkerDiags(layout *workspace.ProjectLayout, canonProj, modAbsFile string, raw []workerDiagJSON) ([]abstract.Diagnostic, int) {
-	if len(raw) == 0 {
-		return nil, 0
-	}
-	return normalizeWorkerDiagsWithRoot(resolveDisplayRoot(layout, canonProj), modAbsFile, raw)
 }
 
 func normalizeWorkerDiagsWithRoot(dr displayRoot, modAbsFile string, raw []workerDiagJSON) ([]abstract.Diagnostic, int) {
@@ -211,13 +194,6 @@ func dehydrateDiagnostics(layout *workspace.ProjectLayout, canonProj, modAbsFile
 		}
 	}
 	return out
-}
-
-func rehydrateDiagnostics(layout *workspace.ProjectLayout, canonProj, modAbsFile string, cached []workspace.CachedModuleDiag) []abstract.Diagnostic {
-	if len(cached) == 0 {
-		return nil
-	}
-	return rehydrateDiagnosticsWithRoot(layout, resolveDisplayRoot(layout, canonProj), modAbsFile, cached)
 }
 
 func rehydrateDiagnosticsWithRoot(layout *workspace.ProjectLayout, dr displayRoot, modAbsFile string, cached []workspace.CachedModuleDiag) []abstract.Diagnostic {
@@ -600,76 +576,27 @@ func donorMustElaborateWithTracker(
 	failOnWarning, denySorry, needUnstubbed bool,
 ) (bool, *workspace.ResolvedModuleArtifact) {
 	art, ok := donorModuleEligible(plan, pm, failOnWarning, denySorry, needUnstubbed)
-	if !ok {
+	if !ok || tracker == nil {
 		return true, nil
 	}
-	if tracker != nil {
-		if len(pm.LocalDeps) > 0 {
-			for _, d := range pm.LocalDeps {
-				st, seen := tracker.status[d]
-				if !seen || !st.valid || (needUnstubbed && !st.unstubbedValid) {
-					return true, nil
-				}
-			}
-			return false, art
-		}
-		if len(pm.TransitiveDeps) == 0 {
-			return false, art
-		}
-		for _, d := range pm.TransitiveDeps {
-			r, hasRes := resolved[d]
-			if !hasRes {
-				return true, nil
-			}
-			valid, unstubbed := donorDepSelfValid(d, r, tracker.preByMod, tracker.donorBuildDir)
-			if !valid || (needUnstubbed && !unstubbed) {
+	if len(pm.LocalDeps) > 0 {
+		for _, d := range pm.LocalDeps {
+			st, seen := tracker.status[d]
+			if !seen || !st.valid || (needUnstubbed && !st.unstubbedValid) {
 				return true, nil
 			}
 		}
 		return false, art
 	}
-	return donorMustElaborate(plan, pm, resolved, failOnWarning, denySorry, needUnstubbed)
-}
-
-func donorMustElaborate(
-	plan *workspace.CheckPlan,
-	pm *workspace.PlannedModule,
-	resolved map[string]workspace.ResolvedModuleArtifact,
-	failOnWarning, denySorry, needUnstubbed bool,
-) (bool, *workspace.ResolvedModuleArtifact) {
-	art, ok := donorModuleEligible(plan, pm, failOnWarning, denySorry, needUnstubbed)
-	if !ok {
-		return true, nil
-	}
-	deps := pm.TransitiveDeps
-	if len(deps) == 0 && len(pm.LocalDeps) > 0 {
-		deps = pm.LocalDeps
-	}
-	if len(deps) == 0 {
+	if len(pm.TransitiveDeps) == 0 {
 		return false, art
 	}
-	var preByMod map[string]*workspace.ResolvedModuleArtifact
-	if plan != nil && len(pm.TransitiveDeps) > 0 {
-		preByMod = make(map[string]*workspace.ResolvedModuleArtifact, len(pm.TransitiveDeps))
-		for _, lvl := range plan.Levels {
-			for i := range lvl {
-				dep := &lvl[i]
-				if dep.InitialPlan == workspace.PlanLinkDonor && dep.PreResolved != nil {
-					preByMod[dep.Module] = dep.PreResolved
-				}
-			}
-		}
-	}
-	var donorBuildDir string
-	if plan != nil && plan.Layout != nil && plan.Layout.DonorLocalBuildDir != "" {
-		donorBuildDir = filepath.Clean(string(plan.Layout.DonorLocalBuildDir))
-	}
-	for _, d := range deps {
+	for _, d := range pm.TransitiveDeps {
 		r, hasRes := resolved[d]
 		if !hasRes {
 			return true, nil
 		}
-		valid, unstubbed := donorDepSelfValid(d, r, preByMod, donorBuildDir)
+		valid, unstubbed := donorDepSelfValid(d, r, tracker.preByMod, tracker.donorBuildDir)
 		if !valid || (needUnstubbed && !unstubbed) {
 			return true, nil
 		}

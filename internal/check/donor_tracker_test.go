@@ -589,7 +589,53 @@ func TestExecutePlan_MidDAGDivergenceFailedDepAndAxiomUnstubbed(t *testing.T) {
 	})
 }
 
-func TestDisplayRootMatchesDisplayFilePath(t *testing.T) {
+func donorMustElaborate(
+	plan *workspace.CheckPlan,
+	pm *workspace.PlannedModule,
+	resolved map[string]workspace.ResolvedModuleArtifact,
+	failOnWarning, denySorry, needUnstubbed bool,
+) (bool, *workspace.ResolvedModuleArtifact) {
+	art, ok := donorModuleEligible(plan, pm, failOnWarning, denySorry, needUnstubbed)
+	if !ok {
+		return true, nil
+	}
+	deps := pm.TransitiveDeps
+	if len(deps) == 0 && len(pm.LocalDeps) > 0 {
+		deps = pm.LocalDeps
+	}
+	if len(deps) == 0 {
+		return false, art
+	}
+	var preByMod map[string]*workspace.ResolvedModuleArtifact
+	if plan != nil && len(pm.TransitiveDeps) > 0 {
+		preByMod = make(map[string]*workspace.ResolvedModuleArtifact, len(pm.TransitiveDeps))
+		for _, lvl := range plan.Levels {
+			for i := range lvl {
+				dep := &lvl[i]
+				if dep.InitialPlan == workspace.PlanLinkDonor && dep.PreResolved != nil {
+					preByMod[dep.Module] = dep.PreResolved
+				}
+			}
+		}
+	}
+	var donorBuildDir string
+	if plan != nil && plan.Layout != nil && plan.Layout.DonorLocalBuildDir != "" {
+		donorBuildDir = filepath.Clean(string(plan.Layout.DonorLocalBuildDir))
+	}
+	for _, d := range deps {
+		r, hasRes := resolved[d]
+		if !hasRes {
+			return true, nil
+		}
+		valid, unstubbed := donorDepSelfValid(d, r, preByMod, donorBuildDir)
+		if !valid || (needUnstubbed && !unstubbed) {
+			return true, nil
+		}
+	}
+	return false, art
+}
+
+func TestDisplayRootFilePathAndDiagnostics(t *testing.T) {
 	base := t.TempDir()
 	realProj := filepath.Join(base, "real_proj")
 	if err := os.MkdirAll(filepath.Join(realProj, "Demo", "Sub"), 0o755); err != nil {
@@ -621,21 +667,21 @@ func TestDisplayRootMatchesDisplayFilePath(t *testing.T) {
 		{outside, filepath.Clean(outside)},
 	}
 	for _, tc := range cases {
-		gotCached := dr.filePath(tc.in)
-		gotDirect := displayFilePath(layout, realProj, tc.in)
-		if gotCached != gotDirect || gotCached != tc.want {
-			t.Fatalf("filePath(%q): cached=%q direct=%q want=%q", tc.in, gotCached, gotDirect, tc.want)
+		if got := dr.filePath(tc.in); got != tc.want {
+			t.Fatalf("filePath(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 
-	// Verify rehydrateDiagnosticsWithRoot and normalizeWorkerDiagsWithRoot match standalone helpers.
 	modAbs := filepath.Join(symProj, "Demo", "A.lean")
 	cachedDiags := []workspace.CachedModuleDiag{
 		{RelFile: "Demo/A.lean", Line: 3, Col: 2, Severity: "warning", Message: "w1"},
 		{RelFile: "<stdin>", Line: 1, Col: 0, Severity: "error", Message: "e1"},
 	}
 	gotRehyd := rehydrateDiagnosticsWithRoot(layout, dr, modAbs, cachedDiags)
-	wantRehyd := rehydrateDiagnostics(layout, realProj, modAbs, cachedDiags)
+	wantRehyd := []abstract.Diagnostic{
+		{File: "Demo/A.lean", Line: 3, Col: 2, Severity: abstract.SeverityWarning, Message: "w1"},
+		{File: "<stdin>", Line: 1, Col: 0, Severity: abstract.SeverityError, Message: "e1"},
+	}
 	if !reflect.DeepEqual(gotRehyd, wantRehyd) {
 		t.Fatalf("rehydrate mismatch: got=%+v want=%+v", gotRehyd, wantRehyd)
 	}
@@ -647,9 +693,14 @@ func TestDisplayRootMatchesDisplayFilePath(t *testing.T) {
 		{File: "<stdin>", Line: 1, Col: 1, Severity: "warning", Message: "synthetic"},
 	}
 	gotNorm, gotWarns := normalizeWorkerDiagsWithRoot(dr, modAbs, rawDiags)
-	wantNorm, wantWarns := normalizeWorkerDiags(layout, realProj, modAbs, rawDiags)
-	if gotWarns != wantWarns || !reflect.DeepEqual(gotNorm, wantNorm) {
-		t.Fatalf("normalize mismatch: got=(%+v,%d) want=(%+v,%d)", gotNorm, gotWarns, wantNorm, wantWarns)
+	wantNorm := []abstract.Diagnostic{
+		{File: "<stdin>", Line: 1, Col: 1, Severity: abstract.SeverityWarning, Message: "synthetic"},
+		{File: "Demo/A.lean", Line: 1, Col: 0, Severity: abstract.SeverityError, Message: "abs file"},
+		{File: "Demo/A.lean", Line: 5, Col: 1, Severity: abstract.SeverityWarning, Message: "empty file"},
+		{File: "Demo/Sub/B.lean", Line: 2, Col: 4, Severity: abstract.SeverityInfo, Message: "rel file"},
+	}
+	if gotWarns != 2 || !reflect.DeepEqual(gotNorm, wantNorm) {
+		t.Fatalf("normalize mismatch: got=(%+v,%d) want=(%+v,2)", gotNorm, gotWarns, wantNorm)
 	}
 }
 
