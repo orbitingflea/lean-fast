@@ -367,11 +367,14 @@ type donorModValidity struct {
 	unstubbedValid bool
 }
 
-// preResolvedTracker tracks inductively over direct LocalDeps whether every
-// upstream dependency resolved to the exact export/axiom hashes PlanCheck used
-// when pre-resolving CAS artifacts.
+type preResolvedArtHashes struct {
+	oleanExportHash   string
+	privateExportHash string
+	axiomDigest       string
+}
+
 type preResolvedTracker struct {
-	preByMod map[string]*workspace.ResolvedModuleArtifact
+	preByMod map[string]preResolvedArtHashes
 	matched  map[string]bool
 }
 
@@ -385,31 +388,45 @@ func newPreResolvedTracker(plan *workspace.CheckPlan, totalMods int) *preResolve
 	for _, lvl := range plan.Levels {
 		for i := range lvl {
 			dep := &lvl[i]
-			if dep.InitialPlan != workspace.PlanElaborate && dep.PreResolved != nil {
-				if t.preByMod == nil {
-					t.preByMod = make(map[string]*workspace.ResolvedModuleArtifact, totalMods)
+			if dep.InitialPlan == workspace.PlanElaborate || dep.PreResolved == nil {
+				continue
+			}
+			if t.preByMod == nil {
+				t.preByMod = make(map[string]preResolvedArtHashes, totalMods)
+			}
+			if exp, priv, ax, ok := dep.PlannedPreResolvedHashes(); ok {
+				t.preByMod[dep.Module] = preResolvedArtHashes{
+					oleanExportHash:   exp,
+					privateExportHash: priv,
+					axiomDigest:       ax,
 				}
-				t.preByMod[dep.Module] = dep.PreResolved
+			} else {
+				t.preByMod[dep.Module] = preResolvedArtHashes{
+					oleanExportHash:   dep.PreResolved.OleanExportHash,
+					privateExportHash: dep.PreResolved.PrivateExportHash,
+					axiomDigest:       dep.PreResolved.AxiomDigest,
+				}
 			}
 		}
 	}
 	return t
 }
 
-func preResolvedArtHashesMatch(pre *workspace.ResolvedModuleArtifact, got workspace.ResolvedModuleArtifact) bool {
-	if pre == nil {
+func (t *preResolvedTracker) matchesExpected(mod string, got workspace.ResolvedModuleArtifact) bool {
+	pre, ok := t.preByMod[mod]
+	if !ok {
 		return false
 	}
-	return got.OleanExportHash == pre.OleanExportHash &&
-		got.PrivateExportHash == pre.PrivateExportHash &&
-		got.AxiomDigest == pre.AxiomDigest
+	return got.OleanExportHash == pre.oleanExportHash &&
+		got.PrivateExportHash == pre.privateExportHash &&
+		got.AxiomDigest == pre.axiomDigest
 }
 
 func (t *preResolvedTracker) record(pm *workspace.PlannedModule, art workspace.ResolvedModuleArtifact) {
 	if t == nil || len(t.preByMod) == 0 {
 		return
 	}
-	if !preResolvedArtHashesMatch(t.preByMod[pm.Module], art) {
+	if !t.matchesExpected(pm.Module, art) {
 		t.matched[pm.Module] = false
 		return
 	}
@@ -443,7 +460,7 @@ func (t *preResolvedTracker) depsUnchanged(pm *workspace.PlannedModule, resolved
 	}
 	for _, d := range pm.TransitiveDeps {
 		got, ok := resolved[d]
-		if !ok || !preResolvedArtHashesMatch(t.preByMod[d], got) {
+		if !ok || !t.matchesExpected(d, got) {
 			return false
 		}
 	}

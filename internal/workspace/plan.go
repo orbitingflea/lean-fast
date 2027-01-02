@@ -95,6 +95,24 @@ type PlannedModule struct {
 	PreResolved            *ResolvedModuleArtifact      `json:"pre_resolved,omitempty"`
 	PreResolvedCASKey      string                       `json:"pre_resolved_cas_key,omitempty"`
 	preResolvedProof       *preResolvedCASProof
+	plannedPreResolved     *preResolvedArtHashes
+}
+
+type preResolvedArtHashes struct {
+	oleanExportHash   string
+	privateExportHash string
+	axiomDigest       string
+}
+
+// PlannedPreResolvedHashes returns the immutable artifact export/axiom hashes
+// captured by PlanCheck when pre-resolving pm, or ok=false if pm was not
+// pre-resolved by PlanCheck.
+func (pm *PlannedModule) PlannedPreResolvedHashes() (oleanExportHash, privateExportHash, axiomDigest string, ok bool) {
+	if pm == nil || pm.plannedPreResolved == nil {
+		return "", "", "", false
+	}
+	h := pm.plannedPreResolved
+	return h.oleanExportHash, h.privateExportHash, h.axiomDigest, true
 }
 
 type preResolvedCASProof struct {
@@ -106,6 +124,7 @@ type preResolvedCASProof struct {
 	tcDigest    Hash256
 	sourceHash  Hash256
 	optsHash    Hash256
+	depsDigest  [32]byte
 	isModule    bool
 	prelude     bool
 	rootStatus  HeaderRootStatus
@@ -117,6 +136,70 @@ type preResolvedCASProof struct {
 	reqUnstub   bool
 }
 
+func preResolvedDepsDigest(pm *PlannedModule) [32]byte {
+	fw := fsutil.AcquireFramedSHA256()
+	defer fw.Release()
+
+	fw.WriteFramedInt(len(pm.Header.Imports))
+	for _, imp := range pm.Header.Imports {
+		fw.WriteFramedString(imp.Module)
+		var flags byte
+		if imp.ImportAll {
+			flags |= 1
+		}
+		if imp.IsExported {
+			flags |= 2
+		}
+		if imp.IsMeta {
+			flags |= 4
+		}
+		fw.WriteRawByte(flags)
+	}
+	fw.WriteFramedInt(len(pm.TransitiveDeps))
+	matchedPriv := 0
+	sortedUnique := true
+	for i, d := range pm.TransitiveDeps {
+		if i > 0 && d <= pm.TransitiveDeps[i-1] {
+			sortedUnique = false
+		}
+		fw.WriteFramedString(d)
+		if pm.PrivateExportDeps[d] {
+			fw.WriteRawByte(1)
+			matchedPriv++
+		} else {
+			fw.WriteRawByte(0)
+		}
+	}
+	truePriv := 0
+	for _, v := range pm.PrivateExportDeps {
+		if v {
+			truePriv++
+		}
+	}
+	if !sortedUnique || truePriv != matchedPriv {
+		inTrans := make(map[string]struct{}, len(pm.TransitiveDeps))
+		for _, d := range pm.TransitiveDeps {
+			inTrans[d] = struct{}{}
+		}
+		var extras []string
+		for d, v := range pm.PrivateExportDeps {
+			if v {
+				if _, ok := inTrans[d]; !ok {
+					extras = append(extras, d)
+				}
+			}
+		}
+		sort.Strings(extras)
+		fw.WriteFramedInt(len(extras))
+		for _, d := range extras {
+			fw.WriteFramedString(d)
+		}
+	} else {
+		fw.WriteFramedInt(0)
+	}
+	return fw.Sum256()
+}
+
 // PreResolvedCASKeyTrusted reports whether pm.PreResolvedCASKey was verified by
 // PlanCheck for the same cache root, package name, toolchain, and module inputs.
 func (pm *PlannedModule) PreResolvedCASKeyTrusted(cacheRoot, pkgName string, tcDigest Hash256) bool {
@@ -124,11 +207,16 @@ func (pm *PlannedModule) PreResolvedCASKeyTrusted(cacheRoot, pkgName string, tcD
 		return false
 	}
 	p := pm.preResolvedProof
-	return pm.PreResolvedCASKey == p.casKey &&
+	h := pm.plannedPreResolved
+	return h != nil &&
+		pm.PreResolvedCASKey == p.casKey &&
 		filepath.Clean(cacheRoot) == p.cacheRoot &&
 		pkgName == p.pkgName &&
 		pm.Module == p.module &&
 		pm.PreResolved == p.preResolved &&
+		pm.PreResolved.OleanExportHash == h.oleanExportHash &&
+		pm.PreResolved.PrivateExportHash == h.privateExportHash &&
+		pm.PreResolved.AxiomDigest == h.axiomDigest &&
 		tcDigest == p.tcDigest &&
 		pm.SourceHash == p.sourceHash &&
 		pm.OptsHash == p.optsHash &&
@@ -140,7 +228,8 @@ func (pm *PlannedModule) PreResolvedCASKeyTrusted(cacheRoot, pkgName string, tcD
 		pm.InspectsAxioms == p.inspectsAx &&
 		pm.NeedsRuntimeIR == p.needsIR &&
 		pm.NeedsBackendCompile == p.needsBack &&
-		pm.RequireUnstubbed == p.reqUnstub
+		pm.RequireUnstubbed == p.reqUnstub &&
+		preResolvedDepsDigest(pm) == p.depsDigest
 }
 
 // CheckPlan is the topologically leveled module check plan produced by PlanCheck.
@@ -467,6 +556,11 @@ func classifyCachedOrDonor(
 			pm.InitialPlan = PlanSkipOverlay
 			pm.PreResolved = &art
 			pm.PreResolvedCASKey = matchedKey
+			pm.plannedPreResolved = &preResolvedArtHashes{
+				oleanExportHash:   art.OleanExportHash,
+				privateExportHash: art.PrivateExportHash,
+				axiomDigest:       art.AxiomDigest,
+			}
 			pm.preResolvedProof = &preResolvedCASProof{
 				casKey:      matchedKey,
 				cacheRoot:   filepath.Clean(layout.CacheRoot),
@@ -476,6 +570,7 @@ func classifyCachedOrDonor(
 				tcDigest:    layout.Toolchain.Digest,
 				sourceHash:  pm.SourceHash,
 				optsHash:    pm.OptsHash,
+				depsDigest:  preResolvedDepsDigest(pm),
 				isModule:    pm.Header.IsModule,
 				prelude:     pm.Header.Prelude,
 				rootStatus:  pm.HeaderRootStatus,
@@ -580,6 +675,11 @@ func classifyCachedOrDonor(
 		Diagnostics:             traceInfo.Diags,
 	}
 	pm.PreResolved = &art
+	pm.plannedPreResolved = &preResolvedArtHashes{
+		oleanExportHash:   art.OleanExportHash,
+		privateExportHash: art.PrivateExportHash,
+		axiomDigest:       art.AxiomDigest,
+	}
 	resolved[pm.Module] = art
 	donorMTime[pm.Module] = maxPartMTime
 }

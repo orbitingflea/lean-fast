@@ -1234,12 +1234,12 @@ func (w *waveExecContext) executeModule(
 	}
 
 	if mustElab, donorArt := donorMustElaborateWithTracker(plan, pm, resolved, tracker, w.req.FailOnWarning, w.req.DenySorry, needUnstubbed); !mustElab && donorArt != nil {
-		return m.cacheHit(*donorArt, false, "")
+		return m.cacheHit(*donorArt, "")
 	}
 
 	if m.canPersistCAS {
 		if art, matchedKey, ok := m.tryTrustedPreResolvedCAS(preTracker); ok {
-			return m.cacheHit(art, false, matchedKey)
+			return m.cacheHit(art, matchedKey)
 		}
 	}
 
@@ -1247,7 +1247,7 @@ func (w *waveExecContext) executeModule(
 	if m.canPersistCAS {
 		m.casKey = workspace.ComputeModuleCASKeyForModule(layout.Toolchain.Digest, m.setupSpec.PackageName, *pm, resolved)
 		if art, matchedKey, ok := m.findCASMatch(true); ok {
-			return m.cacheHit(art, false, matchedKey)
+			return m.cacheHit(art, matchedKey)
 		}
 		if m.needUnstubbed && !pm.RequireUnstubbed {
 			m.casKey = workspace.ComputeModuleCASKeyForModule(layout.Toolchain.Digest, m.setupSpec.PackageName, m.casPlannedModule(), resolved)
@@ -1273,8 +1273,7 @@ func (w *waveExecContext) executeModule(
 	return m.finishWorker(ctx, att)
 }
 
-// cacheHit reports a module served from a donor or CAS artifact.
-func (m *moduleJob) cacheHit(art workspace.ResolvedModuleArtifact, wroteCache bool, matchedCASKey string) moduleOutcome {
+func (m *moduleJob) cacheHit(art workspace.ResolvedModuleArtifact, matchedCASKey string) moduleOutcome {
 	diags := rehydrateDiagnosticsWithRoot(m.layout, m.dispRoot, m.pm.AbsFile, art.Diagnostics)
 	passed := !hasFailureGate(false, diags, art.WarningCount, art.SorryCount, art.SorryDecls, m.w.req.FailOnWarning, m.w.req.DenySorry)
 	return moduleOutcome{
@@ -1288,7 +1287,6 @@ func (m *moduleJob) cacheHit(art workspace.ResolvedModuleArtifact, wroteCache bo
 		},
 		art:           art,
 		hasArt:        true,
-		wroteCache:    wroteCache,
 		matchedCASKey: matchedCASKey,
 	}
 }
@@ -1398,6 +1396,11 @@ func (m *moduleJob) preResolvedCASArtifact() (workspace.ResolvedModuleArtifact, 
 		return workspace.ResolvedModuleArtifact{}, "", false
 	}
 	art := *pm.PreResolved
+	if exp, priv, ax, ok := pm.PlannedPreResolvedHashes(); ok {
+		if art.OleanExportHash != exp || art.PrivateExportHash != priv || art.AxiomDigest != ax {
+			return workspace.ResolvedModuleArtifact{}, "", false
+		}
+	}
 	if m.needUnstubbed && (!art.Unstubbed || art.HasStubbedTheorems) {
 		return workspace.ResolvedModuleArtifact{}, "", false
 	}
