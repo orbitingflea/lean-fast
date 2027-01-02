@@ -94,6 +94,53 @@ type PlannedModule struct {
 	InitialPlan            ModulePlanKind               `json:"initial_plan"`
 	PreResolved            *ResolvedModuleArtifact      `json:"pre_resolved,omitempty"`
 	PreResolvedCASKey      string                       `json:"pre_resolved_cas_key,omitempty"`
+	preResolvedProof       *preResolvedCASProof
+}
+
+type preResolvedCASProof struct {
+	casKey      string
+	cacheRoot   string
+	pkgName     string
+	module      string
+	preResolved *ResolvedModuleArtifact
+	tcDigest    Hash256
+	sourceHash  Hash256
+	optsHash    Hash256
+	isModule    bool
+	prelude     bool
+	rootStatus  HeaderRootStatus
+	rootHash    string
+	trackedDig  string
+	inspectsAx  bool
+	needsIR     bool
+	needsBack   bool
+	reqUnstub   bool
+}
+
+// PreResolvedCASKeyTrusted reports whether pm.PreResolvedCASKey was verified by
+// PlanCheck for the same cache root, package name, toolchain, and module inputs.
+func (pm *PlannedModule) PreResolvedCASKeyTrusted(cacheRoot, pkgName string, tcDigest Hash256) bool {
+	if pm == nil || pm.preResolvedProof == nil || pm.InitialPlan != PlanSkipOverlay || pm.PreResolved == nil || len(pm.PreResolvedCASKey) < 2 {
+		return false
+	}
+	p := pm.preResolvedProof
+	return pm.PreResolvedCASKey == p.casKey &&
+		filepath.Clean(cacheRoot) == p.cacheRoot &&
+		pkgName == p.pkgName &&
+		pm.Module == p.module &&
+		pm.PreResolved == p.preResolved &&
+		tcDigest == p.tcDigest &&
+		pm.SourceHash == p.sourceHash &&
+		pm.OptsHash == p.optsHash &&
+		pm.Header.IsModule == p.isModule &&
+		pm.Header.Prelude == p.prelude &&
+		pm.HeaderRootStatus == p.rootStatus &&
+		pm.HeaderRootHash == p.rootHash &&
+		pm.TrackedInputsDigest == p.trackedDig &&
+		pm.InspectsAxioms == p.inspectsAx &&
+		pm.NeedsRuntimeIR == p.needsIR &&
+		pm.NeedsBackendCompile == p.needsBack &&
+		pm.RequireUnstubbed == p.reqUnstub
 }
 
 // CheckPlan is the topologically leveled module check plan produced by PlanCheck.
@@ -420,6 +467,25 @@ func classifyCachedOrDonor(
 			pm.InitialPlan = PlanSkipOverlay
 			pm.PreResolved = &art
 			pm.PreResolvedCASKey = matchedKey
+			pm.preResolvedProof = &preResolvedCASProof{
+				casKey:      matchedKey,
+				cacheRoot:   filepath.Clean(layout.CacheRoot),
+				pkgName:     layout.PackageName,
+				module:      pm.Module,
+				preResolved: pm.PreResolved,
+				tcDigest:    layout.Toolchain.Digest,
+				sourceHash:  pm.SourceHash,
+				optsHash:    pm.OptsHash,
+				isModule:    pm.Header.IsModule,
+				prelude:     pm.Header.Prelude,
+				rootStatus:  pm.HeaderRootStatus,
+				rootHash:    pm.HeaderRootHash,
+				trackedDig:  pm.TrackedInputsDigest,
+				inspectsAx:  pm.InspectsAxioms,
+				needsIR:     pm.NeedsRuntimeIR,
+				needsBack:   pm.NeedsBackendCompile,
+				reqUnstub:   pm.RequireUnstubbed,
+			}
 			resolved[pm.Module] = art
 			return
 		}

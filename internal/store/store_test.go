@@ -2814,3 +2814,188 @@ func TestStatusStatsOfflineSkipsFileStampsScanAndPreservesContracts(t *testing.T
 		}
 	})
 }
+
+func TestTouchModulesBatchingAndEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock(3_000_000)
+	dir := t.TempDir()
+	s, err := Open(dir, WithNow(clk.Now), WithTouchInterval(10*time.Second))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	if missing, err := s.TouchModules(ctx, nil); err != nil || len(missing) != 0 {
+		t.Fatalf("TouchModules(nil) = (%v, %v), want (nil, nil)", missing, err)
+	}
+	if _, err := s.TouchModules(ctx, []string{"ok", ""}); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("TouchModules invalid key err = %v, want ErrInvalidKey", err)
+	}
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := s.TouchModules(canceled, []string{"k1"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("TouchModules canceled err = %v, want context.Canceled", err)
+	}
+
+	ro, err := OpenReadOnly(ctx, dir)
+	if err != nil {
+		t.Fatalf("OpenReadOnly: %v", err)
+	}
+	defer func() { _ = ro.Close() }()
+	if _, err := ro.TouchModules(ctx, []string{"k1"}); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("OpenReadOnly TouchModules err = %v, want ErrReadOnly", err)
+	}
+
+	const total = 1050
+	alloc := writeModuleBundle(t, s, "sh/mod", 1, 4096)
+	nowUnix := clk.Now().Unix()
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO modules (key, rel_dir, alloc_bytes, last_used_unix, created_unix) VALUES (?, ?, ?, ?, ?)`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	keys := make([]string, 0, total+4)
+	for i := 0; i < total; i++ {
+		k := fmt.Sprintf("mod:%04d", i)
+		ts := nowUnix
+		if i%2 == 0 {
+			ts = nowUnix - 20
+		}
+		if _, err := stmt.ExecContext(ctx, k, "sh/mod", alloc, ts, ts); err != nil {
+			_ = stmt.Close()
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+		keys = append(keys, k)
+	}
+	if err := stmt.Close(); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	keys = append(keys, "missing:b", "mod:0000", "missing:a", "missing:b")
+	missing, err := s.TouchModules(ctx, keys)
+	if err != nil {
+		t.Fatalf("TouchModules: %v", err)
+	}
+	wantMissing := []string{"missing:b", "missing:a"}
+	if len(missing) != len(wantMissing) || missing[0] != wantMissing[0] || missing[1] != wantMissing[1] {
+		t.Fatalf("TouchModules missing = %v, want %v", missing, wantMissing)
+	}
+	for i := 0; i < total; i++ {
+		k := fmt.Sprintf("mod:%04d", i)
+		last, created := moduleTimestamps(t, s, k)
+		if i%2 == 0 {
+			if last != nowUnix || created != nowUnix-20 {
+				t.Fatalf("%s stale touch: got (%d, %d), want (%d, %d)", k, last, created, nowUnix, nowUnix-20)
+			}
+		} else if last != nowUnix || created != nowUnix {
+			t.Fatalf("%s fresh touch: got (%d, %d), want (%d, %d)", k, last, created, nowUnix, nowUnix)
+		}
+	}
+
+	clk.Advance(5 * time.Second)
+	if missing, err := s.TouchModules(ctx, []string{"mod:0000", "mod:0001"}); err != nil || len(missing) != 0 {
+		t.Fatalf("TouchModules within interval = (%v, %v)", missing, err)
+	}
+	if last, _ := moduleTimestamps(t, s, "mod:0000"); last != nowUnix {
+		t.Fatalf("TouchModules mutated timestamp within interval: got %d, want %d", last, nowUnix)
+	}
+
+	clk.Advance(30 * time.Second)
+	if _, err := s.writeDB.Exec(`PRAGMA query_only = ON;`); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = s.writeDB.Exec(`PRAGMA query_only = OFF;`) }()
+	missing, err = s.TouchModules(ctx, []string{"mod:0000", "missing:z"})
+	if err != nil || len(missing) != 1 || missing[0] != "missing:z" {
+		t.Fatalf("TouchModules on advisory write error = (%v, %v), want ([missing:z], nil)", missing, err)
+	}
+}
+
+func BenchmarkTouchModules1000(b *testing.B) {
+	ctx := context.Background()
+	clk := newFakeClock(4_000_000)
+	dir := b.TempDir()
+	s, err := Open(dir, WithNow(clk.Now), WithTouchInterval(10*time.Second))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	const n = 1000
+	const alloc int64 = 4096
+	keys := make([]string, n)
+	nowUnix := clk.Now().Unix()
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO modules (key, rel_dir, alloc_bytes, last_used_unix, created_unix) VALUES (?, ?, ?, ?, ?)`)
+	if err != nil {
+		_ = tx.Rollback()
+		b.Fatal(err)
+	}
+	for i := 0; i < n; i++ {
+		keys[i] = fmt.Sprintf("bench:%04d", i)
+		if _, err := stmt.ExecContext(ctx, keys[i], "sh/mod", alloc, nowUnix, nowUnix); err != nil {
+			_ = stmt.Close()
+			_ = tx.Rollback()
+			b.Fatal(err)
+		}
+	}
+	if err := stmt.Close(); err != nil {
+		_ = tx.Rollback()
+		b.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("FreshSingleLoop", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			for _, k := range keys {
+				if hit, err := s.TouchModule(ctx, k); err != nil || !hit {
+					b.Fatalf("TouchModule(%s) = (%v, %v)", k, hit, err)
+				}
+			}
+		}
+	})
+	b.Run("FreshBatch", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if missing, err := s.TouchModules(ctx, keys); err != nil || len(missing) != 0 {
+				b.Fatalf("TouchModules = (%v, %v)", missing, err)
+			}
+		}
+	})
+	b.Run("StaleSingleLoop", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			clk.Advance(20 * time.Second)
+			for _, k := range keys {
+				if hit, err := s.TouchModule(ctx, k); err != nil || !hit {
+					b.Fatalf("TouchModule(%s) = (%v, %v)", k, hit, err)
+				}
+			}
+		}
+	})
+	b.Run("StaleBatch", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			clk.Advance(20 * time.Second)
+			if missing, err := s.TouchModules(ctx, keys); err != nil || len(missing) != 0 {
+				b.Fatalf("TouchModules = (%v, %v)", missing, err)
+			}
+		}
+	})
+}
