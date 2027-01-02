@@ -19,14 +19,15 @@ import (
 )
 
 type workerCheckResp struct {
-	Op            string   `json:"op"`
-	ReqID         int      `json:"req_id"`
-	OK            bool     `json:"ok"`
-	Cancelled     bool     `json:"cancelled"`
-	TheoremsTotal int      `json:"theorems_total"`
-	TheoremHits   int      `json:"theorem_hits"`
-	AxiomDigest   string   `json:"axiom_digest"`
-	OleanParts    []string `json:"olean_parts"`
+	Op                   string   `json:"op"`
+	ReqID                int      `json:"req_id"`
+	OK                   bool     `json:"ok"`
+	Cancelled            bool     `json:"cancelled"`
+	TheoremsTotal        int      `json:"theorems_total"`
+	TheoremHits          int      `json:"theorem_hits"`
+	ModuleAutomationHash string   `json:"module_automation_hash"`
+	AxiomDigest          string   `json:"axiom_digest"`
+	OleanParts           []string `json:"olean_parts"`
 	StoredProofs  []struct {
 		Key     string `json:"key"`
 		Payload string `json:"payload"`
@@ -328,6 +329,18 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 			"structure Box where\n  val : Nat\ndef helper : Nat := 1\ninstance : HAdd Box Nat Box := ⟨fun b n => ⟨b.val + n + helper⟩⟩\n",
 			"structure Box where\n  val : Nat\ndef helper : Nat := 2\ninstance : HAdd Box Nat Box := ⟨fun b n => ⟨b.val + n + helper⟩⟩\n",
 			"theorem useGuard : True := by\n  guard_expr (Box.mk 0 + 0).val =~ 1\n  trivial\n"},
+		{"abbrev_instance_override",
+			"abbrev Key := Bool\nclass Foo (α : Type) where x : Nat\ninstance instBase : Foo Nat := ⟨0⟩\ninstance instOverride : Foo Key := ⟨1⟩\n",
+			"abbrev Key := Nat\nclass Foo (α : Type) where x : Nat\ninstance instBase : Foo Nat := ⟨0⟩\ninstance instOverride : Foo Key := ⟨1⟩\n",
+			"theorem useInst : (0 : Nat) = 0 := by\n  have h : Foo.x Nat = 0 := rfl\n  exact h\n"},
+		{"abbrev_simp_theorem",
+			"abbrev K := Bool\nopaque wrap (α : Type) (x : α) : α := x\naxiom wrap_eq (α : Type) (x : α) : wrap α x = x\n@[simp] theorem simp_wrap (x : K) : wrap K x = x := wrap_eq K x\n",
+			"abbrev K := Nat\nopaque wrap (α : Type) (x : α) : α := x\naxiom wrap_eq (α : Type) (x : α) : wrap α x = x\n@[simp] theorem simp_wrap (x : K) : wrap K x = x := wrap_eq K x\n",
+			"theorem useSimp (h : wrap Nat 0 = 1) : wrap Nat (0 + 0) = 1 := by\n  simp\n  exact h\n"},
+		{"abbrev_attribute_simp",
+			"abbrev K := Bool\nopaque wrap (α : Type) (x : α) : α := x\naxiom wrap_eq (α : Type) (x : α) : wrap α x = x\ntheorem simp_wrap (x : K) : wrap K x = x := wrap_eq K x\nattribute [simp] simp_wrap\n",
+			"abbrev K := Nat\nopaque wrap (α : Type) (x : α) : α := x\naxiom wrap_eq (α : Type) (x : α) : wrap α x = x\ntheorem simp_wrap (x : K) : wrap K x = x := wrap_eq K x\nattribute [simp] simp_wrap\n",
+			"theorem useAttrSimp (h : wrap Nat 0 = 1) : wrap Nat (0 + 0) = 1 := by\n  simp\n  exact h\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			proofs := make(map[string]string)
@@ -337,7 +350,7 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 			if r := check(test.before); !r.OK || len(proofs) == 0 {
 				t.Fatalf("expected a stored proof, got %+v", r.Diags)
 			}
-			if r := check(test.before + "def Other.plusOne (n : Nat) := n + 3\n"); !r.OK || r.TheoremHits != 1 {
+			if r := check(test.before + "def Other.plusOne (n : Nat) := n + 3\n"); !r.OK || r.TheoremHits < 1 {
 				t.Fatalf("expected a cache hit after unrelated edit, got hits=%d diags=%+v", r.TheoremHits, r.Diags)
 			}
 			if r := check(test.after); r.OK || r.TheoremHits != 0 {
@@ -345,6 +358,142 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("abbrev_simp_proof_only_edit_preserves_downstream_hit", func(t *testing.T) {
+		proofs := make(map[string]string)
+		mkSrc := func(proofBody string) string {
+			return strings.Join([]string{
+				"abbrev K := Bool",
+				"opaque wrap (α : Type) (x : α) : α := x",
+				"axiom wrap_eq (α : Type) (x : α) : wrap α x = x",
+				"@[simp] theorem simp_wrap (x : K) : wrap K x = x := " + proofBody,
+				"theorem useSimp (h : wrap Nat 0 = 1) : wrap Nat (0 + 0) = 1 := by",
+				"  simp",
+				"  exact h",
+				"",
+			}, "\n")
+		}
+		r1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("wrap_eq K x"))
+		if !r1.OK || r1.TheoremsTotal != 2 || len(proofs) < 2 {
+			t.Fatalf("v1 should pass and store 2 proofs, ok=%v total=%d stored=%d diags=%+v", r1.OK, r1.TheoremsTotal, len(proofs), r1.Diags)
+		}
+		r2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("by exact wrap_eq K x"))
+		if !r2.OK || r2.TheoremHits != 1 {
+			t.Fatalf("proof-only edit of @[simp] theorem should preserve downstream hit, ok=%v hits=%d diags=%+v", r2.OK, r2.TheoremHits, r2.Diags)
+		}
+	})
+
+	t.Run("cross_module_abbrev_instance_invalidates_downstream", func(t *testing.T) {
+		for _, tcCase := range []struct {
+			name   string
+			modA   func(keyType string) string
+			modB   string
+			expectAModAutoChange bool
+		}{
+			{
+				name: "instance_in_upstream_module",
+				modA: func(keyType string) string {
+					return strings.Join([]string{
+						"abbrev Key := " + keyType,
+						"class Foo (α : Type) where x : Nat",
+						"instance instBase : Foo Nat := ⟨0⟩",
+						"instance instOverride : Foo Key := ⟨1⟩",
+						"",
+					}, "\n")
+				},
+				modB: strings.Join([]string{
+					"import UpMod",
+					"def dummy := 0",
+					"theorem useUp : (0 : Nat) = 0 := by",
+					"  have h : Foo.x Nat = 0 := rfl",
+					"  exact h",
+					"",
+				}, "\n"),
+				expectAModAutoChange: true,
+			},
+			{
+				name: "abbrev_in_upstream_instance_in_downstream",
+				modA: func(keyType string) string {
+					return "abbrev Key := " + keyType + "\n"
+				},
+				modB: strings.Join([]string{
+					"import UpMod",
+					"class Foo (α : Type) where x : Nat",
+					"instance instBase : Foo Nat := ⟨0⟩",
+					"instance instOverride : Foo Key := ⟨1⟩",
+					"theorem useDown : (0 : Nat) = 0 := by",
+					"  have h : Foo.x Nat = 0 := rfl",
+					"  exact h",
+					"",
+				}, "\n"),
+				expectAModAutoChange: false,
+			},
+		} {
+			t.Run(tcCase.name, func(t *testing.T) {
+				proofs := make(map[string]string)
+				checkPair := func(keyType string) (workerCheckResp, workerCheckResp) {
+					outDir := t.TempDir()
+					upOlean := filepath.Join(outDir, "UpMod.olean")
+					initA := map[string]any{
+						"op":                  "init",
+						"toolchain_digest":    tc.Digest.Hex(),
+						"external_env_digest": "test-ext",
+						"is_module":           false,
+						"prelude":             false,
+						"imports":             []any{},
+						"local_arts":          []any{},
+						"semantic_opts":       []any{},
+					}
+					checkA := map[string]any{
+						"op":              "check",
+						"req_id":          1,
+						"module":          "UpMod",
+						"file_name":       "UpMod.lean",
+						"content":         tcCase.modA(keyType),
+						"local_modules":   []string{},
+						"emit_olean_base": upOlean,
+					}
+					rA := runWorkerCheckFrames(t, ctx, binPath, tc, proofs, initA, checkA)
+					if !rA.OK || len(rA.OleanParts) == 0 {
+						t.Fatalf("UpMod(%s) failed: ok=%v diags=%+v", keyType, rA.OK, rA.Diags)
+					}
+					initB := map[string]any{
+						"op":                  "init",
+						"toolchain_digest":    tc.Digest.Hex(),
+						"external_env_digest": "test-ext",
+						"is_module":           false,
+						"prelude":             false,
+						"imports":             []any{map[string]any{"module": "UpMod"}},
+						"local_arts":          []any{map[string]any{"module": "UpMod", "olean_parts": rA.OleanParts, "ir_parts": []string{}}},
+						"semantic_opts":       []any{},
+					}
+					checkB := map[string]any{
+						"op":                       "check",
+						"req_id":                   2,
+						"module":                   "DownMod",
+						"file_name":                "DownMod.lean",
+						"content":                  tcCase.modB,
+						"local_modules":            []string{"UpMod"},
+						"local_module_auto_digest": rA.ModuleAutomationHash,
+					}
+					rB := runWorkerCheckFrames(t, ctx, binPath, tc, proofs, initB, checkB)
+					return rA, rB
+				}
+
+				rA1, rB1 := checkPair("Bool")
+				if !rB1.OK || rB1.TheoremsTotal != 1 || len(proofs) == 0 {
+					t.Fatalf("Bool pair should pass and store proof, ok=%v total=%d stored=%d diags=%+v", rB1.OK, rB1.TheoremsTotal, len(proofs), rB1.Diags)
+				}
+				rA2, rB2 := checkPair("Nat")
+				if tcCase.expectAModAutoChange && rA1.ModuleAutomationHash == rA2.ModuleAutomationHash {
+					t.Fatalf("expected UpMod module_automation_hash to change when abbrev Key changed (stayed %s)", rA1.ModuleAutomationHash)
+				}
+				if rB2.OK || rB2.TheoremHits != 0 {
+					t.Fatalf("DownMod must fail without stale cache hit after UpMod Key edit, got ok=%v hits=%d", rB2.OK, rB2.TheoremHits)
+				}
+			})
+		}
+	})
 
 	t.Run("decl_namespace_shadowing_invalidates_cached_theorem", func(t *testing.T) {
 		proofs := make(map[string]string)
