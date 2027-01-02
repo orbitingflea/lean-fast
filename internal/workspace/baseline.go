@@ -519,10 +519,13 @@ func classifyBaselinePrivateDeps(pm *PlannedModule, canonLocalDeps []string) (al
 			privCount++
 		}
 	}
-	if privCount == 0 {
-		return false, importAllDeps, false
-	}
 	if !pm.Header.IsModule {
+		if len(canonLocalDeps) == 0 {
+			return false, importAllDeps, privCount > 0
+		}
+		if privCount == 0 {
+			return false, importAllDeps, true
+		}
 		if len(pm.TransitiveDeps) > 0 {
 			allCovered := true
 			seen := 0
@@ -553,11 +556,9 @@ func classifyBaselinePrivateDeps(pm *PlannedModule, canonLocalDeps []string) (al
 				return true, importAllDeps, false
 			}
 		}
+		return false, importAllDeps, true
 	}
-	if pm.Header.IsModule && len(pm.Header.Imports) > 0 {
-		return false, importAllDeps, false
-	}
-	if len(importAllDeps) == privCount {
+	if privCount == 0 || len(importAllDeps) == privCount {
 		return false, importAllDeps, false
 	}
 	return false, importAllDeps, true
@@ -980,6 +981,37 @@ func (b *BaselineStore) Update(
 		}
 	}
 
+	completePlan := make(map[string]bool, totalPlanned)
+	for _, mod := range orderedMods {
+		info := infos[mod]
+		ok := !(len(info.localDeps) == 0 && len(info.pm.TransitiveDeps) > 0)
+		if ok {
+			for _, d := range info.localDeps {
+				if !completePlan[d] {
+					ok = false
+					break
+				}
+			}
+		}
+		if ok && !info.pm.derivedPrivateExact {
+			for _, td := range info.pm.TransitiveDeps {
+				if !completePlan[td] {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				for d, isPriv := range info.pm.PrivateExportDeps {
+					if isPriv && !completePlan[d] {
+						ok = false
+						break
+					}
+				}
+			}
+		}
+		completePlan[mod] = ok
+	}
+
 	type baselineNodeState struct {
 		selfMatch      bool
 		pubMatch       bool
@@ -1064,7 +1096,7 @@ func (b *BaselineStore) Update(
 	}
 
 	canCompactLegacy := func(info plannedBaselineInfo) bool {
-		if info.irregularPriv {
+		if info.irregularPriv || !completePlan[info.pm.Module] {
 			return false
 		}
 		checkDep := func(d string) bool {
@@ -1118,7 +1150,7 @@ func (b *BaselineStore) Update(
 			if nodeStates != nil &&
 				!prev.hasOverrides() &&
 				!info.irregularPriv &&
-				!(len(info.localDeps) == 0 && len(info.pm.TransitiveDeps) > 0) &&
+				completePlan[mod] &&
 				prev.CheckedGen > 0 &&
 				prev.GitHead == head &&
 				prev.CleanGitHead == cleanHead &&
@@ -1139,14 +1171,11 @@ func (b *BaselineStore) Update(
 				} else {
 					for _, d := range info.localDeps {
 						ds := nodeStates[d]
-						if !ds.pubMatch || (!info.pm.Header.IsModule && !ds.privMatch) {
+						if !ds.pubMatch {
 							depsMatch = false
 							break
 						}
 						reqGen = max(reqGen, ds.pubChg)
-						if !info.pm.Header.IsModule {
-							reqGen = max(reqGen, ds.privChg)
-						}
 					}
 					if depsMatch {
 						for _, d := range info.importAllDeps {
@@ -1252,11 +1281,14 @@ func (b *BaselineStore) Update(
 			}
 		}
 		for mod := range toUpdate {
+			if !completePlan[mod] {
+				continue
+			}
 			info := infos[mod]
 			for _, d := range info.localDeps {
 				addNeeded(d)
 			}
-			if info.irregularPriv || (len(info.localDeps) == 0 && len(info.pm.TransitiveDeps) > 0) {
+			if info.irregularPriv {
 				for _, d := range info.pm.TransitiveDeps {
 					addNeeded(d)
 				}
@@ -1280,6 +1312,10 @@ func (b *BaselineStore) Update(
 		for dep := range neededDeps {
 			resD, hasResD := resolved[dep]
 			if !hasResD {
+				if prev, exists := nextFile.Modules[dep]; exists &&
+					(prev.OleanExportHash != "" || prev.PrivateExportHash != "" || prev.AxiomDigest != "" || prev.SourceHash != "") {
+					divergentVerifiedDepGraph[dep] = true
+				}
 				continue
 			}
 			dInfo, hasPlan := infos[dep]
@@ -1386,12 +1422,13 @@ func (b *BaselineStore) Update(
 				nextRec.DepsHistory = []baselineDepsSpan{{UntilGen: newGen}}
 			}
 
-			if info.irregularPriv || hasDivergentGraph || len(divergentVerifiedDeps) > 0 {
-				if hasDivergentGraph {
+			useExplicit := !completePlan[mod] || hasDivergentGraph
+			if info.irregularPriv || useExplicit || len(divergentVerifiedDeps) > 0 {
+				if useExplicit {
 					nextRec.CheckedGen = 0
 				}
 				needExpOverride := func(d string) bool {
-					return info.irregularPriv || hasDivergentGraph || divergentVerifiedDeps[d]
+					return info.irregularPriv || useExplicit || divergentVerifiedDeps[d]
 				}
 				for _, d := range info.localDeps {
 					if !needExpOverride(d) {
@@ -1429,9 +1466,9 @@ func (b *BaselineStore) Update(
 						}
 					}
 				}
-				if info.inspectsAxioms && (hasDivergentGraph || len(divergentVerifiedDeps) > 0) {
+				if info.inspectsAxioms && (useExplicit || len(divergentVerifiedDeps) > 0) {
 					for _, td := range pm.TransitiveDeps {
-						if !hasDivergentGraph && !divergentVerifiedDeps[td] {
+						if !useExplicit && !divergentVerifiedDeps[td] {
 							continue
 						}
 						if dr, ok := resolved[td]; ok && dr.AxiomDigest != "" {
@@ -1442,9 +1479,9 @@ func (b *BaselineStore) Update(
 						}
 					}
 				}
-				if info.printsProofs && (hasDivergentGraph || len(divergentVerifiedDeps) > 0) {
+				if info.printsProofs && (useExplicit || len(divergentVerifiedDeps) > 0) {
 					for _, td := range pm.TransitiveDeps {
-						if !hasDivergentGraph && !divergentVerifiedDeps[td] {
+						if !useExplicit && !divergentVerifiedDeps[td] {
 							continue
 						}
 						if dr, ok := resolved[td]; ok && dr.SourceHash != "" {

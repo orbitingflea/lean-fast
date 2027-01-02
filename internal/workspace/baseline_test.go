@@ -1667,6 +1667,30 @@ func TestBaselineStorePartialPlanPreservesTransitiveObservations(t *testing.T) {
 	if rawFull.Modules["Demo.C"].CheckedGen == 0 || rawFull.Modules["Demo.C"].hasOverrides() {
 		t.Fatalf("expected full plan to re-compact Demo.C, got %+v", rawFull.Modules["Demo.C"])
 	}
+
+	wtDir3 := t.TempDir()
+	layout3 := &ProjectLayout{OverlayRoot: OverlayDir(wtDir3)}
+	modPartialPlan := &CheckPlan{
+		Layout: layout3,
+		Levels: [][]PlannedModule{
+			{
+				{
+					Module:            "Demo.C",
+					AbsFile:           "/ws/Demo/C.lean",
+					HasAnalysis:       true,
+					Header:            ParsedHeader{IsModule: true, Imports: []leanlex.ImportSpec{{Module: "Demo.B", ImportAll: true}}},
+					LocalDeps:         []string{"Demo.B"},
+					TransitiveDeps:    []string{"Demo.A", "Demo.B"},
+					PrivateExportDeps: map[string]bool{"Demo.A": true, "Demo.B": true},
+				},
+			},
+		},
+	}
+	NewBaselineStore().Update(layout3, modPartialPlan, map[string]bool{"Demo.C": true}, res1)
+	snap3 := NewBaselineStore().Load(layout3)
+	if h, isPriv, ok := snap3.ObservedExportHash("Demo.C", "Demo.A"); !ok || !isPriv || h != "priv-a1" {
+		t.Fatalf("module partial ObservedExportHash(Demo.C, Demo.A) = (%q, %v, %v), want (priv-a1, true, true)", h, isPriv, ok)
+	}
 }
 
 func TestBaselineStoreGCHashHistoryIsFieldSensitive(t *testing.T) {
@@ -1779,6 +1803,70 @@ func TestBaselineStoreGCHashHistoryIsFieldSensitive(t *testing.T) {
 		if got, isPriv, ok := snap.ObservedExportHash("Demo.C0001", "Demo.C0000"); !ok || isPriv || got != resolved["Demo.C0000"].OleanExportHash {
 			t.Fatalf("ObservedExportHash(Demo.C0001, Demo.C0000) = (%q, %v, %v), want (%q, false, true)",
 				got, isPriv, ok, resolved["Demo.C0000"].OleanExportHash)
+		}
+	})
+
+	t.Run("sentinel_empty_private_not_merged_with_nonempty_public", func(t *testing.T) {
+		f := &baselineFile{
+			Version: baselineSchemaVersion,
+			Gen:     3,
+			Modules: map[string]baselineRecord{
+				"A": {
+					OleanExportHash:   "pub-3",
+					PrivateExportHash: "priv-3",
+					CheckedGen:        3,
+					HashHistory: []baselineHashSpan{
+						{UntilGen: 2},
+						{UntilGen: 3, OleanExportHash: "pub-2", PrivateExportHash: "priv-2"},
+					},
+				},
+				"PrivConsumer": {
+					OleanExportHash: "pc-1",
+					CheckedGen:      1,
+					AllDepsPrivate:  true,
+					LocalDeps:       []string{"A"},
+				},
+				"PubConsumer": {
+					OleanExportHash: "pubc-2",
+					CheckedGen:      2,
+					LocalDeps:       []string{"A"},
+				},
+			},
+		}
+		gcBaselineFile(f)
+		snap := newBaselineSnapshot(f)
+		if h, _, ok := snap.ObservedExportHash("PrivConsumer", "A"); ok || h != "" {
+			t.Fatalf("PrivConsumer at sentinel gen 1 observed (%q, %v), want empty", h, ok)
+		}
+		if h, isPriv, ok := snap.ObservedExportHash("PubConsumer", "A"); !ok || isPriv || h != "pub-2" {
+			t.Fatalf("PubConsumer at gen 2 observed (%q, %v, %v), want (pub-2, false, true)", h, isPriv, ok)
+		}
+	})
+
+	t.Run("plain_module_chain_drops_unobserved_deps_history", func(t *testing.T) {
+		f := &baselineFile{
+			Version: baselineSchemaVersion,
+			Gen:     3,
+			Modules: map[string]baselineRecord{
+				"A": {OleanExportHash: "a1", CheckedGen: 1},
+				"B": {
+					OleanExportHash: "b1",
+					CheckedGen:      2,
+					LocalDeps:       []string{"A"},
+					DepsHistory: []baselineDepsSpan{
+						{UntilGen: 2, LocalDeps: nil},
+					},
+				},
+				"C": {
+					OleanExportHash: "c1",
+					CheckedGen:      1,
+					LocalDeps:       []string{"B"},
+				},
+			},
+		}
+		gcBaselineFile(f)
+		if len(f.Modules["B"].DepsHistory) != 0 {
+			t.Fatalf("expected plain module chain to drop unobserved DepsHistory on B, got %+v", f.Modules["B"].DepsHistory)
 		}
 	})
 }
@@ -1919,7 +2007,10 @@ func TestBaselineStorePrunesStaleCommitAndKeepsLoadedDonorSnapshot(t *testing.T)
 		"B": {OleanExportHash: "b-c1", SourceHash: "src-b-c1"},
 	})
 	rawAtC1, ok := store.readFile(filepath.Join(string(repoLayout.OverlayRoot), "last_hashes.json"))
-	if !ok || rawAtC1.verifiedCount() != 1 || rawAtC1.Modules["B"].GitHead != c1 || !rawAtC1.Modules["A"].DepOnly {
+	if !ok || rawAtC1.verifiedCount() != 1 || rawAtC1.Modules["B"].GitHead != c1 {
+		t.Fatalf("expected Update at c1 to prune verified c0 entry A, got %+v", rawAtC1)
+	}
+	if recA, hasA := rawAtC1.Modules["A"]; hasA && !recA.DepOnly {
 		t.Fatalf("expected Update at c1 to prune verified c0 entry A, got %+v", rawAtC1)
 	}
 
