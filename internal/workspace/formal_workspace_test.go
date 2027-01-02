@@ -228,9 +228,10 @@ func TestFormalWorkspaceBaseline(t *testing.T) {
 			}
 		}
 		gotLocal := map[string]string{}
-		for name, b := range store.Load(layout) {
+		store.Load(layout).ForEach(func(name string, b ModuleBaseline) bool {
 			gotLocal[name] = b.OleanExportHash
-		}
+			return true
+		})
 		if !maps.Equal(gotLocal, wantLocal) {
 			t.Fatalf("I10 checks=%v: local Load %v want %v", phases, gotLocal, wantLocal)
 		}
@@ -240,9 +241,10 @@ func TestFormalWorkspaceBaseline(t *testing.T) {
 			want["A"], want["C"] = "donor-A", "donor-C"
 		}
 		got := map[string]string{}
-		for name, b := range store.Load(child) {
+		store.Load(child).ForEach(func(name string, b ModuleBaseline) bool {
 			got[name] = b.OleanExportHash
-		}
+			return true
+		})
 		if !maps.Equal(got, want) {
 			t.Fatalf("I10 checks=%v: inherited %v want %v", phases, got, want)
 		}
@@ -256,8 +258,8 @@ func TestFormalWorkspaceBaseline(t *testing.T) {
 	runGit(t, wt, "checkout", "--force", curHead)
 	update(pruneLayout, "B", "cur-B")
 	runGit(t, wt, "checkout", "--force", oldHead)
-	if gotOld := store.Load(pruneLayout); len(gotOld) != 0 {
-		t.Fatalf("I10 prune after branch switch back = %v, want empty", gotOld)
+	if gotOld := store.Load(pruneLayout); gotOld.Len() != 0 {
+		t.Fatalf("I10 prune after branch switch back = %d entries, want empty", gotOld.Len())
 	}
 	runGit(t, wt, "checkout", "--force", curHead)
 
@@ -269,8 +271,8 @@ func TestFormalWorkspaceBaseline(t *testing.T) {
 		OverlayRoot:     OverlayDir(t.TempDir()),
 		DonorOverlayLib: OverlayLibDir(filepath.Join(string(layouts[0].OverlayRoot), "lib", "lean")),
 	}
-	if loaded := matStore.Load(matChild); len(loaded) != 3 {
-		t.Fatalf("I10 matChild initial Load = %v, want 3 entries", loaded)
+	if loaded := matStore.Load(matChild); loaded.Len() != 3 {
+		t.Fatalf("I10 matChild initial Load = %d entries, want 3", loaded.Len())
 	}
 	if err := fsutil.WriteJSONAtomic(filepath.Join(string(layouts[0].OverlayRoot), "last_hashes.json"), map[string]ModuleBaseline{
 		"A": {OleanExportHash: "donor-A", GitHead: curHead},
@@ -280,15 +282,16 @@ func TestFormalWorkspaceBaseline(t *testing.T) {
 	planB := &CheckPlan{Levels: [][]PlannedModule{{{Module: "B", HasAnalysis: true}}}}
 	matStore.Update(matChild, planB, map[string]bool{"B": true}, map[string]ResolvedModuleArtifact{"B": {OleanExportHash: "local"}})
 	gotMat := map[string]string{}
-	for name, b := range NewBaselineStore().Load(matChild) {
+	NewBaselineStore().Load(matChild).ForEach(func(name string, b ModuleBaseline) bool {
 		gotMat[name] = b.OleanExportHash
-	}
+		return true
+	})
 	if !maps.Equal(gotMat, map[string]string{"A": "donor-A", "B": "local", "C": "donor-C"}) {
 		t.Fatalf("I10 materialized child after donor invalidation = %v, want A/B/C", gotMat)
 	}
 	runGit(t, wt, "commit", "--allow-empty", "-m", "next")
-	if gotNext := NewBaselineStore().Load(matChild); len(gotNext) != 0 {
-		t.Fatalf("I10 child after commit advance = %v, want empty", gotNext)
+	if gotNext := NewBaselineStore().Load(matChild); gotNext.Len() != 0 {
+		t.Fatalf("I10 child after commit advance = %d entries, want empty", gotNext.Len())
 	}
 }
 
@@ -309,7 +312,78 @@ func TestFormalWorkspaceRipple(t *testing.T) {
 					}
 				}
 			}
+			checkFormalRippleCompactV2(t, headers)
 		}
+	}
+}
+
+func checkFormalRippleCompactV2(t *testing.T, headers map[string]ParsedHeader) {
+	t.Helper()
+	wtDir := t.TempDir()
+	layout := &ProjectLayout{OverlayRoot: OverlayDir(wtDir)}
+	store := NewBaselineStore()
+	inspects := map[string]bool{"B": true, "C": true}
+	prints := map[string]bool{"B": true, "C": true}
+	rev := buildTestRevDepsFromHeaders(headers, inspects)
+	rev.PrintsProofs = prints
+
+	nodes := make(map[string]*PlannedModule, 3)
+	for _, name := range []string{"A", "B", "C"} {
+		var local []string
+		for _, imp := range headers[name].Imports {
+			local = append(local, imp.Module)
+		}
+		nodes[name] = &PlannedModule{
+			Module:         name,
+			AbsFile:        "/ws/" + name + ".lean",
+			HasAnalysis:    true,
+			Header:         headers[name],
+			LocalDeps:      local,
+			InspectsAxioms: inspects[name],
+			PrintsProofs:   prints[name],
+			IsTarget:       true,
+		}
+	}
+	lvls, err := levelModuleGraph(nodes)
+	if err != nil {
+		t.Fatalf("I11 compact v2 levelModuleGraph: %v", err)
+	}
+	planAll := &CheckPlan{Layout: layout, Levels: make([][]PlannedModule, len(lvls))}
+	for i, names := range lvls {
+		for _, m := range names {
+			planAll.Levels[i] = append(planAll.Levels[i], *nodes[m])
+		}
+	}
+	planA := &CheckPlan{Layout: layout, Levels: [][]PlannedModule{{*nodes["A"]}}}
+
+	v1 := map[string]ResolvedModuleArtifact{
+		"A": {Module: "A", OleanExportHash: "pub1", PrivateExportHash: "priv1", AxiomDigest: "ax1", SourceHash: "src1"},
+		"B": {Module: "B", OleanExportHash: "pubB", PrivateExportHash: "privB", AxiomDigest: "axB", SourceHash: "srcB"},
+		"C": {Module: "C", OleanExportHash: "pubC", PrivateExportHash: "privC", AxiomDigest: "axC", SourceHash: "srcC"},
+	}
+	store.Update(layout, planAll, map[string]bool{"A": true, "B": true, "C": true}, v1)
+
+	// Stale consumer detection through v2 HashHistory: update only A to v2, then check A at v2.
+	v2 := maps.Clone(v1)
+	v2["A"] = ResolvedModuleArtifact{Module: "A", OleanExportHash: "pub2", PrivateExportHash: "priv2", AxiomDigest: "ax2", SourceHash: "src2"}
+	store.Update(layout, planA, map[string]bool{"A": true}, v2)
+	snap := NewBaselineStore().Load(layout)
+
+	var want []string
+	for _, name := range []string{"B", "C"} {
+		reachable, _ := formalPaths(headers, name)
+		if reachable["A"] {
+			want = append(want, name)
+		}
+	}
+	_, got, err := NextRippleTargets(planA, snap, map[string]ResolvedModuleArtifact{"A": v2["A"]}, &rev, nil, nil)
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("I11 compact v2 stale headers=%+v: promoted %v want %v (err=%v)", headers, got, want, err)
+	}
+	// Reverting A back to v1 must skip current B and C.
+	_, gotRev, err := NextRippleTargets(planA, snap, map[string]ResolvedModuleArtifact{"A": v1["A"]}, &rev, nil, nil)
+	if err != nil || len(gotRev) != 0 {
+		t.Fatalf("I11 compact v2 revert headers=%+v: promoted %v want empty (err=%v)", headers, gotRev, err)
 	}
 }
 
@@ -385,7 +459,7 @@ func checkFormalRipple(t *testing.T, rev *WorkspaceReverseDeps, already map[stri
 				want = append(want, name)
 			}
 		}
-		files, got, err := NextRippleTargets(plan, prev, wave, &rev, already, nil)
+		files, got, err := NextRippleTargets(plan, BaselineSnapshotFromMap(prev), wave, &rev, already, nil)
 		if err != nil || !slices.Equal(got, want) || len(files) != len(want) {
 			t.Fatalf("I11 headers=%+v inspectors=%v printers=%v change=%s already=%v: promoted %v files=%v want %v, err=%v", rev.Headers, rev.InspectsAxioms, rev.PrintsProofs, change, already, got, files, want, err)
 		}

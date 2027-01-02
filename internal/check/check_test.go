@@ -2112,24 +2112,19 @@ func TestLaterWaveDependencyChangePreservesEarlierWaveBaseline(t *testing.T) {
 	if err != nil || len(matches) != 1 {
 		t.Fatalf("expected 1 last_hashes.json, got %v err=%v", matches, err)
 	}
-	raw, err := os.ReadFile(matches[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	var saved map[string]workspace.ModuleBaseline
-	if err := json.Unmarshal(raw, &saved); err != nil {
-		t.Fatalf("unmarshal last_hashes.json: %v", err)
-	}
+	saved := workspace.NewBaselineStore().Load(&workspace.ProjectLayout{
+		OverlayRoot: workspace.OverlayDir(filepath.Dir(matches[0])),
+	})
 	wantV1 := hashFor("Demo.A", v1Src)
 	wantV2 := hashFor("Demo.A", v2Src)
-	if got := saved["Demo.A"].OleanExportHash; got != wantV2 {
-		t.Fatalf("Demo.A baseline hash = %q, want v2 %q", got, wantV2)
+	if mbA, ok := saved.Get("Demo.A"); !ok || mbA.OleanExportHash != wantV2 {
+		t.Fatalf("Demo.A baseline hash = %q (ok=%v), want v2 %q", mbA.OleanExportHash, ok, wantV2)
 	}
-	if got := saved["Demo.C"].UpstreamExportHashes["Demo.A"]; got != wantV2 {
-		t.Fatalf("Demo.C baseline upstream Demo.A = %q, want v2 %q", got, wantV2)
+	if got, _, ok := saved.ObservedExportHash("Demo.C", "Demo.A"); !ok || got != wantV2 {
+		t.Fatalf("Demo.C baseline upstream Demo.A = %q (ok=%v), want v2 %q", got, ok, wantV2)
 	}
-	if got := saved["Demo.B"].UpstreamExportHashes["Demo.A"]; got != wantV1 {
-		t.Fatalf("Demo.B baseline upstream Demo.A = %q, want v1 %q (not overwritten by wave 1)", got, wantV1)
+	if got, _, ok := saved.ObservedExportHash("Demo.B", "Demo.A"); !ok || got != wantV1 {
+		t.Fatalf("Demo.B baseline upstream Demo.A = %q (ok=%v), want v1 %q (not overwritten by wave 1)", got, ok, wantV1)
 	}
 
 	breakBBin := makeFakeWorker(t, fakeWorkerSpec{
@@ -4333,9 +4328,9 @@ func TestRippleAdvanceContextCancelAndTimeout(t *testing.T) {
 	if more, f := rip1.advance(cancelCtx, nil, plan, nil, wave, nil); more || f == nil || f.Kind != abstract.ErrCanceled {
 		t.Fatalf("expected ErrCanceled on canceled context with ripple needed, got more=%v f=%+v", more, f)
 	}
-	matchingPre := map[string]workspace.ModuleBaseline{
+	matchingPre := workspace.BaselineSnapshotFromMap(map[string]workspace.ModuleBaseline{
 		"Demo.Dep": {OleanExportHash: "pub-new", PrivateExportHash: "pub-new", AxiomDigest: "ax1"},
-	}
+	})
 	rip1Noop := rippleState{promoted: map[string]bool{"Demo.Dep": true}}
 	if more, f := rip1Noop.advance(cancelCtx, nil, plan, matchingPre, wave, nil); more || f == nil || f.Kind != abstract.ErrCanceled {
 		t.Fatalf("expected ErrCanceled on canceled context when no ripple needed, got more=%v f=%+v", more, f)

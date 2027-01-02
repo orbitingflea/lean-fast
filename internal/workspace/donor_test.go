@@ -1222,8 +1222,8 @@ func TestDonorBaselineInheritedWithoutLibLean(t *testing.T) {
 
 	childLayout := &ProjectLayout{ProjectRoot: wt, OverlayRoot: childOv, DonorOverlayLib: ol}
 	inherited := store.Load(childLayout)
-	if inherited["Base"].OleanExportHash != "v1" {
-		t.Fatalf("expected inherited Base baseline hash v1, got %+v", inherited)
+	if baseMB, ok := inherited.Get("Base"); !ok || baseMB.OleanExportHash != "v1" {
+		t.Fatalf("expected inherited Base baseline hash v1, got %+v (ok=%v)", baseMB, ok)
 	}
 
 	rev := buildTestRevDepsFromHeaders(map[string]ParsedHeader{
@@ -1241,16 +1241,16 @@ func TestDonorBaselineInheritedWithoutLibLean(t *testing.T) {
 	mustWriteFile(t, filepath.Join(donor, "Base.lean"), "module\npublic def baseVal : String := \"v2\"\n")
 	waveV2 := map[string]ResolvedModuleArtifact{"Base": {OleanExportHash: "v2"}}
 	store.Update(donorLayout, plan, map[string]bool{"Base": true}, waveV2)
-	if got := store.Load(childLayout); len(got) != 0 {
-		t.Fatalf("expected dirty donor baseline not to be inherited, got %+v", got)
+	if got := store.Load(childLayout); got.Len() != 0 {
+		t.Fatalf("expected dirty donor baseline not to be inherited, got len=%d", got.Len())
 	}
 
 	runGit(t, donor, "add", ".")
 	runGit(t, donor, "commit", "-m", "c2")
 	store.Update(donorLayout, plan, map[string]bool{"Base": true}, waveV2)
 	diverged := store.Load(childLayout)
-	if len(diverged) != 0 {
-		t.Fatalf("expected diverged donor commit baseline not to be inherited, got %+v", diverged)
+	if diverged.Len() != 0 {
+		t.Fatalf("expected diverged donor commit baseline not to be inherited, got len=%d", diverged.Len())
 	}
 	_, promotedDiverged, err := NextRippleTargets(plan, diverged, waveV2, &rev, nil, nil)
 	if err != nil {
@@ -1278,8 +1278,8 @@ func TestDonorBaselineInheritedWithoutLibLean(t *testing.T) {
 	runGit(t, donor, "checkout", "-")
 	store.Update(donorLayout, plan, map[string]bool{"Base": true}, waveV2)
 	mixedLayout := &ProjectLayout{ProjectRoot: wtC2, OverlayRoot: wtC2Ov, DonorOverlayLib: ol}
-	if got := store.Load(mixedLayout); len(got) != 0 {
-		t.Fatalf("expected mixed-HEAD donor baseline not to be partially inherited, got %+v", got)
+	if got := store.Load(mixedLayout); got.Len() != 0 {
+		t.Fatalf("expected mixed-HEAD donor baseline not to be partially inherited, got len=%d", got.Len())
 	}
 	_, promotedMixed, err := NextRippleTargets(plan, store.Load(mixedLayout), waveV2, &rev, nil, nil)
 	if err != nil {

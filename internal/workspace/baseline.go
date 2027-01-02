@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -44,14 +43,6 @@ func (b ModuleBaseline) effectiveGitHead() string {
 		return b.GitHead
 	}
 	return b.CleanGitHead
-}
-
-func cloneModuleBaseline(mb ModuleBaseline) ModuleBaseline {
-	mb.PrivateExportDeps = maps.Clone(mb.PrivateExportDeps)
-	mb.UpstreamExportHashes = maps.Clone(mb.UpstreamExportHashes)
-	mb.UpstreamAxiomDigests = maps.Clone(mb.UpstreamAxiomDigests)
-	mb.UpstreamSourceHashes = maps.Clone(mb.UpstreamSourceHashes)
-	return mb
 }
 
 func hasGitMarker(dir string) bool {
@@ -293,7 +284,7 @@ func (b ModuleBaseline) effectivePrivateExportHash() string {
 
 type cachedBaselineFile struct {
 	stamp fsutil.StrictFileStamp
-	data  map[string]ModuleBaseline
+	data  *baselineFile
 }
 
 // BaselineStore persists per-worktree `last_hashes.json` baselines. A single
@@ -305,7 +296,7 @@ type BaselineStore struct {
 	files           map[string]cachedBaselineFile
 	loadedDonorRoot string
 	loadedDonorHead string
-	loadedDonor     map[string]ModuleBaseline
+	loadedDonor     *baselineFile
 }
 
 var (
@@ -336,14 +327,14 @@ func NewBaselineStoreWithContext(ctx context.Context) *BaselineStore {
 	return &BaselineStore{ctx: ctx}
 }
 
-func (b *BaselineStore) putCache(p string, stamp fsutil.StrictFileStamp, data map[string]ModuleBaseline) {
+func (b *BaselineStore) putCache(p string, stamp fsutil.StrictFileStamp, data *baselineFile) {
 	if b.files == nil {
 		b.files = make(map[string]cachedBaselineFile, 2)
 	}
 	b.files[p] = cachedBaselineFile{stamp: stamp, data: data}
 }
 
-func (b *BaselineStore) readPath(p string) (map[string]ModuleBaseline, bool) {
+func (b *BaselineStore) readFile(p string) (*baselineFile, bool) {
 	st, err := os.Stat(p)
 	if err != nil || !st.Mode().IsRegular() {
 		delete(b.files, p)
@@ -363,50 +354,56 @@ func (b *BaselineStore) readPath(p string) (map[string]ModuleBaseline, bool) {
 	raw, readErr := io.ReadAll(f)
 	fdSt, fdErr := f.Stat()
 	_ = f.Close()
-	var m map[string]ModuleBaseline
-	if readErr != nil || json.Unmarshal(raw, &m) != nil || m == nil {
+	if readErr != nil {
+		return nil, false
+	}
+	parsed, ok := decodeBaselineFile(raw)
+	if !ok {
 		return nil, false
 	}
 	if hasStamp && fdErr == nil {
 		fdStamp, fdOK := fsutil.StrictStampFromStat(fdSt)
 		if postSt, sErr := os.Stat(p); fdOK && fdStamp == stamp && sErr == nil {
 			if postStamp, postOK := fsutil.StrictStampFromStat(postSt); postOK && postStamp == stamp {
-				b.putCache(p, stamp, m)
+				b.putCache(p, stamp, parsed)
 			}
 		}
 	}
-	return m, true
+	return parsed, true
 }
 
-func (b *BaselineStore) donorBaseline(root, head string) map[string]ModuleBaseline {
+func (b *BaselineStore) donorBaselineFile(root, head string) *baselineFile {
 	if head == "" {
 		return nil
 	}
-	data, _ := b.readPath(filepath.Join(root, "last_hashes.json"))
-	for _, mb := range data {
-		if mb.CleanGitHead != head {
+	data, ok := b.readFile(filepath.Join(root, "last_hashes.json"))
+	if !ok || data.verifiedCount() == 0 {
+		return nil
+	}
+	for _, rec := range data.Modules {
+		if rec.CleanGitHead != head {
 			return nil
 		}
 	}
 	return data
 }
 
-func localBaselineMatchesHead(mb ModuleBaseline, projectRoot, head string) bool {
+func localRecordMatchesHead(rec baselineRecord, projectRoot, head string) bool {
 	if head != "" {
-		return mb.effectiveGitHead() == head
+		return rec.effectiveGitHead() == head
 	}
-	return projectRoot == "" || mb.effectiveGitHead() == ""
+	return projectRoot == "" || rec.effectiveGitHead() == ""
 }
 
 // Load merges the donor worktree baseline (if compatible) with the current worktree's baseline.
 // In git repositories, local worktree records are scoped to the current HEAD commit so entries
 // written on another commit cannot suppress ripples after switching branches or commits.
-func (b *BaselineStore) Load(layout *ProjectLayout) map[string]ModuleBaseline {
+func (b *BaselineStore) Load(layout *ProjectLayout) *BaselineSnapshot {
 	if layout == nil {
-		return make(map[string]ModuleBaseline)
+		return &BaselineSnapshot{}
 	}
 	if b.ctx != nil && b.ctx.Err() != nil {
-		return make(map[string]ModuleBaseline)
+		return &BaselineSnapshot{}
 	}
 	wtRootDir := string(layout.OverlayRoot)
 	var donorRoot string
@@ -415,21 +412,21 @@ func (b *BaselineStore) Load(layout *ProjectLayout) map[string]ModuleBaseline {
 			donorRoot = root
 		}
 	}
-	var wt map[string]ModuleBaseline
+	var wt *baselineFile
 	if wtRootDir != "" {
-		wt, _ = b.readPath(filepath.Join(wtRootDir, "last_hashes.json"))
+		wt, _ = b.readFile(filepath.Join(wtRootDir, "last_hashes.json"))
 	}
 	head := ""
-	if layout.ProjectRoot != "" && (donorRoot != "" || len(wt) > 0) {
+	if layout.ProjectRoot != "" && (donorRoot != "" || (wt != nil && len(wt.Modules) > 0)) {
 		head = gitHeadCommit(b.ctx, layout.ProjectRoot)
 		if b.ctx != nil && b.ctx.Err() != nil {
-			return make(map[string]ModuleBaseline)
+			return &BaselineSnapshot{}
 		}
 	}
-	var donor map[string]ModuleBaseline
+	var donor *baselineFile
 	if donorRoot != "" {
-		donor = b.donorBaseline(donorRoot, head)
-		if len(donor) > 0 {
+		donor = b.donorBaselineFile(donorRoot, head)
+		if donor != nil {
 			b.loadedDonorRoot = donorRoot
 			b.loadedDonorHead = head
 			b.loadedDonor = donor
@@ -439,15 +436,8 @@ func (b *BaselineStore) Load(layout *ProjectLayout) map[string]ModuleBaseline {
 			b.loadedDonor = nil
 		}
 	}
-	out := make(map[string]ModuleBaseline, max(len(donor), len(wt)))
-	maps.Copy(out, donor)
-	for mod, mb := range wt {
-		if !localBaselineMatchesHead(mb, layout.ProjectRoot, head) {
-			continue
-		}
-		out[mod] = mb
-	}
-	return out
+	merged := mergeBaselineFiles(donor, wt, layout.ProjectRoot, head, false, "")
+	return newBaselineSnapshot(merged)
 }
 
 func effectiveSourceHash(pm *PlannedModule, res ResolvedModuleArtifact) string {
@@ -460,89 +450,404 @@ func effectiveSourceHash(pm *PlannedModule, res ResolvedModuleArtifact) string {
 	return ""
 }
 
-func moduleBaselineEqual(a, b ModuleBaseline) bool {
-	return a.OleanExportHash == b.OleanExportHash &&
-		a.PrivateExportHash == b.PrivateExportHash &&
-		a.AxiomDigest == b.AxiomDigest &&
-		a.SourceHash == b.SourceHash &&
-		a.GitHead == b.GitHead &&
-		a.CleanGitHead == b.CleanGitHead &&
-		maps.Equal(a.PrivateExportDeps, b.PrivateExportDeps) &&
-		maps.Equal(a.UpstreamExportHashes, b.UpstreamExportHashes) &&
-		maps.Equal(a.UpstreamAxiomDigests, b.UpstreamAxiomDigests) &&
-		maps.Equal(a.UpstreamSourceHashes, b.UpstreamSourceHashes)
+func canonicalUniqueStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	strict := true
+	for i := 1; i < len(in); i++ {
+		if in[i] <= in[i-1] {
+			strict = false
+			break
+		}
+	}
+	if strict {
+		return slices.Clone(in)
+	}
+	out := slices.Clone(in)
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
-func baselineMatches(prev ModuleBaseline, pm *PlannedModule, res ResolvedModuleArtifact, resolved map[string]ResolvedModuleArtifact, inspectsAxioms, printsProofs bool, gitHead, cleanHead string) bool {
-	if prev.OleanExportHash != res.OleanExportHash || prev.PrivateExportHash != res.effectivePrivateExportHash() || prev.AxiomDigest != res.AxiomDigest || prev.SourceHash != effectiveSourceHash(pm, res) || prev.GitHead != gitHead || prev.CleanGitHead != cleanHead {
-		return false
-	}
-	privCount, expCount := 0, 0
-	matchExp := func(d string) bool {
-		if dr, ok := resolved[d]; ok {
-			if h := EffectiveUpstreamExportHash(pm, d, dr); h != "" {
-				expCount++
-				return prev.UpstreamExportHashes[d] == h
+type plannedBaselineInfo struct {
+	pm             *PlannedModule
+	res            ResolvedModuleArtifact
+	hasRes         bool
+	inspectsAxioms bool
+	printsProofs   bool
+	localDeps      []string
+	allPriv        bool
+	importAllDeps  []string
+	irregularPriv  bool
+}
+
+func classifyBaselinePrivateDeps(pm *PlannedModule, canonLocalDeps []string) (allPriv bool, importAllDeps []string, irregularPriv bool) {
+	if len(pm.Header.Imports) > 0 && len(canonLocalDeps) > 0 {
+		var impAll []string
+		for _, imp := range pm.Header.Imports {
+			if imp.ImportAll && slices.Contains(canonLocalDeps, imp.Module) {
+				impAll = append(impAll, imp.Module)
 			}
 		}
-		return true
-	}
-	for d, isPriv := range pm.PrivateExportDeps {
-		if isPriv {
-			if !prev.PrivateExportDeps[d] || !matchExp(d) {
-				return false
+		importAllDeps = canonicalUniqueStrings(impAll)
+	} else if len(pm.PrivateExportDeps) > 0 && len(canonLocalDeps) > 0 && len(pm.Header.Imports) == 0 {
+		var impAll []string
+		for _, d := range canonLocalDeps {
+			if pm.PrivateExportDeps[d] {
+				impAll = append(impAll, d)
 			}
+		}
+		importAllDeps = impAll
+	}
+
+	privCount := 0
+	for _, v := range pm.PrivateExportDeps {
+		if v {
 			privCount++
 		}
 	}
-	if len(prev.PrivateExportDeps) != privCount {
+	if privCount == 0 {
+		return false, importAllDeps, false
+	}
+	if !pm.Header.IsModule {
+		if len(pm.TransitiveDeps) > 0 {
+			allCovered := true
+			seen := 0
+			var prev string
+			for i, td := range pm.TransitiveDeps {
+				if i > 0 && td == prev {
+					continue
+				}
+				prev = td
+				if !pm.PrivateExportDeps[td] {
+					allCovered = false
+					break
+				}
+				seen++
+			}
+			if allCovered && seen == privCount {
+				return true, importAllDeps, false
+			}
+		} else if len(canonLocalDeps) == privCount {
+			allLocal := true
+			for _, ld := range canonLocalDeps {
+				if !pm.PrivateExportDeps[ld] {
+					allLocal = false
+					break
+				}
+			}
+			if allLocal {
+				return true, importAllDeps, false
+			}
+		}
+	}
+	if pm.Header.IsModule && len(pm.Header.Imports) > 0 {
+		return false, importAllDeps, false
+	}
+	if len(importAllDeps) == privCount {
+		return false, importAllDeps, false
+	}
+	return false, importAllDeps, true
+}
+
+func snapshotMatchesModule(
+	snap *BaselineSnapshot,
+	prev baselineRecord,
+	info plannedBaselineInfo,
+	resolved map[string]ResolvedModuleArtifact,
+	gitHead, cleanHead string,
+) bool {
+	pm, res := info.pm, info.res
+	if prev.DepOnly ||
+		prev.OleanExportHash != res.OleanExportHash ||
+		prev.effectivePrivateExportHash() != res.effectivePrivateExportHash() ||
+		prev.AxiomDigest != res.AxiomDigest ||
+		prev.SourceHash != effectiveSourceHash(pm, res) ||
+		prev.GitHead != gitHead ||
+		prev.CleanGitHead != cleanHead {
 		return false
 	}
-	for i, d := range pm.LocalDeps {
-		if (i > 0 && d <= pm.LocalDeps[i-1]) || (!pm.PrivateExportDeps[d] && !matchExp(d)) {
+	expDeps := make(map[string]bool, len(info.localDeps)+len(pm.PrivateExportDeps))
+	for _, d := range info.localDeps {
+		expDeps[d] = pm.PrivateExportDeps[d]
+	}
+	for d, isPriv := range pm.PrivateExportDeps {
+		if isPriv {
+			expDeps[d] = true
+		}
+	}
+	var allReach map[string]struct{}
+	var privReach map[string]struct{}
+	var prevLocalSet map[string]struct{}
+	if prev.CheckedGen > 0 {
+		if prev.InspectsAxioms != info.inspectsAxioms ||
+			prev.PrintsProofs != info.printsProofs ||
+			prev.AllDepsPrivate != info.allPriv ||
+			!slices.Equal(prev.LocalDeps, info.localDeps) ||
+			!slices.Equal(prev.ImportAllDeps, info.importAllDeps) {
+			return false
+		}
+		if snap.file != nil {
+			allReach = make(map[string]struct{}, len(pm.TransitiveDeps)+4)
+			var queue []string
+			enqAll := func(deps []string) {
+				for _, d := range deps {
+					if _, seen := allReach[d]; !seen {
+						allReach[d] = struct{}{}
+						queue = append(queue, d)
+					}
+				}
+			}
+			enqAll(prev.LocalDeps)
+			for head := 0; head < len(queue); head++ {
+				if dRec, ok := snap.file.Modules[queue[head]]; ok {
+					ld, _, _ := depsAtGen(dRec, prev.CheckedGen)
+					enqAll(ld)
+				}
+			}
+			if !prev.AllDepsPrivate {
+				prevLocalSet = make(map[string]struct{}, len(prev.LocalDeps))
+				for _, d := range prev.LocalDeps {
+					prevLocalSet[d] = struct{}{}
+				}
+				if len(prev.ImportAllDeps) > 0 {
+					privReach = make(map[string]struct{}, len(prev.ImportAllDeps)*2)
+					pQueue := make([]string, 0, len(prev.ImportAllDeps))
+					enqPriv := func(deps []string) {
+						for _, d := range deps {
+							if _, seen := privReach[d]; !seen {
+								privReach[d] = struct{}{}
+								pQueue = append(pQueue, d)
+							}
+						}
+					}
+					enqPriv(prev.ImportAllDeps)
+					for head := 0; head < len(pQueue); head++ {
+						if dRec, ok := snap.file.Modules[pQueue[head]]; ok {
+							_, _, imp := depsAtGen(dRec, prev.CheckedGen)
+							enqPriv(imp)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	obsExp := func(d string) (string, bool, bool) {
+		if h := prev.UpstreamExportHashes[d]; h != "" {
+			return h, prev.PrivateExportDeps[d], true
+		}
+		if prev.CheckedGen == 0 || snap.file == nil {
+			return "", false, false
+		}
+		depRec, ok := snap.file.Modules[d]
+		if !ok {
+			return "", false, false
+		}
+		if prev.AllDepsPrivate {
+			if _, in := allReach[d]; in {
+				_, priv, _, _ := hashAtGen(depRec, prev.CheckedGen)
+				return priv, true, priv != ""
+			}
+			return "", false, false
+		}
+		if _, in := privReach[d]; in {
+			_, priv, _, _ := hashAtGen(depRec, prev.CheckedGen)
+			return priv, true, priv != ""
+		}
+		if _, in := prevLocalSet[d]; in {
+			pub, _, _, _ := hashAtGen(depRec, prev.CheckedGen)
+			return pub, false, pub != ""
+		}
+		return "", false, false
+	}
+	obsAx := func(d string) (string, bool) {
+		if h := prev.UpstreamAxiomDigests[d]; h != "" {
+			return h, true
+		}
+		if prev.CheckedGen == 0 || !prev.InspectsAxioms || snap.file == nil {
+			return "", false
+		}
+		if _, in := allReach[d]; in {
+			if depRec, ok := snap.file.Modules[d]; ok {
+				_, _, ax, _ := hashAtGen(depRec, prev.CheckedGen)
+				return ax, ax != ""
+			}
+		}
+		return "", false
+	}
+	obsSrc := func(d string) (string, bool) {
+		if h := prev.UpstreamSourceHashes[d]; h != "" {
+			return h, true
+		}
+		if prev.CheckedGen == 0 || !prev.PrintsProofs || snap.file == nil {
+			return "", false
+		}
+		if _, in := allReach[d]; in {
+			if depRec, ok := snap.file.Modules[d]; ok {
+				_, _, _, src := hashAtGen(depRec, prev.CheckedGen)
+				return src, src != ""
+			}
+		}
+		return "", false
+	}
+
+	if prev.CheckedGen > 0 {
+		transSet := make(map[string]struct{}, len(pm.TransitiveDeps))
+		for _, td := range pm.TransitiveDeps {
+			transSet[td] = struct{}{}
+		}
+		for d := range allReach {
+			if _, inExp := expDeps[d]; !inExp {
+				if _, _, hasExp := obsExp(d); hasExp {
+					return false
+				}
+			}
+			if _, inTrans := transSet[d]; !inTrans {
+				if prev.InspectsAxioms {
+					if _, hasAx := obsAx(d); hasAx {
+						return false
+					}
+				}
+				if prev.PrintsProofs {
+					if _, hasSrc := obsSrc(d); hasSrc {
+						return false
+					}
+				}
+			}
+		}
+		for d := range privReach {
+			if _, inExp := expDeps[d]; !inExp {
+				if _, _, hasExp := obsExp(d); hasExp {
+					return false
+				}
+			}
+		}
+		for d := range prev.UpstreamExportHashes {
+			if _, inExp := expDeps[d]; !inExp {
+				return false
+			}
+		}
+		for d := range prev.UpstreamAxiomDigests {
+			if _, inTrans := transSet[d]; !inTrans {
+				return false
+			}
+		}
+		for d := range prev.UpstreamSourceHashes {
+			if _, inTrans := transSet[d]; !inTrans {
+				return false
+			}
+		}
+	}
+
+	for d, wantPriv := range expDeps {
+		dr, ok := resolved[d]
+		wantHash := ""
+		if ok {
+			wantHash = EffectiveUpstreamExportHash(pm, d, dr)
+		}
+		gotHash, gotPriv, hasGot := obsExp(d)
+		if wantHash == "" {
+			if hasGot {
+				return false
+			}
+			continue
+		}
+		if !hasGot || gotHash != wantHash || gotPriv != wantPriv {
 			return false
 		}
 	}
-	if len(prev.UpstreamExportHashes) != expCount {
-		return false
+	if prev.CheckedGen == 0 {
+		privCount := 0
+		for _, v := range pm.PrivateExportDeps {
+			if v {
+				privCount++
+			}
+		}
+		if len(prev.PrivateExportDeps) != privCount {
+			return false
+		}
+		wantExpCount := 0
+		for d := range expDeps {
+			if dr, ok := resolved[d]; ok && EffectiveUpstreamExportHash(pm, d, dr) != "" {
+				wantExpCount++
+			}
+		}
+		if len(prev.UpstreamExportHashes) != wantExpCount {
+			return false
+		}
 	}
-	if !inspectsAxioms {
+
+	if !info.inspectsAxioms {
 		if len(prev.UpstreamAxiomDigests) != 0 {
 			return false
 		}
 	} else {
-		axCount := 0
-		for i, td := range pm.TransitiveDeps {
-			if i > 0 && td <= pm.TransitiveDeps[i-1] {
-				return false
+		wantAxCount := 0
+		seenAx := make(map[string]struct{}, len(pm.TransitiveDeps))
+		for _, td := range pm.TransitiveDeps {
+			if _, dup := seenAx[td]; dup {
+				continue
 			}
+			seenAx[td] = struct{}{}
 			if r, ok := resolved[td]; ok && r.AxiomDigest != "" {
-				if prev.UpstreamAxiomDigests[td] != r.AxiomDigest {
+				gotAx, okAx := obsAx(td)
+				if !okAx || gotAx != r.AxiomDigest {
 					return false
 				}
-				axCount++
+				wantAxCount++
 			}
 		}
-		if len(prev.UpstreamAxiomDigests) != axCount {
+		if prev.CheckedGen == 0 && len(prev.UpstreamAxiomDigests) != wantAxCount {
 			return false
 		}
 	}
-	if !printsProofs {
+
+	if !info.printsProofs {
 		return len(prev.UpstreamSourceHashes) == 0
 	}
-	srcCount := 0
-	for i, td := range pm.TransitiveDeps {
-		if i > 0 && td <= pm.TransitiveDeps[i-1] {
-			return false
+	wantSrcCount := 0
+	seenSrc := make(map[string]struct{}, len(pm.TransitiveDeps))
+	for _, td := range pm.TransitiveDeps {
+		if _, dup := seenSrc[td]; dup {
+			continue
 		}
+		seenSrc[td] = struct{}{}
 		if r, ok := resolved[td]; ok && r.SourceHash != "" {
-			if prev.UpstreamSourceHashes[td] != r.SourceHash {
+			gotSrc, okSrc := obsSrc(td)
+			if !okSrc || gotSrc != r.SourceHash {
 				return false
 			}
-			srcCount++
+			wantSrcCount++
 		}
 	}
-	return len(prev.UpstreamSourceHashes) == srcCount
+	if prev.CheckedGen == 0 && len(prev.UpstreamSourceHashes) != wantSrcCount {
+		return false
+	}
+	return true
+}
+
+func appendHistoryBeforeOverwrite(rec *baselineRecord, prev baselineRecord, nextHashes baselineRecord, newGen, minOtherGen uint64) {
+	if minOtherGen == 0 || minOtherGen >= newGen {
+		return
+	}
+	if !recordHashesEqual(prev, nextHashes) {
+		rec.HashHistory = appendHashSpan(rec.HashHistory, baselineHashSpan{
+			UntilGen:          newGen,
+			OleanExportHash:   prev.OleanExportHash,
+			PrivateExportHash: prev.PrivateExportHash,
+			AxiomDigest:       prev.AxiomDigest,
+			SourceHash:        prev.SourceHash,
+		})
+	}
+	if !recordDepsEqual(prev, nextHashes) {
+		rec.DepsHistory = appendDepsSpan(rec.DepsHistory, baselineDepsSpan{
+			UntilGen:       newGen,
+			LocalDeps:      slices.Clone(prev.LocalDeps),
+			AllDepsPrivate: prev.AllDepsPrivate,
+			ImportAllDeps:  slices.Clone(prev.ImportAllDeps),
+		})
+	}
 }
 
 // Update persists updated baseline hashes for every module in okMods checked during a wave.
@@ -559,19 +864,19 @@ func (b *BaselineStore) Update(
 	if wtRootDir == "" {
 		return
 	}
+	totalPlanned := 0
 	hasCandidate := false
 	for _, lvl := range plan.Levels {
-		for _, pm := range lvl {
-			if !okMods[pm.Module] {
-				continue
+		totalPlanned += len(lvl)
+		if !hasCandidate {
+			for _, pm := range lvl {
+				if okMods[pm.Module] {
+					if _, ok := resolved[pm.Module]; ok {
+						hasCandidate = true
+						break
+					}
+				}
 			}
-			if _, ok := resolved[pm.Module]; ok {
-				hasCandidate = true
-				break
-			}
-		}
-		if hasCandidate {
-			break
 		}
 	}
 	if !hasCandidate {
@@ -592,17 +897,27 @@ func (b *BaselineStore) Update(
 	}
 	defer unlock()
 
-	rawExisting, existed := b.readPath(p)
-	existing := make(map[string]ModuleBaseline, len(rawExisting)+len(okMods))
+	rawExisting, existed := b.readFile(p)
+	existing := &baselineFile{
+		Version: baselineSchemaVersion,
+		Modules: make(map[string]baselineRecord),
+	}
 	dirty := false
 	pruned := false
-	for mod, mb := range rawExisting {
-		if !localBaselineMatchesHead(mb, layout.ProjectRoot, head) {
-			dirty = true
-			pruned = true
-			continue
+	if existed && rawExisting != nil {
+		existing.Version = rawExisting.Version
+		existing.Gen = rawExisting.Gen
+		existing.Modules = make(map[string]baselineRecord, len(rawExisting.Modules))
+		for mod, rec := range rawExisting.Modules {
+			if !localRecordMatchesHead(rec, layout.ProjectRoot, head) {
+				dirty = true
+				if !rec.DepOnly {
+					pruned = true
+				}
+				continue
+			}
+			existing.Modules[mod] = rec
 		}
-		existing[mod] = mb
 	}
 	if pruned && !plan.All {
 		cleanHead = ""
@@ -610,161 +925,474 @@ func (b *BaselineStore) Update(
 	if dirty {
 		delete(b.files, p)
 	}
-	var updated map[string]bool
-	for _, lvl := range plan.Levels {
-		for _, pm := range lvl {
-			if !okMods[pm.Module] {
-				continue
-			}
-			res, ok := resolved[pm.Module]
-			if !ok {
-				continue
-			}
-			var fallbackAn leanlex.SourceAnalysis
-			hasFallbackAn := false
-			getFallbackAn := func() leanlex.SourceAnalysis {
-				if !hasFallbackAn {
-					fallbackAn = leanlex.AnalyzeSource(pm.Source)
-					hasFallbackAn = true
-				}
-				return fallbackAn
-			}
-			inspectsAxioms := pm.InspectsAxioms || (!pm.HasAnalysis && getFallbackAn().InspectsAxioms)
-			printsProofs := pm.PrintsProofs || (!pm.HasAnalysis && getFallbackAn().PrintsProofs)
-			prev, hasPrev := existing[pm.Module]
-			if existed && hasPrev && baselineMatches(prev, &pm, res, resolved, inspectsAxioms, printsProofs, head, cleanHead) {
-				continue
-			}
-			var upExp map[string]string
-			var privDeps map[string]bool
-			addUpExp := func(d string) {
-				if dr, ok := resolved[d]; ok {
-					if h := EffectiveUpstreamExportHash(&pm, d, dr); h != "" {
-						if upExp == nil {
-							upExp = make(map[string]string, len(pm.LocalDeps)+len(pm.PrivateExportDeps))
-						}
-						upExp[d] = h
-					}
+
+	infos := make(map[string]plannedBaselineInfo, totalPlanned)
+	orderedMods := make([]string, 0, totalPlanned)
+	for li := range plan.Levels {
+		lvl := plan.Levels[li]
+		for mi := range lvl {
+			pm := &lvl[mi]
+			res, hasRes := resolved[pm.Module]
+			var inspectsAxioms, printsProofs bool
+			if okMods[pm.Module] && hasRes {
+				if pm.HasAnalysis {
+					inspectsAxioms = pm.InspectsAxioms
+					printsProofs = pm.PrintsProofs
+				} else {
+					an := leanlex.AnalyzeSource(pm.Source)
+					inspectsAxioms = pm.InspectsAxioms || an.InspectsAxioms
+					printsProofs = pm.PrintsProofs || an.PrintsProofs
 				}
 			}
-			for _, d := range pm.LocalDeps {
-				addUpExp(d)
+			canonLocal := canonicalUniqueStrings(pm.LocalDeps)
+			allPriv, impAll, irregularPriv := classifyBaselinePrivateDeps(pm, canonLocal)
+			infos[pm.Module] = plannedBaselineInfo{
+				pm:             pm,
+				res:            res,
+				hasRes:         hasRes,
+				inspectsAxioms: inspectsAxioms,
+				printsProofs:   printsProofs,
+				localDeps:      canonLocal,
+				allPriv:        allPriv,
+				importAllDeps:  impAll,
+				irregularPriv:  irregularPriv,
 			}
-			for d, isPriv := range pm.PrivateExportDeps {
-				if isPriv {
-					if privDeps == nil {
-						privDeps = make(map[string]bool, len(pm.PrivateExportDeps))
-					}
-					privDeps[d] = true
-					if _, seen := upExp[d]; !seen {
-						addUpExp(d)
-					}
-				}
-			}
-			var upAx map[string]string
-			if inspectsAxioms {
-				upAx = BuildUpstreamAxiomDigests(pm.TransitiveDeps, resolved)
-			}
-			var upSrc map[string]string
-			if printsProofs {
-				upSrc = buildUpstreamSourceHashes(pm.TransitiveDeps, resolved)
-			}
-			next := ModuleBaseline{
-				OleanExportHash:      res.OleanExportHash,
-				PrivateExportHash:    res.effectivePrivateExportHash(),
-				AxiomDigest:          res.AxiomDigest,
-				SourceHash:           effectiveSourceHash(&pm, res),
-				PrivateExportDeps:    privDeps,
-				UpstreamExportHashes: upExp,
-				UpstreamAxiomDigests: upAx,
-				UpstreamSourceHashes: upSrc,
-				GitHead:              head,
-				CleanGitHead:         cleanHead,
-			}
-			if existed && hasPrev && moduleBaselineEqual(prev, next) {
-				continue
-			}
-			if !dirty {
-				delete(b.files, p)
-				dirty = true
-			}
-			if updated == nil {
-				updated = make(map[string]bool, len(okMods))
-			}
-			updated[pm.Module] = true
-			existing[pm.Module] = next
+			orderedMods = append(orderedMods, pm.Module)
 		}
+	}
+
+	var subtreeMatch map[string]bool
+	var nodePubChg map[string]uint64
+	var subDepsChg map[string]uint64
+	var subPrivChg map[string]uint64
+	var subImpAllChg map[string]uint64
+	var subAxChg map[string]uint64
+	var subSrcChg map[string]uint64
+	if existed && existing.Version == baselineSchemaVersion {
+		subtreeMatch = make(map[string]bool, totalPlanned)
+		nodePubChg = make(map[string]uint64, totalPlanned)
+		subDepsChg = make(map[string]uint64, totalPlanned)
+		subPrivChg = make(map[string]uint64, totalPlanned)
+		subImpAllChg = make(map[string]uint64, totalPlanned)
+		subAxChg = make(map[string]uint64, totalPlanned)
+		subSrcChg = make(map[string]uint64, totalPlanned)
+		for _, mod := range orderedMods {
+			info := infos[mod]
+			rec, hasRec := existing.Modules[mod]
+			selfMatch := hasRec && info.hasRes &&
+				rec.OleanExportHash == info.res.OleanExportHash &&
+				rec.effectivePrivateExportHash() == info.res.effectivePrivateExportHash() &&
+				rec.AxiomDigest == info.res.AxiomDigest &&
+				rec.SourceHash == effectiveSourceHash(info.pm, info.res) &&
+				rec.AllDepsPrivate == info.allPriv &&
+				slices.Equal(rec.LocalDeps, info.localDeps) &&
+				slices.Equal(rec.ImportAllDeps, info.importAllDeps)
+			subMatch := selfMatch
+			var pub, priv, ax, src, deps uint64
+			if hasRec {
+				pub, priv, ax, src, deps = recordChangeGens(rec)
+			}
+			sDeps, sPriv, sAx, sSrc := deps, priv, ax, src
+			for _, d := range info.localDeps {
+				if !subtreeMatch[d] {
+					subMatch = false
+				}
+				sDeps = max(sDeps, subDepsChg[d])
+				sPriv = max(sPriv, subPrivChg[d])
+				sAx = max(sAx, subAxChg[d])
+				sSrc = max(sSrc, subSrcChg[d])
+			}
+			sImpAll := max(priv, deps)
+			for _, d := range info.importAllDeps {
+				sImpAll = max(sImpAll, subImpAllChg[d])
+			}
+			subtreeMatch[mod] = subMatch
+			nodePubChg[mod] = pub
+			subDepsChg[mod] = sDeps
+			subPrivChg[mod] = sPriv
+			subImpAllChg[mod] = sImpAll
+			subAxChg[mod] = sAx
+			subSrcChg[mod] = sSrc
+		}
+	}
+
+	canCompactLegacy := func(info plannedBaselineInfo) bool {
+		if info.irregularPriv {
+			return false
+		}
+		checkDep := func(d string) bool {
+			if okMods[d] {
+				return true
+			}
+			dRec, exists := existing.Modules[d]
+			if !exists || dRec.DepOnly {
+				return true
+			}
+			dInfo, hasPlan := infos[d]
+			if !hasPlan {
+				return true
+			}
+			return dRec.AllDepsPrivate == dInfo.allPriv &&
+				slices.Equal(dRec.LocalDeps, dInfo.localDeps) &&
+				slices.Equal(dRec.ImportAllDeps, dInfo.importAllDeps)
+		}
+		for _, d := range info.localDeps {
+			if !checkDep(d) {
+				return false
+			}
+		}
+		for _, d := range info.pm.TransitiveDeps {
+			if !checkDep(d) {
+				return false
+			}
+		}
+		return true
+	}
+
+	var existingSnap *BaselineSnapshot
+	getExistingSnap := func() *BaselineSnapshot {
+		if existingSnap == nil {
+			existingSnap = newBaselineSnapshot(existing)
+		}
+		return existingSnap
+	}
+
+	var toUpdate map[string]bool
+	for _, mod := range orderedMods {
+		if !okMods[mod] {
+			continue
+		}
+		info := infos[mod]
+		if !info.hasRes {
+			continue
+		}
+		prev, hasPrev := existing.Modules[mod]
+		if existed && hasPrev && !prev.DepOnly && !(prev.CheckedGen == 0 && canCompactLegacy(info)) {
+			if subtreeMatch != nil &&
+				!prev.hasOverrides() &&
+				!info.irregularPriv &&
+				!(len(info.localDeps) == 0 && len(info.pm.TransitiveDeps) > 0) &&
+				prev.CheckedGen > 0 &&
+				prev.GitHead == head &&
+				prev.CleanGitHead == cleanHead &&
+				prev.InspectsAxioms == info.inspectsAxioms &&
+				prev.PrintsProofs == info.printsProofs &&
+				subtreeMatch[mod] {
+				var reqGen uint64
+				if info.allPriv {
+					for _, d := range info.localDeps {
+						reqGen = max(reqGen, subDepsChg[d], subPrivChg[d])
+					}
+				} else {
+					for _, d := range info.localDeps {
+						reqGen = max(reqGen, nodePubChg[d])
+					}
+					for _, d := range info.importAllDeps {
+						reqGen = max(reqGen, subImpAllChg[d])
+					}
+				}
+				if info.inspectsAxioms {
+					for _, d := range info.localDeps {
+						reqGen = max(reqGen, subDepsChg[d], subAxChg[d])
+					}
+				}
+				if info.printsProofs {
+					for _, d := range info.localDeps {
+						reqGen = max(reqGen, subDepsChg[d], subSrcChg[d])
+					}
+				}
+				if prev.CheckedGen >= reqGen {
+					continue
+				}
+				if snapshotMatchesModule(getExistingSnap(), prev, info, resolved, head, cleanHead) {
+					continue
+				}
+			} else if snapshotMatchesModule(getExistingSnap(), prev, info, resolved, head, cleanHead) {
+				continue
+			}
+		}
+		if !dirty {
+			delete(b.files, p)
+			dirty = true
+		}
+		if toUpdate == nil {
+			toUpdate = make(map[string]bool, len(okMods))
+		}
+		toUpdate[mod] = true
 	}
 	if !dirty {
 		return
 	}
+
+	var nextFile *baselineFile
 	if head != "" && layout.DonorOverlayLib != "" {
 		if donorRoot := filepath.Dir(filepath.Dir(string(layout.DonorOverlayLib))); donorRoot != wtRootDir {
-			donor := b.donorBaseline(donorRoot, head)
-			if len(donor) == 0 && b.loadedDonorRoot == donorRoot && b.loadedDonorHead == head {
+			donor := b.donorBaselineFile(donorRoot, head)
+			if donor == nil && b.loadedDonorRoot == donorRoot && b.loadedDonorHead == head {
 				donor = b.loadedDonor
 			}
-			if len(donor) > 0 {
+			if donor != nil {
 				materializedCleanHead := ""
 				if cleanHead == head {
 					materializedCleanHead = head
 				}
-				for mod, dmb := range donor {
-					if updated[mod] {
-						continue
-					}
-					if _, hasPrev := existing[mod]; hasPrev {
-						continue
-					}
-					cloned := cloneModuleBaseline(dmb)
-					cloned.GitHead = head
-					cloned.CleanGitHead = materializedCleanHead
-					existing[mod] = cloned
-				}
+				nextFile = mergeBaselineFiles(donor, existing, layout.ProjectRoot, head, true, materializedCleanHead)
 			}
 		}
 	}
-	if err := fsutil.WriteJSONAtomic(p, existing); err != nil {
+	if nextFile == nil {
+		nextFile = cloneBaselineFile(existing)
+	}
+	nextFile.Version = baselineSchemaVersion
+
+	if len(toUpdate) > 0 {
+		var maxGen uint64 = nextFile.Gen
+		for _, rec := range nextFile.Modules {
+			if g := maxRecordGen(rec); g > maxGen {
+				maxGen = g
+			}
+		}
+		newGen := maxGen + 1
+		nextFile.Gen = newGen
+
+		var minOtherGen uint64
+		for mod, rec := range nextFile.Modules {
+			if rec.DepOnly || toUpdate[mod] || rec.CheckedGen == 0 {
+				continue
+			}
+			if minOtherGen == 0 || rec.CheckedGen < minOtherGen {
+				minOtherGen = rec.CheckedGen
+			}
+		}
+
+		neededDeps := make(map[string]bool)
+		var depQueue []string
+		addNeeded := func(d string) {
+			if !toUpdate[d] && !neededDeps[d] {
+				neededDeps[d] = true
+				depQueue = append(depQueue, d)
+			}
+		}
+		for mod := range toUpdate {
+			info := infos[mod]
+			for _, d := range info.localDeps {
+				addNeeded(d)
+			}
+			if info.irregularPriv || (len(info.localDeps) == 0 && len(info.pm.TransitiveDeps) > 0) {
+				for _, d := range info.pm.TransitiveDeps {
+					addNeeded(d)
+				}
+				for d, isPriv := range info.pm.PrivateExportDeps {
+					if isPriv {
+						addNeeded(d)
+					}
+				}
+			}
+		}
+		for head := 0; head < len(depQueue); head++ {
+			if dInfo, ok := infos[depQueue[head]]; ok {
+				for _, d := range dInfo.localDeps {
+					addNeeded(d)
+				}
+			}
+		}
+
+		divergentVerifiedDeps := make(map[string]bool)
+		divergentVerifiedDepGraph := make(map[string]bool)
+		for dep := range neededDeps {
+			resD, hasResD := resolved[dep]
+			if !hasResD {
+				continue
+			}
+			dInfo, hasPlan := infos[dep]
+			privHash := resD.effectivePrivateExportHash()
+			if privHash == resD.OleanExportHash {
+				privHash = ""
+			}
+			var pmForSrc *PlannedModule
+			if hasPlan {
+				pmForSrc = dInfo.pm
+			}
+			desired := baselineRecord{
+				OleanExportHash:   resD.OleanExportHash,
+				PrivateExportHash: privHash,
+				AxiomDigest:       resD.AxiomDigest,
+				SourceHash:        effectiveSourceHash(pmForSrc, resD),
+				GitHead:           head,
+				CleanGitHead:      cleanHead,
+				DepOnly:           true,
+			}
+			if hasPlan {
+				desired.LocalDeps = dInfo.localDeps
+				desired.AllDepsPrivate = dInfo.allPriv
+				desired.ImportAllDeps = dInfo.importAllDeps
+			}
+			prev, exists := nextFile.Modules[dep]
+			if !exists {
+				if minOtherGen > 0 && minOtherGen < newGen {
+					desired.HashHistory = []baselineHashSpan{{UntilGen: newGen}}
+					desired.DepsHistory = []baselineDepsSpan{{UntilGen: newGen}}
+				}
+				nextFile.Modules[dep] = desired
+				continue
+			}
+			if prev.DepOnly {
+				if !hasPlan {
+					desired.LocalDeps = prev.LocalDeps
+					desired.AllDepsPrivate = prev.AllDepsPrivate
+					desired.ImportAllDeps = prev.ImportAllDeps
+				}
+				desired.HashHistory = prev.HashHistory
+				desired.DepsHistory = prev.DepsHistory
+				appendHistoryBeforeOverwrite(&desired, prev, desired, newGen, minOtherGen)
+				nextFile.Modules[dep] = desired
+				continue
+			}
+			if !recordHashesEqual(prev, desired) {
+				divergentVerifiedDeps[dep] = true
+			}
+			if hasPlan && !recordDepsEqual(prev, desired) {
+				divergentVerifiedDeps[dep] = true
+				divergentVerifiedDepGraph[dep] = true
+			}
+		}
+
+		for _, mod := range orderedMods {
+			if !toUpdate[mod] {
+				continue
+			}
+			info := infos[mod]
+			pm, res := info.pm, info.res
+			privHash := res.effectivePrivateExportHash()
+			if privHash == res.OleanExportHash {
+				privHash = ""
+			}
+			hasDivergentGraph := false
+			if len(divergentVerifiedDepGraph) > 0 {
+				for _, td := range pm.TransitiveDeps {
+					if divergentVerifiedDepGraph[td] {
+						hasDivergentGraph = true
+						break
+					}
+				}
+				if !hasDivergentGraph {
+					for _, ld := range info.localDeps {
+						if divergentVerifiedDepGraph[ld] {
+							hasDivergentGraph = true
+							break
+						}
+					}
+				}
+			}
+			nextRec := baselineRecord{
+				OleanExportHash:   res.OleanExportHash,
+				PrivateExportHash: privHash,
+				AxiomDigest:       res.AxiomDigest,
+				SourceHash:        effectiveSourceHash(pm, res),
+				GitHead:           head,
+				CleanGitHead:      cleanHead,
+				DepOnly:           false,
+				CheckedGen:        newGen,
+				LocalDeps:         info.localDeps,
+				AllDepsPrivate:    info.allPriv,
+				ImportAllDeps:     info.importAllDeps,
+				InspectsAxioms:    info.inspectsAxioms,
+				PrintsProofs:      info.printsProofs,
+			}
+			if prev, exists := nextFile.Modules[mod]; exists {
+				nextRec.HashHistory = prev.HashHistory
+				nextRec.DepsHistory = prev.DepsHistory
+				appendHistoryBeforeOverwrite(&nextRec, prev, nextRec, newGen, minOtherGen)
+			} else if minOtherGen > 0 && minOtherGen < newGen {
+				nextRec.HashHistory = []baselineHashSpan{{UntilGen: newGen}}
+				nextRec.DepsHistory = []baselineDepsSpan{{UntilGen: newGen}}
+			}
+
+			if info.irregularPriv || hasDivergentGraph || len(divergentVerifiedDeps) > 0 {
+				if hasDivergentGraph {
+					nextRec.CheckedGen = 0
+				}
+				needExpOverride := func(d string) bool {
+					return info.irregularPriv || hasDivergentGraph || divergentVerifiedDeps[d]
+				}
+				for _, d := range info.localDeps {
+					if !needExpOverride(d) {
+						continue
+					}
+					if dr, ok := resolved[d]; ok {
+						if h := EffectiveUpstreamExportHash(pm, d, dr); h != "" {
+							if nextRec.UpstreamExportHashes == nil {
+								nextRec.UpstreamExportHashes = make(map[string]string)
+							}
+							nextRec.UpstreamExportHashes[d] = h
+							if pm.PrivateExportDeps[d] {
+								if nextRec.PrivateExportDeps == nil {
+									nextRec.PrivateExportDeps = make(map[string]bool)
+								}
+								nextRec.PrivateExportDeps[d] = true
+							}
+						}
+					}
+				}
+				for d, isPriv := range pm.PrivateExportDeps {
+					if !isPriv || !needExpOverride(d) {
+						continue
+					}
+					if nextRec.PrivateExportDeps == nil {
+						nextRec.PrivateExportDeps = make(map[string]bool)
+					}
+					nextRec.PrivateExportDeps[d] = true
+					if dr, ok := resolved[d]; ok {
+						if h := EffectiveUpstreamExportHash(pm, d, dr); h != "" {
+							if nextRec.UpstreamExportHashes == nil {
+								nextRec.UpstreamExportHashes = make(map[string]string)
+							}
+							nextRec.UpstreamExportHashes[d] = h
+						}
+					}
+				}
+				if info.inspectsAxioms && (hasDivergentGraph || len(divergentVerifiedDeps) > 0) {
+					for _, td := range pm.TransitiveDeps {
+						if !hasDivergentGraph && !divergentVerifiedDeps[td] {
+							continue
+						}
+						if dr, ok := resolved[td]; ok && dr.AxiomDigest != "" {
+							if nextRec.UpstreamAxiomDigests == nil {
+								nextRec.UpstreamAxiomDigests = make(map[string]string)
+							}
+							nextRec.UpstreamAxiomDigests[td] = dr.AxiomDigest
+						}
+					}
+				}
+				if info.printsProofs && (hasDivergentGraph || len(divergentVerifiedDeps) > 0) {
+					for _, td := range pm.TransitiveDeps {
+						if !hasDivergentGraph && !divergentVerifiedDeps[td] {
+							continue
+						}
+						if dr, ok := resolved[td]; ok && dr.SourceHash != "" {
+							if nextRec.UpstreamSourceHashes == nil {
+								nextRec.UpstreamSourceHashes = make(map[string]string)
+							}
+							nextRec.UpstreamSourceHashes[td] = dr.SourceHash
+						}
+					}
+				}
+			}
+
+			nextFile.Modules[mod] = nextRec
+		}
+	}
+
+	gcBaselineFile(nextFile)
+
+	if err := fsutil.WriteCompactJSONAtomic(p, nextFile); err != nil {
 		return
 	}
 	if st, err := os.Stat(p); err == nil {
 		if stamp, ok := fsutil.StrictStampFromStat(st); ok {
-			b.putCache(p, stamp, existing)
+			b.putCache(p, stamp, nextFile)
 		}
 	}
-}
-
-// BuildUpstreamAxiomDigests builds a snapshot map of transitive dependency axiom digests.
-func BuildUpstreamAxiomDigests(transDeps []string, resolved map[string]ResolvedModuleArtifact) map[string]string {
-	if len(transDeps) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(transDeps))
-	for _, td := range transDeps {
-		if r, ok := resolved[td]; ok && r.AxiomDigest != "" {
-			out[td] = r.AxiomDigest
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
-func buildUpstreamSourceHashes(transDeps []string, resolved map[string]ResolvedModuleArtifact) map[string]string {
-	if len(transDeps) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(transDeps))
-	for _, td := range transDeps {
-		if r, ok := resolved[td]; ok && r.SourceHash != "" {
-			out[td] = r.SourceHash
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
 }
 
 // WorkspaceModuleNode identifies a Lean module and its file path in the workspace.
@@ -1360,19 +1988,22 @@ func (s *rippleScratch) walkRevImp(idx *importAccessIndex, rootID int, visit fun
 }
 
 func detectStaleBaselineChildren(
-	preBaseline map[string]ModuleBaseline,
+	preBaseline *BaselineSnapshot,
 	needExpCheck map[string]*staleCheckState,
 	needAxCheck map[string]*staleCheckState,
 	needSrcCheck map[string]*staleCheckState,
 ) {
+	if preBaseline == nil || preBaseline.Len() == 0 {
+		return
+	}
 	if len(needExpCheck) == 0 && len(needAxCheck) == 0 && len(needSrcCheck) == 0 {
 		return
 	}
-	checkExpEntry := func(bMod ModuleBaseline, dep string, oldExp string, st *staleCheckState) {
+	checkExpEntry := func(isPriv bool, dep, oldExp string, st *staleCheckState) {
 		if oldExp == "" {
 			return
 		}
-		if bMod.PrivateExportDeps[dep] {
+		if isPriv {
 			if st.needPrivExp && oldExp != st.privExpHash {
 				st.privExpStale = true
 				st.needPrivExp = false
@@ -1388,18 +2019,19 @@ func detectStaleBaselineChildren(
 			}
 		}
 	}
-	for _, bMod := range preBaseline {
+	for _, mod := range preBaseline.overrideMods {
+		bMod := preBaseline.file.Modules[mod]
 		if len(needExpCheck) > 0 && len(bMod.UpstreamExportHashes) > 0 {
 			if len(bMod.UpstreamExportHashes) <= len(needExpCheck) {
 				for dep, oldExp := range bMod.UpstreamExportHashes {
 					if st := needExpCheck[dep]; st != nil {
-						checkExpEntry(bMod, dep, oldExp, st)
+						checkExpEntry(bMod.PrivateExportDeps[dep], dep, oldExp, st)
 					}
 				}
 			} else {
 				for dep, st := range needExpCheck {
 					if oldExp := bMod.UpstreamExportHashes[dep]; oldExp != "" {
-						checkExpEntry(bMod, dep, oldExp, st)
+						checkExpEntry(bMod.PrivateExportDeps[dep], dep, oldExp, st)
 					}
 				}
 			}
@@ -1449,7 +2081,78 @@ func detectStaleBaselineChildren(
 			}
 		}
 		if len(needExpCheck) == 0 && len(needAxCheck) == 0 && len(needSrcCheck) == 0 {
-			break
+			return
+		}
+	}
+
+	if preBaseline.file == nil || preBaseline.file.Version != baselineSchemaVersion {
+		return
+	}
+
+	candidates := make(map[string]*staleCheckState, len(needExpCheck)+len(needAxCheck)+len(needSrcCheck))
+	for dep, st := range needExpCheck {
+		candidates[dep] = st
+	}
+	if preBaseline.hasAnyAxiomInspector {
+		for dep, st := range needAxCheck {
+			candidates[dep] = st
+		}
+	}
+	if preBaseline.hasAnyProofPrinter {
+		for dep, st := range needSrcCheck {
+			candidates[dep] = st
+		}
+	}
+	for dep, st := range candidates {
+		depRec, ok := preBaseline.file.Modules[dep]
+		if !ok {
+			continue
+		}
+		mayExp, mayPriv, mayAx, maySrc := depHasPotentiallyStaleHash(
+			depRec, st, preBaseline.hasAnyAxiomInspector, preBaseline.hasAnyProofPrinter,
+		)
+		if !mayExp && !mayPriv && !mayAx && !maySrc {
+			continue
+		}
+		rs := preBaseline.buildDepReachSet(dep)
+		for consumer := range rs.allReach {
+			cRec, exists := preBaseline.getVerifiedRecord(consumer)
+			if !exists || cRec.CheckedGen == 0 {
+				continue
+			}
+			if mayExp || mayPriv {
+				if h, ok := preBaseline.observedWithReach(&rs, consumer, rippleExport); ok && h != "" {
+					isPriv := cRec.PrivateExportDeps[dep]
+					if cRec.UpstreamExportHashes[dep] == "" {
+						if cRec.AllDepsPrivate {
+							isPriv = true
+						} else if len(cRec.ImportAllDeps) > 0 {
+							if _, inPriv := rs.privReach[consumer]; inPriv &&
+								(rs.exact || reachesAtGen(preBaseline.file.Modules, consumer, dep, cRec.CheckedGen, true)) {
+								isPriv = true
+							}
+						}
+					}
+					checkExpEntry(isPriv, dep, h, st)
+				}
+			}
+			if mayAx && st.needAx && cRec.InspectsAxioms {
+				if oldAx, ok := preBaseline.observedWithReach(&rs, consumer, rippleAxiom); ok && oldAx != "" && oldAx != st.axDigest {
+					st.axStale = true
+					st.needAx = false
+					delete(needAxCheck, dep)
+				}
+			}
+			if maySrc && st.needSrc && cRec.PrintsProofs {
+				if oldSrc, ok := preBaseline.observedWithReach(&rs, consumer, rippleSource); ok && oldSrc != "" && oldSrc != st.srcHash {
+					st.srcStale = true
+					st.needSrc = false
+					delete(needSrcCheck, dep)
+				}
+			}
+			if !st.needExp && !st.needPrivExp && (!mayAx || !st.needAx) && (!maySrc || !st.needSrc) {
+				break
+			}
 		}
 	}
 }
@@ -1460,7 +2163,7 @@ func detectStaleBaselineChildren(
 // When buildRevDeps is nil, it falls back to buildWorkspaceReverseDeps only when a module needs rippling.
 func NextRippleTargets(
 	plan *CheckPlan,
-	preBaseline map[string]ModuleBaseline,
+	preBaseline *BaselineSnapshot,
 	waveResolved map[string]ResolvedModuleArtifact,
 	revDepsPtr **WorkspaceReverseDeps,
 	alreadyPromoted map[string]bool,
@@ -1500,7 +2203,7 @@ func NextRippleTargets(
 			if !ok {
 				continue
 			}
-			prev, hasPrev := preBaseline[pm.Module]
+			prev, hasPrev := preBaseline.Get(pm.Module)
 			unbaselinedSelf := !hasPrev && pm.IsTarget
 			expChangedSelf := hasPrev && prev.OleanExportHash != res.OleanExportHash
 			privExp := res.effectivePrivateExportHash()
@@ -1523,12 +2226,10 @@ func NextRippleTargets(
 				srcUpgradeSelf:     srcUpgradeSelf,
 			})
 
-			if len(preBaseline) > 0 {
+			if preBaseline.Len() > 0 {
 				wantExp := !unbaselinedSelf && !expChangedSelf
 				wantPrivExp := !unbaselinedSelf && !privExpChangedSelf
 				wantAx := !unbaselinedSelf && !axChangedSelf
-				// Check baselined #print consumers in memory even when SourceHash changed so
-				// proof-only edits skip workspace reverse-dep scans when no #print consumer exists.
 				wantSrc := !unbaselinedSelf && !srcUpgradeSelf
 				if wantExp || wantPrivExp || wantAx || wantSrc {
 					st := getStaleState(pm.Module, res, privExp, srcHash)
@@ -1654,6 +2355,16 @@ func NextRippleTargets(
 			continue
 		}
 
+		var reachBuilt bool
+		var reachSet depReachSet
+		getReach := func() *depReachSet {
+			if !reachBuilt {
+				reachSet = preBaseline.buildDepReachSet(item.mod)
+				reachBuilt = true
+			}
+			return &reachSet
+		}
+
 		promoteNode := func(depID int, dep WorkspaceModuleNode, changedSelf bool, curDigest string, kind rippleDigestKind) {
 			if skipID[depID] {
 				return
@@ -1661,16 +2372,8 @@ func NextRippleTargets(
 			if !curIdx.uniqueNodePerMod && promotedFiles[dep.AbsFile] {
 				return
 			}
-			if bDep, ok := preBaseline[dep.Module]; ok {
-				var oldDigest string
-				switch kind {
-				case rippleAxiom:
-					oldDigest = bDep.UpstreamAxiomDigests[item.mod]
-				case rippleSource:
-					oldDigest = bDep.UpstreamSourceHashes[item.mod]
-				default:
-					oldDigest = bDep.UpstreamExportHashes[item.mod]
-				}
+			if preBaseline.Has(dep.Module) {
+				oldDigest, _ := preBaseline.observedWithReach(getReach(), dep.Module, kind)
 				if curDigest != "" && oldDigest == curDigest {
 					return
 				}
