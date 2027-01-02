@@ -2,50 +2,33 @@ package leanlex
 
 import "strings"
 
-func scanAttributeDecls(masked string) (hasMeta, hasInit, hasExtern bool) {
-	classifyList := func(openBracket int) int {
-		closeIdx := scanBalancedEnd(masked, openBracket, '[', ']')
-		if closeIdx < 0 {
-			return len(masked)
-		}
-		for _, entry := range splitTopLevelCommas(masked[openBracket+1 : closeIdx]) {
-			head := firstAttrToken(entry)
-			if dot := strings.LastIndexByte(head, '.'); dot >= 0 {
-				head = head[dot+1:]
-			}
-			switch head {
-			case "init", "builtin_init":
-				hasInit = true
-			case "extern", "implemented_by":
-				hasExtern = true
-			case "tactic", "builtin_tactic",
-				"command_elab", "builtin_command_elab",
-				"term_elab", "builtin_term_elab",
-				"macro", "builtin_macro",
-				"app_unexpander", "delab", "builtin_delab", "app_delab",
-				"simproc", "dsimproc", "builtin_simproc", "builtin_dsimproc",
-				"cbv_simproc", "builtin_cbv_simproc",
-				"derive_handler", "linter":
-				hasMeta = true
-			}
-		}
-		return closeIdx + 1
+func classifyAttributeList(masked string, openBracket int) (nextPos int, hasMeta, hasInit, hasExtern bool) {
+	closeIdx := scanBalancedEnd(masked, openBracket, '[', ']')
+	if closeIdx < 0 {
+		return len(masked), false, false, false
 	}
-	for i := 0; i < len(masked); {
-		if masked[i] == '@' && i+1 < len(masked) && masked[i+1] == '[' {
-			i = classifyList(i + 1)
-			continue
+	for _, entry := range splitTopLevelCommas(masked[openBracket+1 : closeIdx]) {
+		head := firstAttrToken(entry)
+		if dot := strings.LastIndexByte(head, '.'); dot >= 0 {
+			head = head[dot+1:]
 		}
-		if hasWordAt(masked, i, "attribute") && !prevContinuesIdent(masked, i) {
-			p := skipWS(masked, i+len("attribute"))
-			if p < len(masked) && masked[p] == '[' {
-				i = classifyList(p)
-				continue
-			}
+		switch head {
+		case "init", "builtin_init":
+			hasInit = true
+		case "extern", "implemented_by":
+			hasExtern = true
+		case "tactic", "builtin_tactic",
+			"command_elab", "builtin_command_elab",
+			"term_elab", "builtin_term_elab",
+			"macro", "builtin_macro",
+			"app_unexpander", "delab", "builtin_delab", "app_delab",
+			"simproc", "dsimproc", "builtin_simproc", "builtin_dsimproc",
+			"cbv_simproc", "builtin_cbv_simproc",
+			"derive_handler", "linter":
+			hasMeta = true
 		}
-		i++
 	}
-	return hasMeta, hasInit, hasExtern
+	return closeIdx + 1, hasMeta, hasInit, hasExtern
 }
 
 func splitTopLevelCommas(s string) []string {
@@ -176,32 +159,6 @@ var (
 	}
 )
 
-func classifyInitializers(masked string, shadowed bool) (hasPure, hasImpure, hasOpaque bool) {
-	for _, kw := range []string{"initialize", "builtin_initialize"} {
-		forEachKeywordPos(masked, kw, func(start, end int) bool {
-			if shadowed {
-				hasImpure, hasOpaque = true, true
-				return false
-			}
-			if parenDepthAt(masked, start) > 0 {
-				hasImpure, hasOpaque = true, true
-				return false
-			}
-			pure, opaque := classifySingleInit(masked, start, end)
-			if pure {
-				hasPure = true
-			} else {
-				hasImpure = true
-			}
-			if opaque {
-				hasOpaque = true
-			}
-			return true
-		})
-	}
-	return hasPure, hasImpure, hasOpaque
-}
-
 func parenDepthAt(masked string, target int) int {
 	d := 0
 	for i := 0; i < target; {
@@ -223,59 +180,20 @@ func parenDepthAt(masked string, target int) int {
 	return d
 }
 
-func shadowsPureInitAllocator(masked string) bool {
-	if containsKeyword(masked, "renaming") {
-		return true
-	}
-	shadowed := false
-	for _, nsKw := range []string{"namespace", "structure", "inductive", "class"} {
-		forEachKeywordPos(masked, nsKw, func(_, end int) bool {
-			name := readUnwrappedIdent(masked, skipWS(masked, end))
-			last := name
-			if dot := strings.LastIndexByte(name, '.'); dot >= 0 {
-				last = name[dot+1:]
-			}
-			if last == "IO" || last == "Std" || last == "Mutex" {
-				shadowed = true
-				return false
-			}
-			return true
-		})
-		if shadowed {
-			return true
-		}
-	}
-	for _, declKw := range []string{"def", "abbrev", "opaque", "axiom", "constant"} {
-		forEachKeywordPos(masked, declKw, func(_, end int) bool {
-			name := readUnwrappedIdent(masked, skipWS(masked, end))
-			if name == "mkRef" || name == "Mutex.new" ||
-				strings.HasSuffix(name, ".mkRef") || strings.HasSuffix(name, ".Mutex.new") {
-				shadowed = true
-				return false
-			}
-			return true
-		})
-		if shadowed {
-			return true
-		}
-	}
-	forEachKeywordPos(masked, "export", func(start, end int) bool {
-		p := skipWS(masked, end)
-		clause := masked[p:scanDeclBlockEnd(masked, p, lineIndentOf(masked, start))]
-		if lp := strings.IndexByte(clause, '('); lp >= 0 {
-			if rp := scanBalancedEnd(clause, lp, '(', ')'); rp > lp {
-				body := clause[lp+1 : rp]
-				for _, name := range []string{"IO", "Std", "Mutex", "mkRef", "new"} {
-					if containsKeyword(body, name) || strings.Contains(body, "«"+name+"»") {
-						shadowed = true
-						return false
-					}
+func exportShadowsInitAlloc(masked string, start, end int) bool {
+	p := skipWS(masked, end)
+	clause := masked[p:scanDeclBlockEnd(masked, p, lineIndentOf(masked, start))]
+	if lp := strings.IndexByte(clause, '('); lp >= 0 {
+		if rp := scanBalancedEnd(clause, lp, '(', ')'); rp > lp {
+			body := clause[lp+1 : rp]
+			for _, name := range []string{"IO", "Std", "Mutex", "mkRef", "new"} {
+				if containsKeyword(body, name) || strings.Contains(body, "«"+name+"»") {
+					return true
 				}
 			}
 		}
-		return true
-	})
-	return shadowed
+	}
+	return false
 }
 
 func classifySingleInit(masked string, kwStart, kwEnd int) (pure, opaque bool) {
@@ -502,18 +420,6 @@ func isPureTypeSpan(span string) bool {
 		}
 	}
 	return true
-}
-
-func allMacrosArePureQuotations(masked string) bool {
-	allPure := true
-	forEachKeywordPos(masked, "macro", func(start, end int) bool {
-		if !isSinglePureMacro(masked, start, end) {
-			allPure = false
-			return false
-		}
-		return true
-	})
-	return allPure
 }
 
 func isSinglePureMacro(masked string, kwStart, kwEnd int) bool {
