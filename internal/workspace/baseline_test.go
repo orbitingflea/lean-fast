@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -1870,6 +1871,261 @@ func TestBaselineStoreEpochHistoryDepsHistoryAndDepOnlyGC(t *testing.T) {
 	coldRaw, ok := store.readFile(filepath.Join(wtCold, "last_hashes.json"))
 	if !ok || len(coldRaw.Modules) != 1 || coldRaw.Modules["C"].DepOnly {
 		t.Fatalf("expected unreachable DepOnly A/B GC'd after C dropped imports, got %+v", coldRaw.Modules)
+	}
+}
+
+func TestBaselineStoreGCIsolatesUnrelatedAndIntermediateHistory(t *testing.T) {
+	wtDir := t.TempDir()
+	layout := &ProjectLayout{OverlayRoot: OverlayDir(wtDir)}
+	hashesPath := filepath.Join(wtDir, "last_hashes.json")
+
+	headers := map[string]ParsedHeader{
+		"Unrelated": {IsModule: false},
+		"Leaf":      {IsModule: false},
+		"Base":      {IsModule: false},
+		"Consumer":  {IsModule: false, Imports: []leanlex.ImportSpec{{Module: "Base"}}},
+	}
+	nodes := make(map[string]*PlannedModule, len(headers))
+	for mod, hdr := range headers {
+		var local []string
+		for _, imp := range hdr.Imports {
+			local = append(local, imp.Module)
+		}
+		nodes[mod] = &PlannedModule{
+			Module:      mod,
+			AbsFile:     "/ws/" + mod + ".lean",
+			HasAnalysis: true,
+			Header:      hdr,
+			LocalDeps:   local,
+			IsTarget:    true,
+		}
+	}
+	lvls, err := levelModuleGraph(nodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := &CheckPlan{Layout: layout, Levels: make([][]PlannedModule, len(lvls))}
+	for i, names := range lvls {
+		for _, m := range names {
+			plan.Levels[i] = append(plan.Levels[i], *nodes[m])
+		}
+	}
+
+	resolved := map[string]ResolvedModuleArtifact{
+		"Unrelated": {Module: "Unrelated", OleanExportHash: "u1", PrivateExportHash: "u1", SourceHash: "su1"},
+		"Leaf":      {Module: "Leaf", OleanExportHash: "l0", PrivateExportHash: "l0", SourceHash: "sl0"},
+		"Base":      {Module: "Base", OleanExportHash: "b0", PrivateExportHash: "b0", SourceHash: "sb0"},
+		"Consumer":  {Module: "Consumer", OleanExportHash: "c0", PrivateExportHash: "c0", SourceHash: "sc0"},
+	}
+	store := NewBaselineStore()
+	store.Update(layout, plan, map[string]bool{"Unrelated": true, "Leaf": true, "Base": true, "Consumer": true}, resolved)
+
+	for i := 1; i <= 15; i++ {
+		lh := fmt.Sprintf("l%d", i)
+		bh := fmt.Sprintf("b%d", i)
+		resolved["Leaf"] = ResolvedModuleArtifact{Module: "Leaf", OleanExportHash: lh, PrivateExportHash: lh, SourceHash: "s" + lh}
+		resolved["Base"] = ResolvedModuleArtifact{Module: "Base", OleanExportHash: bh, PrivateExportHash: bh, SourceHash: "s" + bh}
+		store.Update(layout, plan, map[string]bool{"Leaf": true, "Base": true}, resolved)
+	}
+
+	raw, ok := store.readFile(hashesPath)
+	if !ok {
+		t.Fatal("failed to read last_hashes.json")
+	}
+	if len(raw.Modules["Leaf"].HashHistory) != 0 || len(raw.Modules["Leaf"].DepsHistory) != 0 {
+		t.Fatalf("leaf module with zero consumers retained history: hash=%+v deps=%+v", raw.Modules["Leaf"].HashHistory, raw.Modules["Leaf"].DepsHistory)
+	}
+	if len(raw.Modules["Base"].HashHistory) != 1 {
+		t.Fatalf("expected Base to keep only 1 live span for Consumer, got %d: %+v", len(raw.Modules["Base"].HashHistory), raw.Modules["Base"].HashHistory)
+	}
+	snap := NewBaselineStore().Load(layout)
+	if h, isPriv, ok := snap.ObservedExportHash("Consumer", "Base"); !ok || !isPriv || h != "b0" {
+		t.Fatalf("Consumer->Base = (%q, %v, %v), want (b0, true, true)", h, isPriv, ok)
+	}
+
+	store.Update(layout, plan, map[string]bool{"Consumer": true}, resolved)
+	rawAfter, ok := store.readFile(hashesPath)
+	if !ok {
+		t.Fatal("failed to read last_hashes.json after consumer catch-up")
+	}
+	if len(rawAfter.Modules["Base"].HashHistory) != 0 {
+		t.Fatalf("expected Base history cleared despite older Unrelated module, got %+v", rawAfter.Modules["Base"].HashHistory)
+	}
+}
+
+func TestBaselineStoreLegacyV1UpgradeCompactsQuadraticMaps(t *testing.T) {
+	plan, okMods, resolved := buildSyntheticLayeredPlan(20, 1)
+	wtDir := t.TempDir()
+	layout := &ProjectLayout{OverlayRoot: OverlayDir(wtDir)}
+	plan.Layout = layout
+	hashesPath := filepath.Join(wtDir, "last_hashes.json")
+
+	legacy := make(map[string]ModuleBaseline, 20)
+	for _, lvl := range plan.Levels {
+		for _, pm := range lvl {
+			res := resolved[pm.Module]
+			upExp := make(map[string]string, len(pm.TransitiveDeps))
+			privDeps := make(map[string]bool, len(pm.TransitiveDeps))
+			for _, td := range pm.TransitiveDeps {
+				upExp[td] = resolved[td].PrivateExportHash
+				privDeps[td] = true
+			}
+			legacy[pm.Module] = ModuleBaseline{
+				OleanExportHash:      res.OleanExportHash,
+				PrivateExportHash:    res.PrivateExportHash,
+				AxiomDigest:          res.AxiomDigest,
+				SourceHash:           res.SourceHash,
+				PrivateExportDeps:    privDeps,
+				UpstreamExportHashes: upExp,
+			}
+		}
+	}
+	rawV1, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hashesPath, rawV1, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	store := NewBaselineStore()
+	topMod := "Demo.L19.M000"
+	edited := mapsCloneResolved(resolved)
+	rTop := edited[topMod]
+	rTop.OleanExportHash, rTop.PrivateExportHash = "edited-top", "edited-top"
+	edited[topMod] = rTop
+	store.Update(layout, plan, map[string]bool{topMod: true}, edited)
+
+	store.Update(layout, plan, okMods, edited)
+	rawV2, ok := store.readFile(hashesPath)
+	if !ok || rawV2.Version != baselineSchemaVersion {
+		t.Fatalf("expected upgraded v2 file, ok=%v version=%d", ok, rawV2.Version)
+	}
+	for mod, rec := range rawV2.Modules {
+		if rec.DepOnly {
+			continue
+		}
+		if rec.CheckedGen == 0 {
+			t.Fatalf("module %s still has CheckedGen=0 after upgrade", mod)
+		}
+		if rec.hasOverrides() {
+			t.Fatalf("module %s retained legacy override maps after upgrade: %+v", mod, rec.UpstreamExportHashes)
+		}
+	}
+
+	past := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(hashesPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	NewBaselineStore().Update(layout, plan, okMods, edited)
+	if st, err := os.Stat(hashesPath); err != nil || !st.ModTime().Equal(past) {
+		t.Fatalf("expected post-upgrade no-op Update to preserve mtime, err=%v", err)
+	}
+}
+
+func TestMergeBaselineFilesShadowedDepOnlyHistoryAndImportDivergence(t *testing.T) {
+	donor := &baselineFile{
+		Version: baselineSchemaVersion,
+		Gen:     5,
+		Modules: map[string]baselineRecord{
+			"A": {OleanExportHash: "a1", SourceHash: "sa1", CheckedGen: 5, AllDepsPrivate: true},
+			"B": {OleanExportHash: "b1", SourceHash: "sb1", CheckedGen: 5, AllDepsPrivate: true, LocalDeps: []string{"A"}},
+		},
+	}
+
+	localImportDiv := &baselineFile{
+		Version: baselineSchemaVersion,
+		Gen:     1,
+		Modules: map[string]baselineRecord{
+			"B": {OleanExportHash: "b1", SourceHash: "sb1", DepOnly: true, AllDepsPrivate: true},
+			"C": {OleanExportHash: "c1", SourceHash: "sc1", CheckedGen: 1, AllDepsPrivate: true, LocalDeps: []string{"B"}},
+		},
+	}
+	mergedDiv := mergeBaselineFiles(donor, localImportDiv, "", "", false, "")
+	snapDiv := newBaselineSnapshot(mergedDiv)
+	if h, isPriv, ok := snapDiv.ObservedExportHash("C", "B"); !ok || !isPriv || h != "b1" {
+		t.Fatalf("C->B = (%q, %v, %v), want (b1, true, true)", h, isPriv, ok)
+	}
+	if h, _, ok := snapDiv.ObservedExportHash("C", "A"); ok || h != "" {
+		t.Fatalf("C must not acquire false observation of A from donor B->A edge, got (%q, %v)", h, ok)
+	}
+
+	localRevert := &baselineFile{
+		Version: baselineSchemaVersion,
+		Gen:     3,
+		Modules: map[string]baselineRecord{
+			"B": {
+				OleanExportHash: "b1",
+				SourceHash:      "sb1",
+				DepOnly:         true,
+				AllDepsPrivate:  true,
+				LocalDeps:       []string{"A"},
+				HashHistory: []baselineHashSpan{
+					{UntilGen: 2, OleanExportHash: "b2", SourceHash: "sb2"},
+					{UntilGen: 3, OleanExportHash: "b3", SourceHash: "sb3"},
+				},
+			},
+			"A":  {OleanExportHash: "a1", SourceHash: "sa1", DepOnly: true, AllDepsPrivate: true},
+			"C1": {OleanExportHash: "c1", SourceHash: "sc1", CheckedGen: 1, AllDepsPrivate: true, LocalDeps: []string{"B"}},
+			"C2": {OleanExportHash: "c2", SourceHash: "sc2", CheckedGen: 2, AllDepsPrivate: true, LocalDeps: []string{"B"}},
+			"C3": {OleanExportHash: "c3", SourceHash: "sc3", CheckedGen: 3, AllDepsPrivate: true, LocalDeps: []string{"B"}},
+		},
+	}
+	mergedRev := mergeBaselineFiles(donor, localRevert, "", "", false, "")
+	snapRev := newBaselineSnapshot(mergedRev)
+	for _, tc := range []struct {
+		consumer string
+		want     string
+	}{
+		{"C1", "b2"},
+		{"C2", "b3"},
+		{"C3", "b1"},
+	} {
+		if h, isPriv, ok := snapRev.ObservedExportHash(tc.consumer, "B"); !ok || !isPriv || h != tc.want {
+			t.Fatalf("%s->B = (%q, %v, %v), want (%q, true, true)", tc.consumer, h, isPriv, ok, tc.want)
+		}
+	}
+}
+
+func TestBaselineStoreSourceOnlyEditFastPathOnNonModuleChain(t *testing.T) {
+	plan, okMods, resolved := buildSyntheticLayeredPlan(200, 1)
+	wtDir := t.TempDir()
+	layout := &ProjectLayout{OverlayRoot: OverlayDir(wtDir)}
+	plan.Layout = layout
+	hashesPath := filepath.Join(wtDir, "last_hashes.json")
+
+	store := NewBaselineStore()
+	store.Update(layout, plan, okMods, resolved)
+
+	edited := mapsCloneResolved(resolved)
+	baseMod := "Demo.L00.M000"
+	rBase := edited[baseMod]
+	rBase.SourceHash = "source-only-edit-hash"
+	edited[baseMod] = rBase
+	store.Update(layout, plan, map[string]bool{baseMod: true}, edited)
+
+	past := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(hashesPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	NewBaselineStore().Update(layout, plan, okMods, edited)
+	elapsed := time.Since(start)
+	if st, err := os.Stat(hashesPath); err != nil || !st.ModTime().Equal(past) {
+		t.Fatalf("expected source-only edit warm Update to be a no-op for non-proof-printing chain, err=%v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("source-only edit no-op Update took %v, expected linear fast path", elapsed)
+	}
+
+	plan.Levels[199][0].PrintsProofs = true
+	NewBaselineStore().Update(layout, plan, okMods, edited)
+	if st, err := os.Stat(hashesPath); err != nil || st.ModTime().Equal(past) {
+		t.Fatalf("expected proof-printing top consumer to rewrite baseline after upstream source-only edit, err=%v", err)
+	}
+	snap := NewBaselineStore().Load(layout)
+	if h, ok := snap.ObservedSourceHash("Demo.L199.M000", baseMod); !ok || h != "source-only-edit-hash" {
+		t.Fatalf("proof-printing consumer ObservedSourceHash = (%q, %v), want (source-only-edit-hash, true)", h, ok)
 	}
 }
 

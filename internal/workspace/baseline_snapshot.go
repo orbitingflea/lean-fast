@@ -215,15 +215,26 @@ func depsAtGen(r baselineRecord, gen uint64) (localDeps []string, allPriv bool, 
 	return r.LocalDeps, r.AllDepsPrivate, r.ImportAllDeps
 }
 
-func latestChangeGen(r baselineRecord) uint64 {
-	var g uint64
-	if n := len(r.HashHistory); n > 0 {
-		g = r.HashHistory[n-1].UntilGen
+func recordChangeGens(r baselineRecord) (pub, priv, ax, src, deps uint64) {
+	if n := len(r.DepsHistory); n > 0 {
+		deps = r.DepsHistory[n-1].UntilGen
 	}
-	if n := len(r.DepsHistory); n > 0 && r.DepsHistory[n-1].UntilGen > g {
-		g = r.DepsHistory[n-1].UntilGen
+	curPriv := r.effectivePrivateExportHash()
+	for _, sp := range r.HashHistory {
+		if sp.OleanExportHash != r.OleanExportHash {
+			pub = sp.UntilGen
+		}
+		if sp.effectivePrivateExportHash() != curPriv {
+			priv = sp.UntilGen
+		}
+		if sp.AxiomDigest != r.AxiomDigest {
+			ax = sp.UntilGen
+		}
+		if sp.SourceHash != r.SourceHash {
+			src = sp.UntilGen
+		}
 	}
-	return g
+	return pub, priv, ax, src, deps
 }
 
 func reachesAtGen(modules map[string]baselineRecord, consumer, target string, gen uint64, importAllOnly bool) bool {
@@ -639,11 +650,23 @@ func shiftRecordGens(rec baselineRecord, offset uint64) baselineRecord {
 	if rec.CheckedGen > 0 {
 		rec.CheckedGen += offset
 	}
-	for i := range rec.HashHistory {
-		rec.HashHistory[i].UntilGen += offset
+	if len(rec.HashHistory) > 0 {
+		hh := make([]baselineHashSpan, len(rec.HashHistory))
+		for i, sp := range rec.HashHistory {
+			sp.UntilGen += offset
+			hh[i] = sp
+		}
+		rec.HashHistory = hh
 	}
-	for i := range rec.DepsHistory {
-		rec.DepsHistory[i].UntilGen += offset
+	if len(rec.DepsHistory) > 0 {
+		dh := make([]baselineDepsSpan, len(rec.DepsHistory))
+		for i, sp := range rec.DepsHistory {
+			sp.UntilGen += offset
+			sp.LocalDeps = slices.Clone(sp.LocalDeps)
+			sp.ImportAllDeps = slices.Clone(sp.ImportAllDeps)
+			dh[i] = sp
+		}
+		rec.DepsHistory = dh
 	}
 	return rec
 }
@@ -666,10 +689,36 @@ func recordHashesEqual(a, b baselineRecord) bool {
 		a.SourceHash == b.SourceHash
 }
 
+func hashSpanEqual(a, b baselineHashSpan) bool {
+	return a.OleanExportHash == b.OleanExportHash &&
+		a.effectivePrivateExportHash() == b.effectivePrivateExportHash() &&
+		a.AxiomDigest == b.AxiomDigest &&
+		a.SourceHash == b.SourceHash
+}
+
+func hashSpanEqualsRecord(sp baselineHashSpan, rec baselineRecord) bool {
+	return sp.OleanExportHash == rec.OleanExportHash &&
+		sp.effectivePrivateExportHash() == rec.effectivePrivateExportHash() &&
+		sp.AxiomDigest == rec.AxiomDigest &&
+		sp.SourceHash == rec.SourceHash
+}
+
 func recordDepsEqual(a, b baselineRecord) bool {
 	return a.AllDepsPrivate == b.AllDepsPrivate &&
 		slices.Equal(a.LocalDeps, b.LocalDeps) &&
 		slices.Equal(a.ImportAllDeps, b.ImportAllDeps)
+}
+
+func depsSpanEqual(a, b baselineDepsSpan) bool {
+	return a.AllDepsPrivate == b.AllDepsPrivate &&
+		slices.Equal(a.LocalDeps, b.LocalDeps) &&
+		slices.Equal(a.ImportAllDeps, b.ImportAllDeps)
+}
+
+func depsSpanEqualsRecord(sp baselineDepsSpan, rec baselineRecord) bool {
+	return sp.AllDepsPrivate == rec.AllDepsPrivate &&
+		slices.Equal(sp.LocalDeps, rec.LocalDeps) &&
+		slices.Equal(sp.ImportAllDeps, rec.ImportAllDeps)
 }
 
 func appendHashSpan(hist []baselineHashSpan, sp baselineHashSpan) []baselineHashSpan {
@@ -686,6 +735,46 @@ func appendDepsSpan(hist []baselineDepsSpan, sp baselineDepsSpan) []baselineDeps
 		return hist
 	}
 	return append(hist, sp)
+}
+
+func collectReachableDepsAtGen(modules map[string]baselineRecord, mod string, gen uint64) map[string]struct{} {
+	rec, ok := modules[mod]
+	if !ok {
+		return nil
+	}
+	visited := make(map[string]struct{}, len(rec.LocalDeps)+len(rec.ImportAllDeps)+len(rec.UpstreamExportHashes))
+	var queue []string
+	enq := func(deps []string) {
+		for _, d := range deps {
+			if _, seen := visited[d]; !seen {
+				visited[d] = struct{}{}
+				queue = append(queue, d)
+			}
+		}
+	}
+	enq(rec.LocalDeps)
+	enq(rec.ImportAllDeps)
+	for head := 0; head < len(queue); head++ {
+		if dRec, exists := modules[queue[head]]; exists {
+			ld, _, imp := depsAtGen(dRec, gen)
+			enq(ld)
+			enq(imp)
+		}
+	}
+	for d := range rec.UpstreamExportHashes {
+		visited[d] = struct{}{}
+	}
+	for d := range rec.PrivateExportDeps {
+		visited[d] = struct{}{}
+	}
+	for d := range rec.UpstreamAxiomDigests {
+		visited[d] = struct{}{}
+	}
+	for d := range rec.UpstreamSourceHashes {
+		visited[d] = struct{}{}
+	}
+	delete(visited, mod)
+	return visited
 }
 
 func mergeBaselineFiles(
@@ -742,31 +831,39 @@ func mergeBaselineFiles(
 		offset = 1
 	}
 
+	shiftedLocal := make(map[string]baselineRecord, len(filteredLocal))
 	maxGen := offset
-	var shadowedDepOnly map[string]baselineRecord
 	for mod, lrec := range filteredLocal {
-		lrec = shiftRecordGens(lrec, offset)
-		if g := maxRecordGen(lrec); g > maxGen {
+		shifted := shiftRecordGens(lrec, offset)
+		if g := maxRecordGen(shifted); g > maxGen {
 			maxGen = g
 		}
+		shiftedLocal[mod] = shifted
+	}
+
+	var shadowedDepOnly map[string]struct{}
+	for mod, lrec := range shiftedLocal {
 		drec, inDonor := out.Modules[mod]
 		if !inDonor {
+			rec := cloneBaselineRecord(lrec)
 			if donorHasEpoch {
-				lrec.HashHistory = append([]baselineHashSpan{{UntilGen: offset + 1}}, lrec.HashHistory...)
-				lrec.DepsHistory = append([]baselineDepsSpan{{UntilGen: offset + 1}}, lrec.DepsHistory...)
+				rec.HashHistory = append([]baselineHashSpan{{UntilGen: offset + 1}}, rec.HashHistory...)
+				rec.DepsHistory = append([]baselineDepsSpan{{UntilGen: offset + 1}}, rec.DepsHistory...)
 			}
-			out.Modules[mod] = lrec
+			out.Modules[mod] = rec
 			continue
 		}
 		if lrec.DepOnly && !drec.DepOnly {
-			if !recordHashesEqual(lrec, drec) || !recordDepsEqual(lrec, drec) {
+			if !recordHashesEqual(lrec, drec) || !recordDepsEqual(lrec, drec) ||
+				len(lrec.HashHistory) > 0 || len(lrec.DepsHistory) > 0 {
 				if shadowedDepOnly == nil {
-					shadowedDepOnly = make(map[string]baselineRecord)
+					shadowedDepOnly = make(map[string]struct{})
 				}
-				shadowedDepOnly[mod] = lrec
+				shadowedDepOnly[mod] = struct{}{}
 			}
 			continue
 		}
+		rec := cloneBaselineRecord(lrec)
 		if donorHasEpoch {
 			var combinedHash []baselineHashSpan
 			combinedHash = append(combinedHash, drec.HashHistory...)
@@ -777,8 +874,8 @@ func mergeBaselineFiles(
 				AxiomDigest:       drec.AxiomDigest,
 				SourceHash:        drec.SourceHash,
 			})
-			combinedHash = append(combinedHash, lrec.HashHistory...)
-			lrec.HashHistory = combinedHash
+			combinedHash = append(combinedHash, rec.HashHistory...)
+			rec.HashHistory = combinedHash
 
 			var combinedDeps []baselineDepsSpan
 			combinedDeps = append(combinedDeps, drec.DepsHistory...)
@@ -788,76 +885,74 @@ func mergeBaselineFiles(
 				AllDepsPrivate: drec.AllDepsPrivate,
 				ImportAllDeps:  slices.Clone(drec.ImportAllDeps),
 			})
-			combinedDeps = append(combinedDeps, lrec.DepsHistory...)
-			lrec.DepsHistory = combinedDeps
+			combinedDeps = append(combinedDeps, rec.DepsHistory...)
+			rec.DepsHistory = combinedDeps
 		}
-		out.Modules[mod] = lrec
+		out.Modules[mod] = rec
 	}
 
 	if len(shadowedDepOnly) > 0 {
-		localOnly := &baselineFile{Version: baselineSchemaVersion, Gen: maxGen, Modules: make(map[string]baselineRecord, len(filteredLocal))}
-		for mod, lrec := range filteredLocal {
-			localOnly.Modules[mod] = shiftRecordGens(lrec, offset)
-		}
+		localOnly := &baselineFile{Version: baselineSchemaVersion, Gen: maxGen, Modules: shiftedLocal}
 		localSnap := newBaselineSnapshot(localOnly)
-		depsChanged := false
-		for mod, lrec := range shadowedDepOnly {
-			if !recordDepsEqual(lrec, out.Modules[mod]) {
-				depsChanged = true
-				break
+		outSnap := newBaselineSnapshot(out)
+		localSnap.ensureRevGraph()
+		outSnap.ensureRevGraph()
+
+		affected := make(map[string]struct{})
+		markRev := func(rev map[string][]string, root string) {
+			for u := range walkRevMap(rev, root) {
+				affected[u] = struct{}{}
 			}
 		}
-		for mod, rec := range out.Modules {
-			if rec.DepOnly || rec.CheckedGen <= offset {
+		for dep := range shadowedDepOnly {
+			markRev(outSnap.revAll, dep)
+			markRev(outSnap.revImportAll, dep)
+			markRev(localSnap.revAll, dep)
+			markRev(localSnap.revImportAll, dep)
+		}
+
+		for mod := range affected {
+			rec, ok := out.Modules[mod]
+			if !ok || rec.DepOnly || rec.CheckedGen <= offset {
 				continue
 			}
-			var depsToCheck []string
-			if depsChanged {
-				depsToCheck = make([]string, 0, len(localOnly.Modules))
-				for d := range localOnly.Modules {
-					if d != mod {
-						depsToCheck = append(depsToCheck, d)
-					}
-				}
-			} else {
-				depsToCheck = make([]string, 0, len(shadowedDepOnly))
-				for dep := range shadowedDepOnly {
-					depsToCheck = append(depsToCheck, dep)
-				}
-			}
-			changed := false
-			for _, dep := range depsToCheck {
+			reachableDeps := collectReachableDepsAtGen(localOnly.Modules, mod, rec.CheckedGen)
+			var upExp map[string]string
+			var privDeps map[string]bool
+			var upAx map[string]string
+			var upSrc map[string]string
+			for dep := range reachableDeps {
 				if h, isPriv, ok := localSnap.ObservedExportHash(mod, dep); ok {
-					if rec.UpstreamExportHashes == nil {
-						rec.UpstreamExportHashes = make(map[string]string)
+					if upExp == nil {
+						upExp = make(map[string]string)
 					}
-					rec.UpstreamExportHashes[dep] = h
+					upExp[dep] = h
 					if isPriv {
-						if rec.PrivateExportDeps == nil {
-							rec.PrivateExportDeps = make(map[string]bool)
+						if privDeps == nil {
+							privDeps = make(map[string]bool)
 						}
-						rec.PrivateExportDeps[dep] = true
+						privDeps[dep] = true
 					}
-					changed = true
 				}
 				if ax, ok := localSnap.ObservedAxiomDigest(mod, dep); ok {
-					if rec.UpstreamAxiomDigests == nil {
-						rec.UpstreamAxiomDigests = make(map[string]string)
+					if upAx == nil {
+						upAx = make(map[string]string)
 					}
-					rec.UpstreamAxiomDigests[dep] = ax
-					changed = true
+					upAx[dep] = ax
 				}
 				if src, ok := localSnap.ObservedSourceHash(mod, dep); ok {
-					if rec.UpstreamSourceHashes == nil {
-						rec.UpstreamSourceHashes = make(map[string]string)
+					if upSrc == nil {
+						upSrc = make(map[string]string)
 					}
-					rec.UpstreamSourceHashes[dep] = src
-					changed = true
+					upSrc[dep] = src
 				}
 			}
-			if changed {
-				out.Modules[mod] = rec
-			}
+			rec.UpstreamExportHashes = upExp
+			rec.PrivateExportDeps = privDeps
+			rec.UpstreamAxiomDigests = upAx
+			rec.UpstreamSourceHashes = upSrc
+			rec.CheckedGen = 0
+			out.Modules[mod] = rec
 		}
 	}
 
@@ -870,6 +965,49 @@ func mergeBaselineFiles(
 	return out
 }
 
+func wordRangeMask(wordIdx, lo, hi int) uint64 {
+	wStart := wordIdx * 64
+	wEnd := wStart + 64
+	if hi <= wStart || lo >= wEnd {
+		return 0
+	}
+	startBit := 0
+	if lo > wStart {
+		startBit = lo - wStart
+	}
+	endBit := 64
+	if hi < wEnd {
+		endBit = hi - wStart
+	}
+	if endBit-startBit >= 64 {
+		return ^uint64(0)
+	}
+	return ((uint64(1) << (endBit - startBit)) - 1) << startBit
+}
+
+func hasBitInRange(bits []uint64, lo, hi int) bool {
+	if lo >= hi {
+		return false
+	}
+	wLo := lo / 64
+	wHi := (hi - 1) / 64
+	for w := wLo; w <= wHi; w++ {
+		if bits[w]&wordRangeMask(w, lo, hi) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAnyBit(bits []uint64) bool {
+	for _, v := range bits {
+		if v != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func gcBaselineFile(f *baselineFile) {
 	if f == nil || len(f.Modules) == 0 {
 		if f != nil {
@@ -877,55 +1015,230 @@ func gcBaselineFile(f *baselineFile) {
 		}
 		return
 	}
-	var minGen uint64
+	hasHistory := false
 	hasDepOnly := false
+	genSet := make(map[uint64]struct{})
 	for _, rec := range f.Modules {
+		if len(rec.HashHistory) > 0 || len(rec.DepsHistory) > 0 {
+			hasHistory = true
+		}
 		if rec.DepOnly {
 			hasDepOnly = true
 			continue
 		}
-		if rec.CheckedGen > 0 && (minGen == 0 || rec.CheckedGen < minGen) {
-			minGen = rec.CheckedGen
+		if rec.CheckedGen > 0 {
+			genSet[rec.CheckedGen] = struct{}{}
 		}
 	}
-	if minGen > 0 {
-		for mod, rec := range f.Modules {
-			changed := false
-			if len(rec.HashHistory) > 0 {
-				kept := rec.HashHistory[:0]
-				for _, sp := range rec.HashHistory {
-					if sp.UntilGen > minGen {
-						kept = append(kept, sp)
-					} else {
-						changed = true
-					}
-				}
-				if len(kept) == 0 {
+	if !hasHistory && !hasDepOnly {
+		return
+	}
+
+	if hasHistory {
+		if len(genSet) == 0 {
+			for mod, rec := range f.Modules {
+				if len(rec.HashHistory) > 0 || len(rec.DepsHistory) > 0 {
 					rec.HashHistory = nil
-				} else if changed {
-					rec.HashHistory = slices.Clone(kept)
+					rec.DepsHistory = nil
+					f.Modules[mod] = rec
 				}
 			}
-			if len(rec.DepsHistory) > 0 {
-				kept := rec.DepsHistory[:0]
-				for _, sp := range rec.DepsHistory {
-					if sp.UntilGen > minGen {
-						kept = append(kept, sp)
-					} else {
-						changed = true
+		} else {
+			gens := make([]uint64, 0, len(genSet))
+			for g := range genSet {
+				gens = append(gens, g)
+			}
+			slices.Sort(gens)
+			genIdx := make(map[uint64]int, len(gens))
+			for i, g := range gens {
+				genIdx[g] = i
+			}
+
+			nMods := len(f.Modules)
+			idToMod := make([]string, 0, nMods)
+			modToID := make(map[string]int, nMods)
+			for mod := range f.Modules {
+				modToID[mod] = len(idToMod)
+				idToMod = append(idToMod, mod)
+			}
+
+			words := (len(gens) + 63) / 64
+			seenSlab := make([]uint64, nMods*words)
+			pendSlab := make([]uint64, nMods*words)
+			inQueue := make([]bool, nMods)
+			queue := make([]int, 0, nMods)
+
+			pushBit := func(dstID, bit int) {
+				w := bit / 64
+				m := uint64(1) << (bit % 64)
+				idx := dstID*words + w
+				if seenSlab[idx]&m == 0 {
+					seenSlab[idx] |= m
+					pendSlab[idx] |= m
+					if !inQueue[dstID] {
+						inQueue[dstID] = true
+						queue = append(queue, dstID)
 					}
 				}
-				if len(kept) == 0 {
-					rec.DepsHistory = nil
-				} else if changed {
-					rec.DepsHistory = slices.Clone(kept)
+			}
+
+			for _, rec := range f.Modules {
+				if rec.DepOnly || rec.CheckedGen == 0 {
+					continue
+				}
+				bit := genIdx[rec.CheckedGen]
+				for _, d := range rec.LocalDeps {
+					if dID, ok := modToID[d]; ok {
+						pushBit(dID, bit)
+					}
+				}
+				for _, d := range rec.ImportAllDeps {
+					if dID, ok := modToID[d]; ok {
+						pushBit(dID, bit)
+					}
 				}
 			}
-			if changed {
-				f.Modules[mod] = rec
+
+			delta := make([]uint64, words)
+			propagateRange := func(deps []string, lo, hi int) {
+				if lo >= hi || len(deps) == 0 {
+					return
+				}
+				wLo := lo / 64
+				wHi := (hi - 1) / 64
+				any := false
+				for w := wLo; w <= wHi; w++ {
+					if delta[w]&wordRangeMask(w, lo, hi) != 0 {
+						any = true
+						break
+					}
+				}
+				if !any {
+					return
+				}
+				for _, d := range deps {
+					dID, ok := modToID[d]
+					if !ok {
+						continue
+					}
+					added := false
+					base := dID * words
+					for w := wLo; w <= wHi; w++ {
+						add := (delta[w] & wordRangeMask(w, lo, hi)) &^ seenSlab[base+w]
+						if add != 0 {
+							seenSlab[base+w] |= add
+							pendSlab[base+w] |= add
+							added = true
+						}
+					}
+					if added && !inQueue[dID] {
+						inQueue[dID] = true
+						queue = append(queue, dID)
+					}
+				}
+			}
+
+			for head := 0; head < len(queue); head++ {
+				u := queue[head]
+				inQueue[u] = false
+				base := u * words
+				copy(delta, pendSlab[base:base+words])
+				clear(pendSlab[base : base+words])
+				rec := f.Modules[idToMod[u]]
+				if len(rec.DepsHistory) == 0 {
+					propagateRange(rec.LocalDeps, 0, len(gens))
+					propagateRange(rec.ImportAllDeps, 0, len(gens))
+					continue
+				}
+				var prevUntil uint64
+				for _, sp := range rec.DepsHistory {
+					lo, _ := slices.BinarySearch(gens, prevUntil)
+					hi, _ := slices.BinarySearch(gens, sp.UntilGen)
+					propagateRange(sp.LocalDeps, lo, hi)
+					propagateRange(sp.ImportAllDeps, lo, hi)
+					prevUntil = sp.UntilGen
+				}
+				lo, _ := slices.BinarySearch(gens, prevUntil)
+				propagateRange(rec.LocalDeps, lo, len(gens))
+				propagateRange(rec.ImportAllDeps, lo, len(gens))
+			}
+
+			for id, mod := range idToMod {
+				rec := f.Modules[mod]
+				bits := seenSlab[id*words : (id+1)*words]
+				changed := false
+				if len(rec.HashHistory) > 0 {
+					kept := make([]baselineHashSpan, 0, len(rec.HashHistory))
+					var prevUntil uint64
+					for _, sp := range rec.HashHistory {
+						lo, _ := slices.BinarySearch(gens, prevUntil)
+						hi, _ := slices.BinarySearch(gens, sp.UntilGen)
+						prevUntil = sp.UntilGen
+						if !hasBitInRange(bits, lo, hi) {
+							changed = true
+							continue
+						}
+						if n := len(kept); n > 0 && hashSpanEqual(kept[n-1], sp) {
+							kept[n-1] = sp
+							changed = true
+							continue
+						}
+						kept = append(kept, sp)
+					}
+					for len(kept) > 0 && hashSpanEqualsRecord(kept[len(kept)-1], rec) {
+						kept = kept[:len(kept)-1]
+						changed = true
+					}
+					if len(kept) == 0 {
+						rec.HashHistory = nil
+					} else if changed {
+						rec.HashHistory = kept
+					}
+				}
+				if len(rec.DepsHistory) > 0 {
+					kept := make([]baselineDepsSpan, 0, len(rec.DepsHistory))
+					var prevUntil uint64
+					for _, sp := range rec.DepsHistory {
+						lo, _ := slices.BinarySearch(gens, prevUntil)
+						hi, _ := slices.BinarySearch(gens, sp.UntilGen)
+						prevUntil = sp.UntilGen
+						if !hasBitInRange(bits, lo, hi) {
+							changed = true
+							continue
+						}
+						if n := len(kept); n > 0 && depsSpanEqual(kept[n-1], sp) {
+							kept[n-1] = sp
+							changed = true
+							continue
+						}
+						kept = append(kept, sp)
+					}
+					for len(kept) > 0 && depsSpanEqualsRecord(kept[len(kept)-1], rec) {
+						kept = kept[:len(kept)-1]
+						changed = true
+					}
+					if len(kept) == 0 {
+						rec.DepsHistory = nil
+					} else if changed {
+						rec.DepsHistory = kept
+					}
+				}
+				if changed {
+					f.Modules[mod] = rec
+				}
+			}
+
+			if hasDepOnly {
+				for id, mod := range idToMod {
+					if f.Modules[mod].DepOnly && !hasAnyBit(seenSlab[id*words:(id+1)*words]) {
+						delete(f.Modules, mod)
+					}
+				}
+				return
 			}
 		}
 	}
+
 	if !hasDepOnly {
 		return
 	}
@@ -938,7 +1251,7 @@ func gcBaselineFile(f *baselineFile) {
 		}
 	}
 	for mod, rec := range f.Modules {
-		if !rec.DepOnly {
+		if !rec.DepOnly && rec.CheckedGen > 0 {
 			enqueue(mod)
 		}
 	}

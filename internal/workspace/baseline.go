@@ -576,6 +576,9 @@ func snapshotMatchesModule(
 			expDeps[d] = true
 		}
 	}
+	var allReach map[string]struct{}
+	var privReach map[string]struct{}
+	var prevLocalSet map[string]struct{}
 	if prev.CheckedGen > 0 {
 		if prev.InspectsAxioms != info.inspectsAxioms ||
 			prev.PrintsProofs != info.printsProofs ||
@@ -585,55 +588,165 @@ func snapshotMatchesModule(
 			return false
 		}
 		if snap.file != nil {
-			visited := make(map[string]struct{}, len(pm.TransitiveDeps)+4)
+			allReach = make(map[string]struct{}, len(pm.TransitiveDeps)+4)
 			var queue []string
-			enq := func(deps []string) {
+			enqAll := func(deps []string) {
 				for _, d := range deps {
-					if _, seen := visited[d]; !seen {
-						visited[d] = struct{}{}
+					if _, seen := allReach[d]; !seen {
+						allReach[d] = struct{}{}
 						queue = append(queue, d)
 					}
 				}
 			}
-			enq(prev.LocalDeps)
+			enqAll(prev.LocalDeps)
 			for head := 0; head < len(queue); head++ {
 				if dRec, ok := snap.file.Modules[queue[head]]; ok {
 					ld, _, _ := depsAtGen(dRec, prev.CheckedGen)
-					enq(ld)
+					enqAll(ld)
 				}
 			}
-			transSet := make(map[string]struct{}, len(pm.TransitiveDeps))
-			for _, td := range pm.TransitiveDeps {
-				transSet[td] = struct{}{}
-			}
-			for d := range visited {
-				if _, inExp := expDeps[d]; !inExp {
-					if _, _, hasExp := snap.ObservedExportHash(pm.Module, d); hasExp {
-						return false
-					}
+			if !prev.AllDepsPrivate {
+				prevLocalSet = make(map[string]struct{}, len(prev.LocalDeps))
+				for _, d := range prev.LocalDeps {
+					prevLocalSet[d] = struct{}{}
 				}
-				if _, inTrans := transSet[d]; !inTrans {
-					if prev.InspectsAxioms {
-						if _, hasAx := snap.ObservedAxiomDigest(pm.Module, d); hasAx {
-							return false
+				if len(prev.ImportAllDeps) > 0 {
+					privReach = make(map[string]struct{}, len(prev.ImportAllDeps)*2)
+					pQueue := make([]string, 0, len(prev.ImportAllDeps))
+					enqPriv := func(deps []string) {
+						for _, d := range deps {
+							if _, seen := privReach[d]; !seen {
+								privReach[d] = struct{}{}
+								pQueue = append(pQueue, d)
+							}
 						}
 					}
-					if prev.PrintsProofs {
-						if _, hasSrc := snap.ObservedSourceHash(pm.Module, d); hasSrc {
-							return false
+					enqPriv(prev.ImportAllDeps)
+					for head := 0; head < len(pQueue); head++ {
+						if dRec, ok := snap.file.Modules[pQueue[head]]; ok {
+							_, _, imp := depsAtGen(dRec, prev.CheckedGen)
+							enqPriv(imp)
 						}
 					}
 				}
 			}
 		}
 	}
+
+	obsExp := func(d string) (string, bool, bool) {
+		if h := prev.UpstreamExportHashes[d]; h != "" {
+			return h, prev.PrivateExportDeps[d], true
+		}
+		if prev.CheckedGen == 0 || snap.file == nil {
+			return "", false, false
+		}
+		depRec, ok := snap.file.Modules[d]
+		if !ok {
+			return "", false, false
+		}
+		if prev.AllDepsPrivate {
+			if _, in := allReach[d]; in {
+				_, priv, _, _ := hashAtGen(depRec, prev.CheckedGen)
+				return priv, true, priv != ""
+			}
+			return "", false, false
+		}
+		if _, in := privReach[d]; in {
+			_, priv, _, _ := hashAtGen(depRec, prev.CheckedGen)
+			return priv, true, priv != ""
+		}
+		if _, in := prevLocalSet[d]; in {
+			pub, _, _, _ := hashAtGen(depRec, prev.CheckedGen)
+			return pub, false, pub != ""
+		}
+		return "", false, false
+	}
+	obsAx := func(d string) (string, bool) {
+		if h := prev.UpstreamAxiomDigests[d]; h != "" {
+			return h, true
+		}
+		if prev.CheckedGen == 0 || !prev.InspectsAxioms || snap.file == nil {
+			return "", false
+		}
+		if _, in := allReach[d]; in {
+			if depRec, ok := snap.file.Modules[d]; ok {
+				_, _, ax, _ := hashAtGen(depRec, prev.CheckedGen)
+				return ax, ax != ""
+			}
+		}
+		return "", false
+	}
+	obsSrc := func(d string) (string, bool) {
+		if h := prev.UpstreamSourceHashes[d]; h != "" {
+			return h, true
+		}
+		if prev.CheckedGen == 0 || !prev.PrintsProofs || snap.file == nil {
+			return "", false
+		}
+		if _, in := allReach[d]; in {
+			if depRec, ok := snap.file.Modules[d]; ok {
+				_, _, _, src := hashAtGen(depRec, prev.CheckedGen)
+				return src, src != ""
+			}
+		}
+		return "", false
+	}
+
+	if prev.CheckedGen > 0 {
+		transSet := make(map[string]struct{}, len(pm.TransitiveDeps))
+		for _, td := range pm.TransitiveDeps {
+			transSet[td] = struct{}{}
+		}
+		for d := range allReach {
+			if _, inExp := expDeps[d]; !inExp {
+				if _, _, hasExp := obsExp(d); hasExp {
+					return false
+				}
+			}
+			if _, inTrans := transSet[d]; !inTrans {
+				if prev.InspectsAxioms {
+					if _, hasAx := obsAx(d); hasAx {
+						return false
+					}
+				}
+				if prev.PrintsProofs {
+					if _, hasSrc := obsSrc(d); hasSrc {
+						return false
+					}
+				}
+			}
+		}
+		for d := range privReach {
+			if _, inExp := expDeps[d]; !inExp {
+				if _, _, hasExp := obsExp(d); hasExp {
+					return false
+				}
+			}
+		}
+		for d := range prev.UpstreamExportHashes {
+			if _, inExp := expDeps[d]; !inExp {
+				return false
+			}
+		}
+		for d := range prev.UpstreamAxiomDigests {
+			if _, inTrans := transSet[d]; !inTrans {
+				return false
+			}
+		}
+		for d := range prev.UpstreamSourceHashes {
+			if _, inTrans := transSet[d]; !inTrans {
+				return false
+			}
+		}
+	}
+
 	for d, wantPriv := range expDeps {
 		dr, ok := resolved[d]
 		wantHash := ""
 		if ok {
 			wantHash = EffectiveUpstreamExportHash(pm, d, dr)
 		}
-		gotHash, gotPriv, hasGot := snap.ObservedExportHash(pm.Module, d)
+		gotHash, gotPriv, hasGot := obsExp(d)
 		if wantHash == "" {
 			if hasGot {
 				return false
@@ -678,7 +791,7 @@ func snapshotMatchesModule(
 			}
 			seenAx[td] = struct{}{}
 			if r, ok := resolved[td]; ok && r.AxiomDigest != "" {
-				gotAx, okAx := snap.ObservedAxiomDigest(pm.Module, td)
+				gotAx, okAx := obsAx(td)
 				if !okAx || gotAx != r.AxiomDigest {
 					return false
 				}
@@ -701,7 +814,7 @@ func snapshotMatchesModule(
 		}
 		seenSrc[td] = struct{}{}
 		if r, ok := resolved[td]; ok && r.SourceHash != "" {
-			gotSrc, okSrc := snap.ObservedSourceHash(pm.Module, td)
+			gotSrc, okSrc := obsSrc(td)
 			if !okSrc || gotSrc != r.SourceHash {
 				return false
 			}
@@ -849,10 +962,20 @@ func (b *BaselineStore) Update(
 	}
 
 	var subtreeMatch map[string]bool
-	var subtreeMaxChg map[string]uint64
+	var nodePubChg map[string]uint64
+	var subDepsChg map[string]uint64
+	var subPrivChg map[string]uint64
+	var subImpAllChg map[string]uint64
+	var subAxChg map[string]uint64
+	var subSrcChg map[string]uint64
 	if existed && existing.Version == baselineSchemaVersion {
 		subtreeMatch = make(map[string]bool, totalPlanned)
-		subtreeMaxChg = make(map[string]uint64, totalPlanned)
+		nodePubChg = make(map[string]uint64, totalPlanned)
+		subDepsChg = make(map[string]uint64, totalPlanned)
+		subPrivChg = make(map[string]uint64, totalPlanned)
+		subImpAllChg = make(map[string]uint64, totalPlanned)
+		subAxChg = make(map[string]uint64, totalPlanned)
+		subSrcChg = make(map[string]uint64, totalPlanned)
 		for _, mod := range orderedMods {
 			info := infos[mod]
 			rec, hasRec := existing.Modules[mod]
@@ -865,21 +988,65 @@ func (b *BaselineStore) Update(
 				slices.Equal(rec.LocalDeps, info.localDeps) &&
 				slices.Equal(rec.ImportAllDeps, info.importAllDeps)
 			subMatch := selfMatch
-			var maxChg uint64
+			var pub, priv, ax, src, deps uint64
 			if hasRec {
-				maxChg = latestChangeGen(rec)
+				pub, priv, ax, src, deps = recordChangeGens(rec)
 			}
+			sDeps, sPriv, sAx, sSrc := deps, priv, ax, src
 			for _, d := range info.localDeps {
 				if !subtreeMatch[d] {
 					subMatch = false
 				}
-				if subtreeMaxChg[d] > maxChg {
-					maxChg = subtreeMaxChg[d]
-				}
+				sDeps = max(sDeps, subDepsChg[d])
+				sPriv = max(sPriv, subPrivChg[d])
+				sAx = max(sAx, subAxChg[d])
+				sSrc = max(sSrc, subSrcChg[d])
+			}
+			sImpAll := max(priv, deps)
+			for _, d := range info.importAllDeps {
+				sImpAll = max(sImpAll, subImpAllChg[d])
 			}
 			subtreeMatch[mod] = subMatch
-			subtreeMaxChg[mod] = maxChg
+			nodePubChg[mod] = pub
+			subDepsChg[mod] = sDeps
+			subPrivChg[mod] = sPriv
+			subImpAllChg[mod] = sImpAll
+			subAxChg[mod] = sAx
+			subSrcChg[mod] = sSrc
 		}
+	}
+
+	canCompactLegacy := func(info plannedBaselineInfo) bool {
+		if info.irregularPriv {
+			return false
+		}
+		checkDep := func(d string) bool {
+			if okMods[d] {
+				return true
+			}
+			dRec, exists := existing.Modules[d]
+			if !exists || dRec.DepOnly {
+				return true
+			}
+			dInfo, hasPlan := infos[d]
+			if !hasPlan {
+				return true
+			}
+			return dRec.AllDepsPrivate == dInfo.allPriv &&
+				slices.Equal(dRec.LocalDeps, dInfo.localDeps) &&
+				slices.Equal(dRec.ImportAllDeps, dInfo.importAllDeps)
+		}
+		for _, d := range info.localDeps {
+			if !checkDep(d) {
+				return false
+			}
+		}
+		for _, d := range info.pm.TransitiveDeps {
+			if !checkDep(d) {
+				return false
+			}
+		}
+		return true
 	}
 
 	var existingSnap *BaselineSnapshot
@@ -900,20 +1067,47 @@ func (b *BaselineStore) Update(
 			continue
 		}
 		prev, hasPrev := existing.Modules[mod]
-		if existed && hasPrev && !prev.DepOnly {
+		if existed && hasPrev && !prev.DepOnly && !(prev.CheckedGen == 0 && canCompactLegacy(info)) {
 			if subtreeMatch != nil &&
 				!prev.hasOverrides() &&
 				!info.irregularPriv &&
+				!(len(info.localDeps) == 0 && len(info.pm.TransitiveDeps) > 0) &&
 				prev.CheckedGen > 0 &&
 				prev.GitHead == head &&
 				prev.CleanGitHead == cleanHead &&
 				prev.InspectsAxioms == info.inspectsAxioms &&
 				prev.PrintsProofs == info.printsProofs &&
-				subtreeMatch[mod] &&
-				prev.CheckedGen >= subtreeMaxChg[mod] {
-				continue
-			}
-			if snapshotMatchesModule(getExistingSnap(), prev, info, resolved, head, cleanHead) {
+				subtreeMatch[mod] {
+				var reqGen uint64
+				if info.allPriv {
+					for _, d := range info.localDeps {
+						reqGen = max(reqGen, subDepsChg[d], subPrivChg[d])
+					}
+				} else {
+					for _, d := range info.localDeps {
+						reqGen = max(reqGen, nodePubChg[d])
+					}
+					for _, d := range info.importAllDeps {
+						reqGen = max(reqGen, subImpAllChg[d])
+					}
+				}
+				if info.inspectsAxioms {
+					for _, d := range info.localDeps {
+						reqGen = max(reqGen, subDepsChg[d], subAxChg[d])
+					}
+				}
+				if info.printsProofs {
+					for _, d := range info.localDeps {
+						reqGen = max(reqGen, subDepsChg[d], subSrcChg[d])
+					}
+				}
+				if prev.CheckedGen >= reqGen {
+					continue
+				}
+				if snapshotMatchesModule(getExistingSnap(), prev, info, resolved, head, cleanHead) {
+					continue
+				}
+			} else if snapshotMatchesModule(getExistingSnap(), prev, info, resolved, head, cleanHead) {
 				continue
 			}
 		}
