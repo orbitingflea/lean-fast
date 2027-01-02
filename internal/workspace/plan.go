@@ -97,6 +97,12 @@ type PlannedModule struct {
 	PreResolvedCASKey      string                       `json:"pre_resolved_cas_key,omitempty"`
 	preResolvedProof       *preResolvedCASProof
 	plannedPreResolved     *preResolvedArtHashes
+	derivedPrivateExact    bool
+	derivedAllPrivate      bool
+	derivedIsModule        bool
+	derivedLocalLen        int
+	derivedTransLen        int
+	derivedPrivLen         int
 }
 
 type preResolvedArtHashes struct {
