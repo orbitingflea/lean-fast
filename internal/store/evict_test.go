@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -1161,5 +1162,300 @@ func TestTempModuleRelDirsQueryUsesCoveringIndex(t *testing.T) {
 	}
 	if strings.Count(joined, "USING COVERING INDEX idx_modules_rel_dir") != 2 {
 		t.Fatalf("expected 2 covering index searches on idx_modules_rel_dir:\n%s", joined)
+	}
+}
+
+func TestEnforceBudgetPrepareModuleEvictionDeferredUntilNeeded(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock(66_000_000)
+	s, err := Open(t.TempDir(), WithNow(clk.Now), WithTouchInterval(0), WithOrphanTempGrace(0), WithExactWalkInterval(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	modAlloc := writeModuleBundle(t, s, "aa/mod1", 1, 128*1024)
+	if err := s.RegisterModule(ctx, "mod1", "aa/mod1", modAlloc); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Minute)
+	if err := s.PutProof(ctx, "p1", makeBlob(2, 128*1024)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.walCheckpointTruncate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	calls := 0
+	prepTrue := func(context.Context) bool {
+		calls++
+		return true
+	}
+
+	repExact, err := s.EnforceBudgetWithOptions(ctx, 64<<20, clk.Now(), BudgetOptions{PrepareModuleEviction: prepTrue})
+	if err != nil {
+		t.Fatalf("under-budget exact walk: %v", err)
+	}
+	if calls != 0 || repExact.EvictedCount != 0 {
+		t.Fatalf("under-budget exact walk: calls=%d rep=%+v, want 0 calls and 0 evictions", calls, repExact)
+	}
+
+	clk.Advance(5 * time.Minute)
+	repFast, err := s.EnforceBudgetWithOptions(ctx, 64<<20, clk.Now(), BudgetOptions{PrepareModuleEviction: prepTrue})
+	if err != nil {
+		t.Fatalf("under-budget fast path: %v", err)
+	}
+	if calls != 0 || repFast.EvictedCount != 0 {
+		t.Fatalf("under-budget fast path: calls=%d rep=%+v, want 0 calls and 0 evictions", calls, repFast)
+	}
+
+	clk.Advance(time.Minute)
+	for i := range 8 {
+		if err := s.PutProof(ctx, fmt.Sprintf("slack-%d", i), makeBlob(uint64(10+i), 64*1024)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.walCheckpointTruncate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	bloatedBytes, err := s.liveDiskBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 8 {
+		if err := s.DeleteProof(ctx, fmt.Sprintf("slack-%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	freelistBudget := bloatedBytes - 256*1024
+	repFreelist, err := s.EnforceBudgetWithOptions(ctx, freelistBudget, clk.Now(), BudgetOptions{PrepareModuleEviction: prepTrue})
+	if err != nil {
+		t.Fatalf("freelist reclaim: %v", err)
+	}
+	if calls != 0 || repFreelist.EvictedCount != 0 || repFreelist.DiskBytesAfter > freelistBudget {
+		t.Fatalf("freelist reclaim: calls=%d rep=%+v budget=%d", calls, repFreelist, freelistBudget)
+	}
+
+	clk.Advance(2 * time.Hour)
+	unregOrphan := filepath.Join(s.ModulesDir(), "bb", "orphan_mod")
+	if err := os.MkdirAll(unregOrphan, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unregOrphan, "module.olean"), makeBlob(20, 128*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var prevWalk int64
+	if err := s.readDB.QueryRowContext(ctx, `SELECT last_exact_walk_unix FROM eviction_counters WHERE id = 1`).Scan(&prevWalk); err != nil {
+		t.Fatal(err)
+	}
+
+	denyCalls := 0
+	repDeny, err := s.EnforceBudgetWithOptions(ctx, 1, clk.Now(), BudgetOptions{
+		PrepareModuleEviction: func(context.Context) bool {
+			denyCalls++
+			return false
+		},
+	})
+	if err != nil {
+		t.Fatalf("denied module eviction: %v", err)
+	}
+	if denyCalls != 1 || repDeny.EvictedModules != 0 || repDeny.EvictedProofs != 1 {
+		t.Fatalf("denied module eviction: calls=%d rep=%+v", denyCalls, repDeny)
+	}
+	if ok, err := s.HasModule(ctx, "mod1"); err != nil || !ok {
+		t.Fatalf("mod1 lost when PrepareModuleEviction denied: ok=%v err=%v", ok, err)
+	}
+	if _, err := os.Stat(filepath.Join(unregOrphan, "module.olean")); err != nil {
+		t.Fatalf("orphan removed when PrepareModuleEviction denied: %v", err)
+	}
+	var walkAfterDeny int64
+	if err := s.readDB.QueryRowContext(ctx, `SELECT last_exact_walk_unix FROM eviction_counters WHERE id = 1`).Scan(&walkAfterDeny); err != nil {
+		t.Fatal(err)
+	}
+	if walkAfterDeny != prevWalk {
+		t.Fatalf("last_exact_walk_unix updated on denied module eviction: got %d, want %d", walkAfterDeny, prevWalk)
+	}
+
+	skipCalls := 0
+	if _, err := s.EnforceBudgetWithOptions(ctx, 1, clk.Now(), BudgetOptions{
+		SkipModules: true,
+		PrepareModuleEviction: func(context.Context) bool {
+			skipCalls++
+			return true
+		},
+	}); err != nil {
+		t.Fatalf("SkipModules with PrepareModuleEviction: %v", err)
+	}
+	if skipCalls != 0 {
+		t.Fatalf("PrepareModuleEviction called %d times when SkipModules=true, want 0", skipCalls)
+	}
+
+	cancelCtx, cancel := context.WithCancel(ctx)
+	repCancel, err := s.EnforceBudgetWithOptions(cancelCtx, 1, clk.Now(), BudgetOptions{
+		PrepareModuleEviction: func(context.Context) bool {
+			cancel()
+			return false
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled PrepareModuleEviction err = %v (rep=%+v), want context.Canceled", err, repCancel)
+	}
+
+	repGrant, err := s.EnforceBudgetWithOptions(ctx, 1, clk.Now(), BudgetOptions{PrepareModuleEviction: prepTrue})
+	if err != nil {
+		t.Fatalf("granted module eviction: %v", err)
+	}
+	if calls != 1 || repGrant.EvictedModules != 1 {
+		t.Fatalf("granted module eviction: calls=%d rep=%+v", calls, repGrant)
+	}
+	if _, err := os.Stat(unregOrphan); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("orphan not swept after PrepareModuleEviction granted: %v", err)
+	}
+	var walkAfterGrant int64
+	if err := s.readDB.QueryRowContext(ctx, `SELECT last_exact_walk_unix FROM eviction_counters WHERE id = 1`).Scan(&walkAfterGrant); err != nil {
+		t.Fatal(err)
+	}
+	if walkAfterGrant != clk.Now().Unix() {
+		t.Fatalf("last_exact_walk_unix = %d, want %d", walkAfterGrant, clk.Now().Unix())
+	}
+}
+
+func TestEnforceBudgetPrepareModuleEvictionReMeasuresAfterUpgrade(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock(67_000_000)
+	dir := t.TempDir()
+	s, err := Open(dir, WithNow(clk.Now), WithTouchInterval(0), WithOrphanTempGrace(time.Hour), WithExactWalkInterval(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	peer, err := Open(dir, WithNow(clk.Now), WithTouchInterval(0), WithOrphanTempGrace(time.Hour), WithExactWalkInterval(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = peer.Close() }()
+
+	if err := s.PutProof(ctx, "p-old", makeBlob(1, 128*1024)); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Minute)
+	mod1Alloc := writeModuleBundle(t, s, "aa/mod1", 2, 128*1024)
+	if err := s.RegisterModule(ctx, "mod1", "aa/mod1", mod1Alloc); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.walCheckpointTruncate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	beforeBytes, err := s.liveDiskBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	budget := beforeBytes - 32*1024
+	rep, err := s.EnforceBudgetWithOptions(ctx, budget, clk.Now(), BudgetOptions{
+		PrepareModuleEviction: func(context.Context) bool {
+			clk.Advance(time.Minute)
+			mod2Alloc := writeModuleBundle(t, peer, "bb/mod2", 3, 128*1024)
+			if err := peer.RegisterModule(ctx, "mod2", "bb/mod2", mod2Alloc); err != nil {
+				t.Errorf("peer RegisterModule: %v", err)
+				return false
+			}
+			return true
+		},
+	})
+	if err != nil {
+		t.Fatalf("EnforceBudgetWithOptions: %v", err)
+	}
+	if rep.DiskBytesAfter > budget {
+		t.Fatalf("DiskBytesAfter = %d, want <= %d after concurrent module publication", rep.DiskBytesAfter, budget)
+	}
+	liveAfter, err := s.liveDiskBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if liveAfter > budget {
+		t.Fatalf("liveDiskBytes = %d, want <= %d", liveAfter, budget)
+	}
+	if ok, err := s.HasModule(ctx, "mod1"); err != nil || ok {
+		t.Fatalf("expected older mod1 evicted after peer published mod2: ok=%v err=%v", ok, err)
+	}
+	if ok, err := s.HasModule(ctx, "mod2"); err != nil || !ok {
+		t.Fatalf("expected newer peer mod2 preserved: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestEnforceBudgetPrepareModuleEvictionRetriesWALAfterUpgrade(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock(68_000_000)
+	dir := t.TempDir()
+	s, err := Open(dir, WithNow(clk.Now), WithTouchInterval(0), WithOrphanTempGrace(0), WithExactWalkInterval(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	if err := s.PutProof(ctx, "p-keep", makeBlob(1, 64*1024)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.walCheckpointTruncate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	baseBytes, err := s.liveDiskBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.writeDB.ExecContext(ctx, `PRAGMA busy_timeout = 50;`); err != nil {
+		t.Fatal(err)
+	}
+	pinDB, err := sql.Open("sqlite", buildDSN(s.DBPath(), true, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pinDB.Close() }()
+	pinTx, err := pinDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dummy int
+	if err := pinTx.QueryRowContext(ctx, `SELECT COUNT(*) FROM proofs`).Scan(&dummy); err != nil {
+		_ = pinTx.Rollback()
+		t.Fatal(err)
+	}
+	defer func() { _ = pinTx.Rollback() }()
+
+	if err := s.PutProof(ctx, "p-temp", makeBlob(2, 512*1024)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteProof(ctx, "p-temp"); err != nil {
+		t.Fatal(err)
+	}
+	bloatedBytes, err := s.liveDiskBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := baseBytes + 64*1024
+	if bloatedBytes <= budget {
+		t.Fatalf("setup: bloatedBytes=%d want > budget=%d", bloatedBytes, budget)
+	}
+
+	rep, err := s.EnforceBudgetWithOptions(ctx, budget, clk.Now(), BudgetOptions{
+		PrepareModuleEviction: func(context.Context) bool {
+			_ = pinTx.Rollback()
+			return true
+		},
+	})
+	if err != nil {
+		t.Fatalf("EnforceBudgetWithOptions: %v", err)
+	}
+	if rep.EvictedCount != 0 {
+		t.Fatalf("EvictedCount = %d, want 0 after WAL unpinned on upgrade", rep.EvictedCount)
+	}
+	if rep.DiskBytesAfter > budget {
+		t.Fatalf("DiskBytesAfter = %d, want <= %d", rep.DiskBytesAfter, budget)
+	}
+	if _, ok, err := s.GetProof(ctx, "p-keep"); err != nil || !ok {
+		t.Fatalf("p-keep lost after WAL unpin: ok=%v err=%v", ok, err)
 	}
 }

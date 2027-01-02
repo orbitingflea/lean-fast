@@ -2,6 +2,7 @@ package check
 
 import (
 	"context"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -771,5 +772,68 @@ func TestRecordModuleRamEstimateConcurrentMonotonicPeak(t *testing.T) {
 	wg.Wait()
 	if got, ok := loadModuleRamEstimate(ctx, st1, key); !ok || got != 900 {
 		t.Fatalf("final estimate = (%d, %v), want (900, true)", got, ok)
+	}
+}
+
+func TestEnforceBudgetUnderBudgetDoesNotUpgradeExclusive(t *testing.T) {
+	ctx := context.Background()
+	cacheDir := t.TempDir()
+	st, err := store.Open(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if err := st.PutProof(ctx, "small-proof", []byte("small")); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, _, sFail := tickets.AcquireSession(ctx, cacheDir, time.Second)
+	if sFail != nil {
+		t.Fatalf("AcquireSession: %+v", sFail)
+	}
+	run := &checkRun{
+		budget: resolvedRamBudget{
+			limits: abstract.HostLimits{MaxCacheDiskMiB: 64},
+		},
+		opts:    checkOptions{nowFn: time.Now},
+		session: sess,
+		store:   st,
+	}
+	defer func() {
+		_ = run.exclLease.Release()
+		_ = sess.Release()
+	}()
+
+	if evicted := run.enforceDiskBudget(ctx, true); evicted != 0 {
+		t.Fatalf("under-budget EvictedUnder24h = %d, want 0", evicted)
+	}
+	if run.exclLease != nil {
+		t.Fatal("under-budget enforceDiskBudget upgraded session to exclusive lease")
+	}
+	snap, err := tickets.Inspect(cacheDir)
+	if err != nil {
+		t.Fatalf("tickets.Inspect: %v", err)
+	}
+	if snap.ExclusiveActive {
+		t.Fatal("tickets.Inspect reported ExclusiveActive=true after under-budget enforceDiskBudget")
+	}
+	peer, _, pFail := tickets.AcquireSession(ctx, cacheDir, 100*time.Millisecond)
+	if pFail != nil {
+		t.Fatalf("peer AcquireSession blocked after under-budget enforceDiskBudget: %+v", pFail)
+	}
+	_ = peer.Release()
+
+	bigPayload := make([]byte, 2*mibBytes)
+	_, _ = rand.NewChaCha8([32]byte{1}).Read(bigPayload)
+	if err := st.PutProof(ctx, "big-proof", bigPayload); err != nil {
+		t.Fatal(err)
+	}
+	run.budget.limits.MaxCacheDiskMiB = 1
+	if evicted := run.enforceDiskBudget(ctx, true); evicted == 0 {
+		t.Fatal("over-budget enforceDiskBudget did not evict recent proof")
+	}
+	if run.exclLease == nil {
+		t.Fatal("over-budget idle enforceDiskBudget did not upgrade session to exclusive lease")
 	}
 }

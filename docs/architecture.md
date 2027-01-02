@@ -119,10 +119,11 @@ The module forms a clean acyclic dependency graph rooted at
   reverse-dependency ripple waves, enforces Linux `RssAnon` watchdogs (with
   one silent retry at the fixed per-file cap when a dynamically shrunk claim
   trips the watchdog), forces `LAKE_CACHE_DIR=""`, and runs LRU disk budget
-  eviction (atomically upgrading the active session to an exclusive lease via
-  `Session.TryUpgradeExclusive` when idle to evict modules and proofs globally,
-  or running proof/stamp-only eviction under the shared session lease when
-  concurrent readers are active). When `ExportOleanDir`
+  eviction (under the shared session lease while checking budgets, sweeping
+  dead worktrees, and reclaiming SQLite freelist/WAL slack, atomically
+  upgrading to an exclusive lease via `Session.TryUpgradeExclusive` only when
+  live bytes remain over budget and eviction is needed, or falling back to
+  proof/stamp-only eviction when concurrent readers are active). When `ExportOleanDir`
   (`--export-olean-dir`) is set, forces unstubbed verification (`RequireUnstubbed`)
   across every resolved module and atomically copies clean `.olean*`/`.ir*`
   artifacts into the export directory under the active session lease only after
