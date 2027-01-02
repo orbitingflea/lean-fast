@@ -17,6 +17,15 @@ import (
 	"github.com/orbitingflea/lean-fast/internal/workspace"
 )
 
+func exportResolvedArtifacts(
+	ctx context.Context,
+	exportDir string,
+	resolved map[string]workspace.ResolvedModuleArtifact,
+	pruneStale bool,
+) *abstract.Failure {
+	return exportResolvedArtifactsOrdered(ctx, exportDir, resolved, nil, pruneStale)
+}
+
 func TestExportOleanDirValidation(t *testing.T) {
 	tmp := t.TempDir()
 	proj := filepath.Join(tmp, "proj")

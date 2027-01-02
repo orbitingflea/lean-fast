@@ -144,23 +144,15 @@ func orderExportModules(
 	return ordered
 }
 
-// exportResolvedArtifacts materializes clean, unstubbed `.olean` (and companion
-// `.olean.*`/`.ir*`) files for every module in resolved into exportDir.
+// exportResolvedArtifactsOrdered materializes clean, unstubbed `.olean` (and
+// companion `.olean.*`/`.ir*`) files for every module in resolved into
+// exportDir in topological dependency order.
 //
 // It validates every module and source artifact up front before touching
 // exportDir, copies each file atomically via a same-directory temporary file
 // and rename, removes stale companion suffixes for each exported module, and
 // when pruneStale is true (CheckAll runs) removes stale exported artifact files
 // left behind by deleted modules without touching unrelated files.
-func exportResolvedArtifacts(
-	ctx context.Context,
-	exportDir string,
-	resolved map[string]workspace.ResolvedModuleArtifact,
-	pruneStale bool,
-) *abstract.Failure {
-	return exportResolvedArtifactsOrdered(ctx, exportDir, resolved, nil, pruneStale)
-}
-
 func exportResolvedArtifactsOrdered(
 	ctx context.Context,
 	exportDir string,
