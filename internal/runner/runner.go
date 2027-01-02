@@ -72,13 +72,12 @@ type memoryCapProbe func(ctx context.Context, env []string) error
 type Option func(*options)
 
 type options struct {
-	lockFn             LockFunc
-	probeFn            memoryCapProbe
-	defaultMaxRamMiB   abstract.MiB
-	maxTotalRamMiB     abstract.MiB
-	hasMaxTotalRamMiB  bool
-	exclusiveCacheLock bool
-	baseEnv            []string
+	lockFn            LockFunc
+	probeFn           memoryCapProbe
+	defaultMaxRamMiB  abstract.MiB
+	maxTotalRamMiB    abstract.MiB
+	hasMaxTotalRamMiB bool
+	baseEnv           []string
 	maxCaptureBytes    int
 	stdin              io.Reader
 	stdout             io.Writer
@@ -111,14 +110,6 @@ func WithMaxTotalRamMiB(limit abstract.MiB) Option {
 	return func(o *options) {
 		o.maxTotalRamMiB = limit
 		o.hasMaxTotalRamMiB = true
-	}
-}
-
-// WithExclusiveCacheLock controls whether LEAN_FAST_EXEC_CACHE_DIR is exported
-// into the child environment to reject nested same-cache check/clean calls.
-func WithExclusiveCacheLock(exclusive bool) Option {
-	return func(o *options) {
-		o.exclusiveCacheLock = exclusive
 	}
 }
 
@@ -192,14 +183,13 @@ func ProbeMemoryCap(ctx context.Context) error {
 // unresolved commands, canceled contexts, or missing RAM cap support.
 func Run(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest, opts ...Option) abstract.ExecResult {
 	o := options{
-		exclusiveCacheLock: true,
-		baseEnv:            os.Environ(),
-		maxCaptureBytes:    defaultMaxCaptureBytes,
-		stdin:              os.Stdin,
-		stdout:             os.Stdout,
-		stderr:             os.Stderr,
-		cgroupRoot:         defaultCgroupRoot,
-		slice:              defaultSlice,
+		baseEnv:         os.Environ(),
+		maxCaptureBytes: defaultMaxCaptureBytes,
+		stdin:           os.Stdin,
+		stdout:          os.Stdout,
+		stderr:          os.Stderr,
+		cgroupRoot:      defaultCgroupRoot,
+		slice:           defaultSlice,
 	}
 	for _, opt := range opts {
 		opt(&o)
@@ -234,7 +224,7 @@ func Run(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest, opt
 		effectiveMaxRam = o.defaultMaxRamMiB
 	}
 
-	childEnv := buildChildEnv(o.baseEnv, req.ExtraEnv, cfg.CacheDir, o.exclusiveCacheLock)
+	childEnv := buildChildEnv(o.baseEnv, req.ExtraEnv, cfg.CacheDir)
 	mergedPath, _ := lookupEnv(childEnv, "PATH")
 
 	resolvedCmd, code, err := resolveExecutable(req.Command, workDir, mergedPath)
@@ -463,20 +453,20 @@ func mapLockError(ctx context.Context, err error, queueTimedOut bool) abstract.E
 	}
 	if queueTimedOut {
 		return failedResult(exitCodeInfra, abstract.ErrQueueTimedOut,
-			fmt.Sprintf("exclusive lock wait timed out: %v", err), true)
+			fmt.Sprintf("lock wait timed out: %v", err), true)
 	}
 	if errors.Is(ctx.Err(), context.Canceled) {
-		return failedResult(exitCodeCanceled, abstract.ErrCanceled, "canceled while waiting for exclusive lock", false)
+		return failedResult(exitCodeCanceled, abstract.ErrCanceled, "canceled while waiting for lock", false)
 	}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return failedResult(exitCodeTimedOut, abstract.ErrTimedOut, "caller deadline exceeded while waiting for exclusive lock", true)
+		return failedResult(exitCodeTimedOut, abstract.ErrTimedOut, "caller deadline exceeded while waiting for lock", true)
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return failedResult(exitCodeInfra, abstract.ErrQueueTimedOut,
-			fmt.Sprintf("exclusive lock wait timed out: %v", err), true)
+			fmt.Sprintf("lock wait timed out: %v", err), true)
 	}
 	return failedResult(exitCodeInfra, abstract.ErrOther,
-		fmt.Sprintf("failed to acquire exclusive lock: %v", err), false)
+		fmt.Sprintf("failed to acquire lock: %v", err), false)
 }
 
 func exitCodeForKind(kind abstract.ErrorKind) int {

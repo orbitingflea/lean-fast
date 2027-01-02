@@ -135,8 +135,9 @@ The module forms a clean acyclic dependency graph rooted at
   `AcquireSession`, `AcquireJobSession`, `Session.TryUpgradeExclusive`,
   `Session.AcquireCheck`, `Session.TryAcquireCheck`,
   `Session.AcquireConcurrencySlot`, `Session.TryAcquireConcurrencySlot`,
-  `AcquireCheck`, `AcquireExclusive`, `TryAcquireExclusive`, `Inspect`). Stale
-  ticket files from crashed processes
+  `AcquireCheck`, `AcquireExec`, `AcquireJobExec`, `AcquireExecSlot`,
+  `TryAcquireExecSlot`, `AcquireExclusive`, `TryAcquireExclusive`, `Inspect`).
+  Stale ticket files from crashed processes
   are automatically released by the kernel and reaped on the next check-in.
 - `internal/memgate` -- Optional Linux client for `memgated` (`Discover`,
   `InJob`, `Status`, `Claim`, `ClaimUnit`, `WrapUncappedScope`). Auto-discovers
@@ -315,20 +316,20 @@ On Linux hosts running `memgated`, `check` and `exec` automatically use
 `max_total_ram_mib` (while keeping local `tickets/` for cache exclusivity,
 `max_concurrent_checks`, and offline fallback). Cross-queue lock cycles are
 avoided by taking `memgated` claims before local concurrency slots in `check`,
-running non-exclusive `exec` with a `memgated` claim alone (no exclusive cache
-ticket), never holding an exclusive cache ticket while queued in `memgated` (and
-yielding the claim if active check sessions need `memgated` RAM to drain) in
-`exec --exclusive`, skipping queued exclusive waiters for nested `MEMRUN_JOB`
-check sessions, and failing fast instead of blocking unboundedly on exclusive
-cache locks inside `MEMRUN_JOB`. Uncached Lean workers and dynamic
-`lakefile.lean` evaluations run in uncapped `memgate.slice` scopes (accounting
-non-reclaimable memory while leaving shared `.olean` page cache uncapped and
-enforcing private `RssAnon` via the watchdog); `exec` runs in a
-`MemoryMax`-capped `memgate.slice` scope with `MEMRUN_JOB` exported so nested
-`memrun` calls run in place. When no explicit `exec` RAM cap is set, the default
-cap is `min(default_exec_ram_mib, 90% of memgated max_claim)` (with
-`default_exec_ram_mib` defaulting to `4096 MiB`); for `check`, the default cap
-is 90% of `memgated`'s current `max_claim`.
+never holding a local cache ticket while queued in `memgated` (and yielding the
+claim if local lock acquisition waits behind active check sessions or exclusive
+waiters) in both shared (`AcquireExecSlot`) and exclusive (`AcquireExclusive`)
+`exec`, skipping queued exclusive waiters for nested `MEMRUN_JOB` check sessions
+(`AcquireJobSession`) and shared `exec` runs (`AcquireJobExec`), and failing
+fast instead of blocking unboundedly on exclusive cache locks inside
+`MEMRUN_JOB`. Uncached Lean workers and dynamic `lakefile.lean` evaluations run
+in uncapped `memgate.slice` scopes (accounting non-reclaimable memory while
+leaving shared `.olean` page cache uncapped and enforcing private `RssAnon` via
+the watchdog); `exec` runs in a `MemoryMax`-capped `memgate.slice` scope with
+`MEMRUN_JOB` exported so nested `memrun` calls run in place. When no explicit
+`exec` RAM cap is set, the default cap is `min(default_exec_ram_mib, 90% of
+memgated max_claim)` (with `default_exec_ram_mib` defaulting to `4096 MiB`); for
+`check`, the default cap is 90% of `memgated`'s current `max_claim`.
 
 [^abstract-contract]: `abstract/leanfast.go`
 [^worker-elab]: `internal/worker/src/Worker/Elab.lean`

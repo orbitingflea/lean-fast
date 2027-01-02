@@ -31,8 +31,9 @@ const (
 // coordinated via file locks under CacheDir (see abstract.CheckFn).
 var Check abstract.CheckFn = runCheck
 
-// Exec waits for active checks to drain via an exclusive lock under CacheDir
-// and runs one command tree capped to MaxRamMiB (see abstract.ExecFn).
+// Exec runs one command tree capped to MaxRamMiB, sharing the host RAM budget
+// with active checks by default or draining under an exclusive lock when
+// Exclusive is set or no RAM cap applies (see abstract.ExecFn).
 var Exec abstract.ExecFn = runExec
 
 // FetchDeps materializes dependencies via lake, scans imports, and fetches
@@ -105,7 +106,11 @@ func runExec(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest)
 			}
 			return func() { _ = lease.Release() }, nil
 		}
-		lease, _, lfail := tickets.AcquireExec(ctx, cacheDir, effectiveMaxRam, cfg.MaxQueueWait)
+		acquire := tickets.AcquireExec
+		if memgate.InJob(os.Environ()) {
+			acquire = tickets.AcquireJobExec
+		}
+		lease, _, lfail := acquire(ctx, cacheDir, effectiveMaxRam, cfg.MaxQueueWait)
 		if lfail != nil {
 			return nil, &runner.FailureError{Failure: *lfail}
 		}
@@ -115,7 +120,6 @@ func runExec(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest)
 	return runner.Run(ctx, cfg, req,
 		runner.WithDefaultMaxRamMiB(defaultMaxRam),
 		runner.WithMaxTotalRamMiB(hostCfg.Limits.MaxTotalRamMiB),
-		runner.WithExclusiveCacheLock(exclusive),
 		runner.WithLock(lockFn),
 	)
 }
@@ -144,32 +148,30 @@ func runExecMemgate(ctx context.Context, cfg abstract.Config, req abstract.ExecR
 
 	var claimedUnit string
 	lockFn := func(context.Context) (runner.ReleaseFunc, error) {
-		if req.Exclusive {
-			unit, release, f := acquireExecMemgate(ctx, string(cfg.CacheDir), cfg.MaxQueueWait, mg, claimBytes, name)
-			if f != nil {
-				return nil, &runner.FailureError{Failure: *f}
-			}
-			claimedUnit = unit
-			return release, nil
-		}
-		unit := memgate.NewUnitName()
-		claim, _, f := mg.ClaimUnit(ctx, unit, claimBytes, cfg.MaxQueueWait, name)
+		unit, release, f := acquireExecMemgate(ctx, string(cfg.CacheDir), cfg.MaxQueueWait, mg, claimBytes, name, req.Exclusive)
 		if f != nil {
 			return nil, &runner.FailureError{Failure: *f}
 		}
 		claimedUnit = unit
-		return func() { _ = claim.Release() }, nil
+		return release, nil
 	}
 
 	return runner.Run(ctx, cfg, req,
 		runner.WithSlice(memgate.Slice),
 		runner.WithScopeUnitFunc(func() string { return claimedUnit }),
-		runner.WithExclusiveCacheLock(req.Exclusive),
 		runner.WithLock(lockFn),
 	)
 }
 
-func acquireExecMemgate(ctx context.Context, cacheDir string, maxQueueWait time.Duration, mg *memgate.Client, claimBytes int64, name string) (string, runner.ReleaseFunc, *abstract.Failure) {
+func acquireExecMemgate(ctx context.Context, cacheDir string, maxQueueWait time.Duration, mg *memgate.Client, claimBytes int64, name string, exclusive bool) (string, runner.ReleaseFunc, *abstract.Failure) {
+	tryLocal := tickets.TryAcquireExecSlot
+	acquireLocal := tickets.AcquireExecSlot
+	if exclusive {
+		tryLocal = tickets.TryAcquireExclusive
+		acquireLocal = func(ctx context.Context, dir string, wait time.Duration) (*tickets.Lease, time.Duration, *abstract.Failure) {
+			return tickets.AcquireExclusive(ctx, dir, wait)
+		}
+	}
 	start := time.Now()
 	remaining := func() time.Duration {
 		if maxQueueWait <= 0 {
@@ -187,10 +189,10 @@ func acquireExecMemgate(ctx context.Context, cacheDir string, maxQueueWait time.
 			Retryable: true,
 		}
 	}
-	both := func(claim *memgate.Lease, excl *tickets.Lease) runner.ReleaseFunc {
+	both := func(claim *memgate.Lease, local *tickets.Lease) runner.ReleaseFunc {
 		return func() {
 			_ = claim.Release()
-			_ = excl.Release()
+			_ = local.Release()
 		}
 	}
 	for i := 0; ; i++ {
@@ -203,17 +205,17 @@ func acquireExecMemgate(ctx context.Context, cacheDir string, maxQueueWait time.
 		if f != nil {
 			return "", nil, f
 		}
-		var excl *tickets.Lease
+		var local *tickets.Lease
 		switch rem := remaining(); {
 		case rem < 0:
-			excl, f = tickets.TryAcquireExclusive(ctx, cacheDir)
+			local, f = tryLocal(ctx, cacheDir)
 		case rem == 0:
-			excl, _, f = tickets.AcquireExclusive(ctx, cacheDir, execProbeWait)
+			local, _, f = acquireLocal(ctx, cacheDir, execProbeWait)
 		default:
-			excl, _, f = tickets.AcquireExclusive(ctx, cacheDir, min(execProbeWait, rem))
+			local, _, f = acquireLocal(ctx, cacheDir, min(execProbeWait, rem))
 		}
 		if f == nil {
-			return unit, both(claim, excl), nil
+			return unit, both(claim, local), nil
 		}
 		_ = claim.Release()
 		if f.Kind != abstract.ErrQueueTimedOut {
@@ -223,19 +225,19 @@ func acquireExecMemgate(ctx context.Context, cacheDir string, maxQueueWait time.
 		if rem < 0 {
 			return "", nil, timedOut()
 		}
-		if excl, _, f = tickets.AcquireExclusive(ctx, cacheDir, rem); f != nil {
+		if local, _, f = acquireLocal(ctx, cacheDir, rem); f != nil {
 			return "", nil, f
 		}
 		if remaining() < 0 {
-			_ = excl.Release()
+			_ = local.Release()
 			return "", nil, timedOut()
 		}
 		unit = memgate.NewUnitName()
 		claim, _, f = mg.ClaimUnit(ctx, unit, claimBytes, -1, name)
 		if f == nil {
-			return unit, both(claim, excl), nil
+			return unit, both(claim, local), nil
 		}
-		_ = excl.Release()
+		_ = local.Release()
 		if f.Kind != abstract.ErrQueueTimedOut {
 			return "", nil, f
 		}
@@ -480,7 +482,7 @@ func rejectExecCache(cacheDir string) *abstract.Failure {
 		return nil
 	}
 	if sameExistingDir(locked, cacheDir) || sameExistingDir(filepath.Join(locked, "tickets"), filepath.Join(cacheDir, "tickets")) {
-		return &abstract.Failure{Kind: abstract.ErrRecursiveExec, Message: "parent exec holds the exclusive lock on this cache directory"}
+		return &abstract.Failure{Kind: abstract.ErrRecursiveExec, Message: "parent exec holds a ticket on this cache directory"}
 	}
 	return nil
 }

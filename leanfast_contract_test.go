@@ -218,6 +218,7 @@ func TestStatusReadOnlyAbsentAnd0500(t *testing.T) {
 	t.Setenv(tickets.EnvCacheDiskMiB, "")
 	t.Setenv(tickets.EnvTotalRamMiB, "")
 	t.Setenv(tickets.EnvMaxConcurrent, "")
+	t.Setenv(tickets.EnvDefaultExecRamMiB, "")
 
 	res := leanfast.Status(ctx, abstract.Config{
 		CacheDir:    abstract.DirPath(absentCache),
@@ -886,6 +887,7 @@ func TestExecContract(t *testing.T) {
 	t.Setenv(tickets.EnvCacheDiskMiB, "")
 	t.Setenv(tickets.EnvTotalRamMiB, "")
 	t.Setenv(tickets.EnvMaxConcurrent, "")
+	t.Setenv(tickets.EnvDefaultExecRamMiB, "")
 
 	// Empty command fails fast without creating missing cacheDir.
 	res := leanfast.Exec(ctx, cfg, abstract.ExecRequest{})
@@ -960,6 +962,7 @@ func TestExecWaitsBehindActiveCheck(t *testing.T) {
 	cacheDir := filepath.Join(tmp, "cache")
 
 	t.Setenv(tickets.EnvTotalRamMiB, "")
+	t.Setenv(tickets.EnvDefaultExecRamMiB, "")
 
 	lease, _, fail := tickets.AcquireCheck(ctx, cacheDir, 128, 0)
 	if fail != nil {
@@ -1293,8 +1296,9 @@ func TestExecNestedCacheOperations(t *testing.T) {
 	t.Setenv(tickets.EnvCacheDiskMiB, "")
 	t.Setenv(tickets.EnvTotalRamMiB, "")
 	t.Setenv(tickets.EnvMaxConcurrent, "")
+	t.Setenv(tickets.EnvDefaultExecRamMiB, "")
 	t.Setenv("LEAN_FAST_CACHE_DIR", cacheDir)
-	res := leanfast.Exec(ctx, abstract.Config{ProjectDir: abstract.DirPath(dir)}, abstract.ExecRequest{
+	childReq := abstract.ExecRequest{
 		Command: bin, Args: []string{"-test.run=^TestExecNestedCacheOperations$"},
 		ExtraEnv: map[string]string{
 			"LEAN_FAST_TEST_NESTED_CACHE_MARKER": marker,
@@ -1302,10 +1306,38 @@ func TestExecNestedCacheOperations(t *testing.T) {
 			"LEAN_FAST_EXEC_CACHE_DIR":           "other",
 		},
 		CaptureOutput: true, Timeout: 10 * time.Second,
-	})
-	if res.Failure != nil || res.ExitCode != 0 {
-		t.Fatalf("exec failed (%d): %+v\n%s%s", res.ExitCode, res.Failure, res.Stdout, res.Stderr)
 	}
+	t.Run("exclusive", func(t *testing.T) {
+		req := childReq
+		req.Exclusive = true
+		res := leanfast.Exec(ctx, abstract.Config{ProjectDir: abstract.DirPath(dir)}, req)
+		if res.Failure != nil || res.ExitCode != 0 {
+			t.Fatalf("exec failed (%d): %+v\n%s%s", res.ExitCode, res.Failure, res.Stdout, res.Stderr)
+		}
+	})
+	t.Run("shared_ram_budgeted", func(t *testing.T) {
+		res := runner.Run(ctx, abstract.Config{
+			ProjectDir: abstract.DirPath(dir),
+			CacheDir:   abstract.DirPath(cacheDir),
+		}, childReq, runner.WithLock(func(context.Context) (runner.ReleaseFunc, error) {
+			lease, _, f := tickets.AcquireExec(ctx, cacheDir, 256, time.Second)
+			if f != nil {
+				return nil, &runner.FailureError{Failure: *f}
+			}
+			return func() { _ = lease.Release() }, nil
+		}))
+		if res.Failure != nil || res.ExitCode != 0 {
+			t.Fatalf("shared runner exec failed (%d): %+v\n%s%s", res.ExitCode, res.Failure, res.Stdout, res.Stderr)
+		}
+		if err := runner.ProbeMemoryCap(ctx); err == nil {
+			req := childReq
+			req.MaxRamMiB = 256
+			res = leanfast.Exec(ctx, abstract.Config{ProjectDir: abstract.DirPath(dir)}, req)
+			if res.Failure != nil || res.ExitCode != 0 {
+				t.Fatalf("shared leanfast.Exec failed (%d): %+v\n%s%s", res.ExitCode, res.Failure, res.Stdout, res.Stderr)
+			}
+		}
+	})
 }
 
 func TestNestedCacheTestIgnoresInheritedEnv(t *testing.T) {

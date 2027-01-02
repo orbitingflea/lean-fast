@@ -1079,7 +1079,7 @@ func TestScopeUnitValidationAndScopedBusEnv(t *testing.T) {
 		"DBUS_SESSION_BUS_ADDRESS": "",
 		"FOO":                      "bar",
 	}
-	child := buildChildEnv(ctlEnv, extra, "/cache", true)
+	child := buildChildEnv(ctlEnv, extra, "/cache")
 	scopeEnv, setEnv := buildScopedBusEnv(child, ctlEnv)
 	if v, _ := lookupEnv(scopeEnv, ExecCacheEnvVar); v != "/cache" {
 		t.Fatalf("scopeEnv %s = %q, want /cache", ExecCacheEnvVar, v)
@@ -1095,18 +1095,10 @@ func TestScopeUnitValidationAndScopedBusEnv(t *testing.T) {
 	}
 
 	customBase := []string{"PATH=/usr/bin", "XDG_RUNTIME_DIR=/custom/base", "DBUS_SESSION_BUS_ADDRESS="}
-	baseChild := buildChildEnv(customBase, nil, "", true)
+	baseChild := buildChildEnv(customBase, nil, "")
 	_, baseSetEnv := buildScopedBusEnv(baseChild, ctlEnv)
 	if len(baseSetEnv) != 2 || baseSetEnv[0] != "XDG_RUNTIME_DIR=/custom/base" || baseSetEnv[1] != "DBUS_SESSION_BUS_ADDRESS=" {
 		t.Fatalf("baseSetEnv = %v, want baseEnv overrides forwarded", baseSetEnv)
-	}
-
-	sharedChild := buildChildEnv(append(ctlEnv, ExecCacheEnvVar+"=/old"), nil, "/cache", false)
-	if v, ok := lookupEnv(sharedChild, ExecCacheEnvVar); ok {
-		t.Fatalf("shared child unexpectedly inherited %s=%q", ExecCacheEnvVar, v)
-	}
-	if v, _ := lookupEnv(sharedChild, SentinelEnvVar); v != "1" {
-		t.Fatalf("shared child %s = %q, want 1", SentinelEnvVar, v)
 	}
 
 	// Explicit WithMaxTotalRamMiB(0) keeps total RAM unlimited even when defaultMaxRamMiB > 0.

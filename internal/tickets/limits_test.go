@@ -17,6 +17,7 @@ func clearLimitEnv(t *testing.T) {
 	t.Setenv(EnvTotalRamMiB, "")
 	t.Setenv(EnvMaxConcurrent, "")
 	t.Setenv(EnvDynamicRamMultiplier, "")
+	t.Setenv(EnvDefaultExecRamMiB, "")
 }
 
 func TestLoadHostLimitsAbsentLeavesDiskUntouched(t *testing.T) {

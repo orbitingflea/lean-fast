@@ -39,6 +39,7 @@ func TestExecMemgate(t *testing.T) {
 	t.Setenv(memgate.EnvToggle, "1")
 	t.Setenv(memgate.EnvSocket, d.Path)
 	t.Setenv(tickets.EnvTotalRamMiB, "")
+	t.Setenv(tickets.EnvDefaultExecRamMiB, "")
 	if memgate.Discover(ctx, os.Environ()) == nil {
 		t.Skip("systemd --user memgate.slice scopes unavailable")
 	}
@@ -135,7 +136,7 @@ func TestExecMemgate(t *testing.T) {
 		checkScope(t, res, newClaims(before)[0], 128)
 	})
 
-	t.Run("shared exec runs concurrently with active check session", func(t *testing.T) {
+	t.Run("shared exec runs concurrently with active check session and shows in status", func(t *testing.T) {
 		before := len(d.Claims())
 		session, _, f := tickets.AcquireSession(ctx, cacheDir, time.Second)
 		if f != nil {
@@ -148,6 +149,33 @@ func TestExecMemgate(t *testing.T) {
 			t.Fatalf("claims = %+v, want single direct memgated claim without yielding", claims)
 		}
 		checkScope(t, res, claims[0], 128)
+		snap, err := tickets.Inspect(cacheDir)
+		if err != nil || snap.ActiveExecs != 0 {
+			t.Fatalf("Inspect after shared exec = (%+v, %v), want ActiveExecs=0", snap, err)
+		}
+	})
+
+	t.Run("shared exec yields behind active exclusive lock", func(t *testing.T) {
+		before := len(d.Claims())
+		excl, _, f := tickets.AcquireExclusive(ctx, cacheDir, time.Second)
+		if f != nil {
+			t.Fatalf("AcquireExclusive: %+v", f)
+		}
+		done := make(chan abstract.ExecResult, 1)
+		go func() {
+			done <- leanfast.Exec(ctx, cfg, report(128))
+		}()
+		memgatetest.WaitFor(t, 5*time.Second, "shared exec claim yielded", func() bool {
+			c := newClaims(before)
+			return len(c) == 1 && slices.Contains(d.Released(), c[0].Unit)
+		})
+		_ = excl.Release()
+		res := <-done
+		claims := newClaims(before)
+		if len(claims) < 2 {
+			t.Fatalf("claims = %+v, want yielded claim plus reclaimed claim", claims)
+		}
+		checkScope(t, res, claims[len(claims)-1], 128)
 	})
 
 	t.Run("yields its claim to active checks and busy memgated", func(t *testing.T) {
@@ -277,7 +305,12 @@ func TestExecMemgate(t *testing.T) {
 		}
 		er := leanfast.Exec(ctx, unbounded, abstract.ExecRequest{Command: "/bin/true", MaxRamMiB: 32, Exclusive: true})
 		if er.ExitCode != 2 || er.Failure == nil || er.Failure.Kind != abstract.ErrQueueTimedOut || !er.Failure.Retryable {
-			t.Fatalf("exec in a job with an active check = exit %d %+v, want retryable ErrQueueTimedOut", er.ExitCode, er.Failure)
+			t.Fatalf("exec --exclusive in a job with an active check = exit %d %+v, want retryable ErrQueueTimedOut", er.ExitCode, er.Failure)
+		}
+		// Non-exclusive shared exec inside MEMRUN_JOB bypasses exec-wait and runs alongside active checks.
+		shRes := leanfast.Exec(ctx, unbounded, abstract.ExecRequest{Command: "/bin/true", MaxRamMiB: 32})
+		if shRes.ExitCode != 0 || shRes.Failure != nil {
+			t.Fatalf("shared exec in a job with an active check = exit %d %+v, want success", shRes.ExitCode, shRes.Failure)
 		}
 		if el := time.Since(start); el > 2*time.Second {
 			t.Fatalf("nested clean and exec took %s, want no wait", el)
@@ -287,7 +320,7 @@ func TestExecMemgate(t *testing.T) {
 	t.Run("queue timeout releases the exclusive ticket", func(t *testing.T) {
 		d.SetCapacity(0)
 		defer d.SetCapacity(1 << 50)
-		res := leanfast.Exec(ctx, abstract.Config{ProjectDir: cfg.ProjectDir, CacheDir: cfg.CacheDir, MaxQueueWait: 150 * time.Millisecond}, report(128))
+		res := leanfast.Exec(ctx, abstract.Config{ProjectDir: cfg.ProjectDir, CacheDir: cfg.CacheDir, MaxQueueWait: 150 * time.Millisecond}, reportExclusive(128))
 		if res.Failure == nil || res.Failure.Kind != abstract.ErrQueueTimedOut || !res.Failure.Retryable {
 			t.Fatalf("exec = %+v, want retryable ErrQueueTimedOut", res.Failure)
 		}

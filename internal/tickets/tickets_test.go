@@ -2063,3 +2063,62 @@ func TestAcquireExecConcurrentWithCheckAndFIFONoStarvation(t *testing.T) {
 	}
 	_ = excl.Release()
 }
+
+func TestAcquireJobExecAndExecSlotCoordination(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	writeLimits(t, dir, `{"max_total_ram_mib": 128, "max_concurrent_checks": 1}`)
+
+	sess, _, f := AcquireSession(ctx, dir, time.Second)
+	if f != nil {
+		t.Fatalf("AcquireSession: %+v", f)
+	}
+	defer sess.Release()
+
+	// Queue an exclusive waiter behind the active session.
+	exclDone := make(chan *abstract.Failure, 1)
+	go func() {
+		l, _, af := AcquireExclusive(ctx, dir, 3*time.Second)
+		if l != nil {
+			_ = l.Release()
+		}
+		exclDone <- af
+	}()
+	waitForPrefix(t, dir, "exec-wait-", 2*time.Second)
+
+	// Regular AcquireExec blocks behind exec-wait, while AcquireJobExec bypasses
+	// exec-wait so nested MEMRUN_JOB shared exec runs cannot deadlock.
+	if _, _, f := AcquireExec(ctx, dir, 64, 50*time.Millisecond); f == nil || f.Kind != abstract.ErrQueueTimedOut {
+		t.Fatalf("AcquireExec behind exec-wait = %+v, want ErrQueueTimedOut", f)
+	}
+	jobExec, _, f := AcquireJobExec(ctx, dir, 64, time.Second)
+	if f != nil {
+		t.Fatalf("AcquireJobExec behind exec-wait: %+v", f)
+	}
+	_ = jobExec.Release()
+
+	// Zero-RAM AcquireExecSlot also waits behind exec-wait, then runs concurrently
+	// with full max_total_ram_mib once exec-wait clears.
+	if _, f := TryAcquireExecSlot(ctx, dir); f == nil || f.Kind != abstract.ErrQueueTimedOut {
+		t.Fatalf("TryAcquireExecSlot behind exec-wait = %+v, want ErrQueueTimedOut", f)
+	}
+	_ = sess.Release()
+	if af := <-exclDone; af != nil {
+		t.Fatalf("queued exclusive failed: %+v", af)
+	}
+
+	fullChk, _, f := AcquireCheck(ctx, dir, 128, time.Second)
+	if f != nil {
+		t.Fatalf("AcquireCheck(128): %+v", f)
+	}
+	defer fullChk.Release()
+	slot, _, f := AcquireExecSlot(ctx, dir, time.Second)
+	if f != nil {
+		t.Fatalf("AcquireExecSlot alongside full check: %+v", f)
+	}
+	defer slot.Release()
+	snap, err := Inspect(dir)
+	if err != nil || snap.ActiveChecks != 1 || snap.ActiveExecs != 1 || snap.ReservedRamMiB != 128 {
+		t.Fatalf("Inspect = (%+v, %v), want ActiveChecks=1 ActiveExecs=1 ReservedRamMiB=128", snap, err)
+	}
+}

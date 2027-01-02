@@ -279,20 +279,59 @@ func normalizeCheckClaim(ctx context.Context, cacheDir string, claimMiB abstract
 // It shares the max_total_ram_mib pool and FIFO wait queue with check tickets
 // without consuming max_concurrent_checks, and waits behind exclusive runs/waiters.
 func AcquireExec(ctx context.Context, cacheDir string, claimMiB abstract.MiB, maxQueueWait time.Duration) (*Lease, time.Duration, *abstract.Failure) {
-	if ctx == nil || maxQueueWait < 0 || claimMiB <= 0 {
+	return acquireExec(ctx, cacheDir, claimMiB, maxQueueWait, false, false, false)
+}
+
+// AcquireJobExec acquires a shared RAM-budgeted exec ticket for a run nested
+// inside a memrun job, waiting on active exclusive leases and RAM quotas while
+// bypassing queued exclusive waiters to avoid cross-queue deadlocks.
+func AcquireJobExec(ctx context.Context, cacheDir string, claimMiB abstract.MiB, maxQueueWait time.Duration) (*Lease, time.Duration, *abstract.Failure) {
+	return acquireExec(ctx, cacheDir, claimMiB, maxQueueWait, false, false, true)
+}
+
+// AcquireExecSlot acquires a zero-RAM shared exec ticket (ignoring
+// max_total_ram_mib) so memgated-arbitrated shared exec runs still coordinate
+// with exclusive locks and appear in Inspect.
+func AcquireExecSlot(ctx context.Context, cacheDir string, maxQueueWait time.Duration) (*Lease, time.Duration, *abstract.Failure) {
+	return acquireExec(ctx, cacheDir, 0, maxQueueWait, false, true, false)
+}
+
+// TryAcquireExecSlot attempts a non-blocking zero-RAM shared exec ticket.
+func TryAcquireExecSlot(ctx context.Context, cacheDir string) (*Lease, *abstract.Failure) {
+	lease, _, f := acquireExec(ctx, cacheDir, 0, 0, true, true, false)
+	return lease, f
+}
+
+func acquireExec(ctx context.Context, cacheDir string, claimMiB abstract.MiB, maxQueueWait time.Duration, noWait, ignoreRam, passExecWaits bool) (*Lease, time.Duration, *abstract.Failure) {
+	if ctx == nil || maxQueueWait < 0 || (!ignoreRam && claimMiB <= 0) || (ignoreRam && claimMiB != 0) {
 		return nil, 0, fail(abstract.ErrInvalidInput, false, "tickets: invalid context, claim_mib (%d), or max_queue_wait (%s)", claimMiB, maxQueueWait)
 	}
 	limits, err := LoadHostLimits(cacheDir)
 	if err != nil {
 		return nil, 0, failErr(err)
 	}
+	if ignoreRam {
+		limits.MaxTotalRamMiB = 0
+	}
 	if limits.MaxTotalRamMiB > 0 && claimMiB > limits.MaxTotalRamMiB {
 		return nil, 0, fail(abstract.ErrTotalRamExceeded, false, "tickets: claim %d MiB exceeds host max_total_ram_mib %d MiB", claimMiB, limits.MaxTotalRamMiB)
 	}
-	return acquireLoop(ctx, cacheDir, maxQueueWait, false, "wait", "exec-ram", claimMiB, nil, func(st scanState, myID string) bool {
-		return st.execs == 0 && st.execWaits == 0 &&
-			isQueueHead(minID(st.oldestWaitID, st.oldestSlotWaitID), myID) &&
-			withinRamQuota(st, limits, claimMiB)
+	waitKind := "wait"
+	if ignoreRam {
+		waitKind = ""
+	}
+	return acquireLoop(ctx, cacheDir, maxQueueWait, noWait, waitKind, "exec-ram", claimMiB, nil, func(st scanState, myID string) bool {
+		if st.execs > 0 || (!passExecWaits && st.execWaits > 0) {
+			return false
+		}
+		if ignoreRam {
+			return true
+		}
+		oldest := st.oldestSlotWaitID
+		if st.execWaits == 0 || !passExecWaits {
+			oldest = minID(oldest, st.oldestWaitID)
+		}
+		return isQueueHead(oldest, myID) && withinRamQuota(st, limits, claimMiB)
 	})
 }
 
