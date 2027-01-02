@@ -558,3 +558,210 @@ func BenchmarkPlanCheckExternalImports(b *testing.B) {
 		})
 	}
 }
+
+func setupMultiPkgExternalBench(tb testing.TB, numPkgs, targetPkg, numDirs, perDir int, allCompanions bool, numExtQuery int) (Toolchain, []ReadOnlySearchDir, *mockExternalStampCache, []string) {
+	tb.Helper()
+	tcID := setupMockToolchainForTB(tb)
+	proj := tb.TempDir()
+	writeTBFile(tb, filepath.Join(proj, "lean-toolchain"), tcID+"\n")
+
+	pkgDirs := make([]ReadOnlySearchDir, numPkgs)
+	for p := 0; p < numPkgs; p++ {
+		pkgLib := filepath.Join(proj, ".lake", "packages", fmt.Sprintf("pkg%02d", p), ".lake", "build", "lib", "lean")
+		if p != targetPkg {
+			writeSyntheticOlean(tb, filepath.Join(pkgLib, fmt.Sprintf("Pkg%02d", p), "Init.olean"), nil)
+		}
+		pkgDirs[p] = ReadOnlySearchDir(pkgLib)
+	}
+
+	targetLib := string(pkgDirs[targetPkg])
+	totalMods := numDirs * perDir
+	if numExtQuery <= 0 || numExtQuery > totalMods {
+		numExtQuery = totalMods
+	}
+	modNames := make([]string, totalMods)
+	for d := 0; d < numDirs; d++ {
+		for m := 0; m < perDir; m++ {
+			idx := d*perDir + m
+			modNames[idx] = fmt.Sprintf("TargetPkg.D%03d.M%02d", d, m)
+		}
+	}
+	for idx := 0; idx < totalMods; idx++ {
+		d, m := idx/perDir, idx%perDir
+		var imps []string
+		if idx < numExtQuery {
+			for k := 1; k <= 4; k++ {
+				if child := idx*3 + k; child < numExtQuery {
+					imps = append(imps, modNames[child])
+				}
+			}
+			if idx%10 == 0 {
+				imps = append(imps, "Init")
+			}
+		}
+		stem := filepath.Join(targetLib, "TargetPkg", fmt.Sprintf("D%03d", d), fmt.Sprintf("M%02d", m))
+		writeSyntheticOlean(tb, stem+".olean", imps)
+		if allCompanions {
+			for _, sfx := range []string{".olean.server", ".olean.private", ".ir.sig", ".ir", ".ilean"} {
+				writeTBFile(tb, stem+sfx, "stub")
+			}
+		}
+	}
+
+	tc, err := toolchain.Resolve(context.Background(), proj, toolchain.ResolveOptions{})
+	if err != nil {
+		tb.Fatalf("toolchain.Resolve: %v", err)
+	}
+	seeds := []string{"Init", modNames[0]}
+	stampCache := newMockExternalStampCache()
+	warm := newExternalImportCache(tc, pkgDirs, stampCache, stampCache, false)
+	if _, err := warm.computeDigest(tc, seeds, nil); err != nil {
+		tb.Fatalf("warmup computeDigest: %v", err)
+	}
+	return tc, pkgDirs, stampCache, seeds
+}
+
+func BenchmarkExternalImportMultiPkg(b *testing.B) {
+	cases := []struct {
+		name          string
+		numPkgs       int
+		targetPkg     int
+		numDirs       int
+		perDir        int
+		allCompanions bool
+		numQuery      int
+	}{
+		{"mathlib_module_8pkgs", 8, 7, 200, 5, true, 1000},
+		{"mathlib_legacy_8pkgs", 8, 7, 200, 5, false, 1000},
+		{"single_pkg_module_100dirs", 1, 0, 100, 5, true, 500},
+		{"small_closure_10of500", 1, 0, 1, 500, true, 10},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			toolchain, pkgDirs, stampCache, seeds := setupMultiPkgExternalBench(
+				b, tc.numPkgs, tc.targetPkg, tc.numDirs, tc.perDir, tc.allCompanions, tc.numQuery,
+			)
+			b.ReportAllocs()
+			b.ResetTimer()
+			var acc Hash256
+			for i := 0; i < b.N; i++ {
+				extCache := newExternalImportCache(toolchain, pkgDirs, stampCache, stampCache, false)
+				d, err := extCache.computeDigest(toolchain, seeds, nil)
+				if err != nil {
+					b.Fatalf("computeDigest: %v", err)
+				}
+				for k := range acc {
+					acc[k] ^= d[k]
+				}
+			}
+			benchExternalDigestSink = acc
+		})
+	}
+}
+
+func TestExternalLocateRootIndexEdgeCases(t *testing.T) {
+	tcID := setupMockToolchainForTB(t)
+	proj := t.TempDir()
+	writeTBFile(t, filepath.Join(proj, "lean-toolchain"), tcID+"\n")
+	tc, err := toolchain.Resolve(context.Background(), proj, toolchain.ResolveOptions{})
+	if err != nil {
+		t.Fatalf("toolchain.Resolve: %v", err)
+	}
+
+	t.Run("multi_pkg_matches_nocache", func(t *testing.T) {
+		toolchain, pkgDirs, stampCache, seeds := setupMultiPkgExternalBench(t, 8, 7, 20, 5, true, 100)
+		got, err := newExternalImportCache(toolchain, pkgDirs, stampCache, stampCache, false).computeDigest(toolchain, seeds, nil)
+		if err != nil {
+			t.Fatalf("cached computeDigest: %v", err)
+		}
+		want, err := newExternalImportCache(toolchain, pkgDirs, nil, nil, true).computeDigest(toolchain, seeds, nil)
+		if err != nil {
+			t.Fatalf("noCache computeDigest: %v", err)
+		}
+		if got != want {
+			t.Fatalf("digest mismatch: got %s want %s", got.Hex(), want.Hex())
+		}
+	})
+
+	t.Run("symlink_namespace_dir_found", func(t *testing.T) {
+		pkg0 := filepath.Join(t.TempDir(), "pkg0")
+		pkg1 := filepath.Join(t.TempDir(), "pkg1")
+		realNs := filepath.Join(t.TempDir(), "real-ns")
+		writeSyntheticOlean(t, filepath.Join(pkg0, "Other", "A.olean"), nil)
+		writeSyntheticOlean(t, filepath.Join(realNs, "Leaf.olean"), nil)
+		if err := os.MkdirAll(pkg1, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realNs, filepath.Join(pkg1, "SymPkg")); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		pkgDirs := []ReadOnlySearchDir{ReadOnlySearchDir(pkg0), ReadOnlySearchDir(pkg1)}
+		got, err := newExternalImportCache(tc, pkgDirs, nil, nil, false).computeDigest(tc, []string{"SymPkg.Leaf"}, nil)
+		if err != nil {
+			t.Fatalf("cached computeDigest: %v", err)
+		}
+		want, err := newExternalImportCache(tc, pkgDirs, nil, nil, true).computeDigest(tc, []string{"SymPkg.Leaf"}, nil)
+		if err != nil {
+			t.Fatalf("noCache computeDigest: %v", err)
+		}
+		if got != want {
+			t.Fatalf("symlink digest mismatch: got %s want %s", got.Hex(), want.Hex())
+		}
+	})
+
+	t.Run("enotdir_not_swallowed", func(t *testing.T) {
+		pkg0 := filepath.Join(t.TempDir(), "pkg0")
+		pkg1 := filepath.Join(t.TempDir(), "pkg1")
+		writeTBFile(t, filepath.Join(pkg0, "Conflict"), "regular-file")
+		writeSyntheticOlean(t, filepath.Join(pkg1, "Conflict", "Mod.olean"), nil)
+		pkgDirs := []ReadOnlySearchDir{ReadOnlySearchDir(pkg0), ReadOnlySearchDir(pkg1)}
+
+		c := newExternalImportCache(tc, pkgDirs, nil, nil, false)
+		_, err := c.locateModule("Conflict.Mod")
+		if err == nil {
+			t.Fatal("expected ENOTDIR error, got nil")
+		}
+		if !strings.Contains(err.Error(), "Conflict.Mod") {
+			t.Fatalf("expected error for Conflict.Mod, got %v", err)
+		}
+	})
+
+	t.Run("unsearchable_and_execute_only_pkg_dirs", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod permission checks bypassed as root")
+		}
+		pkg0 := filepath.Join(t.TempDir(), "pkg0")
+		pkg1 := filepath.Join(t.TempDir(), "pkg1")
+		writeSyntheticOlean(t, filepath.Join(pkg1, "ExecOnly", "Mod.olean"), nil)
+		if err := os.MkdirAll(pkg0, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(pkg0, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(pkg0, 0o755) })
+
+		c444 := newExternalImportCache(tc, []ReadOnlySearchDir{ReadOnlySearchDir(pkg0), ReadOnlySearchDir(pkg1)}, nil, nil, false)
+		if _, err := c444.locateModule("ExecOnly.Mod"); err == nil {
+			t.Fatal("expected permission error on 0444 pkgDir, got nil")
+		}
+
+		pkgExecOnly := filepath.Join(t.TempDir(), "pkgExecOnly")
+		writeSyntheticOlean(t, filepath.Join(pkgExecOnly, "ExecOnly", "Mod.olean"), nil)
+		if err := os.Chmod(pkgExecOnly, 0o111); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(pkgExecOnly, 0o755) })
+
+		pkgOther := filepath.Join(t.TempDir(), "pkgOther")
+		writeSyntheticOlean(t, filepath.Join(pkgOther, "Other", "Mod.olean"), nil)
+		c111 := newExternalImportCache(tc, []ReadOnlySearchDir{ReadOnlySearchDir(pkgOther), ReadOnlySearchDir(pkgExecOnly)}, nil, nil, false)
+		loc, err := c111.locateModule("ExecOnly.Mod")
+		if err != nil {
+			t.Fatalf("execute-only pkgDir locateModule failed: %v", err)
+		}
+		if loc.status != 2 {
+			t.Fatalf("execute-only pkgDir loc=%+v, want status=2", loc)
+		}
+	})
+}

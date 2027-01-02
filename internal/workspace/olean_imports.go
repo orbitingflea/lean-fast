@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -659,8 +660,10 @@ type externalDigestResult struct {
 }
 
 type externalImportCache struct {
-	pkgDirs       []string
-	sysLibDir     string
+	pkgDirs         []string
+	pkgDirRoots     []map[string]struct{}
+	pkgDirRootsInit bool
+	sysLibDir       string
 	digestCache   fsutil.FileDigestCache
 	oleanCache    OleanImportsCache
 	noCache       bool
@@ -792,15 +795,56 @@ type locatedExternalModule struct {
 	parts        []locatedExternalPart
 }
 
+func (c *externalImportCache) ensurePkgDirRoots() {
+	if c.pkgDirRootsInit {
+		return
+	}
+	c.pkgDirRootsInit = true
+	if len(c.pkgDirs) <= 1 || c.noCache || runtime.GOOS != "linux" {
+		return
+	}
+	roots := make([]map[string]struct{}, len(c.pkgDirs))
+	for idx, sd := range c.pkgDirs {
+		if _, pErr := os.Stat(filepath.Join(sd, ".lean-fast-root-probe")); pErr != nil && !errors.Is(pErr, os.ErrNotExist) {
+			continue
+		}
+		f, err := os.Open(sd)
+		if err != nil {
+			continue
+		}
+		names, rErr := f.Readdirnames(-1)
+		_ = f.Close()
+		if rErr != nil {
+			continue
+		}
+		m := make(map[string]struct{}, len(names))
+		for _, n := range names {
+			m[n] = struct{}{}
+		}
+		roots[idx] = m
+	}
+	c.pkgDirRoots = roots
+}
+
 func (c *externalImportCache) locateModule(mod string) (locatedExternalModule, error) {
+	c.ensurePkgDirRoots()
 	segs := leanlex.SplitModuleSegments(mod)
 	if !hasSafeModuleSegments(segs) {
 		return locatedExternalModule{status: 0, searchDirIdx: -1}, nil
 	}
+	relStem := filepath.Join(segs...)
+	rootKey := segs[0]
+	if len(segs) == 1 {
+		rootKey += ".olean"
+	}
 
-	// First match in package search path order wins (matching Lean LEAN_PATH semantics).
 	for idx, sd := range c.pkgDirs {
-		stem := filepath.Join(append([]string{sd}, segs...)...)
+		if idx < len(c.pkgDirRoots) && c.pkgDirRoots[idx] != nil {
+			if _, ok := c.pkgDirRoots[idx][rootKey]; !ok {
+				continue
+			}
+		}
+		stem := filepath.Join(sd, relStem)
 		baseOlean := stem + ".olean"
 		st, err := os.Stat(baseOlean)
 		if err != nil {
@@ -845,7 +889,7 @@ func (c *externalImportCache) locateModule(mod string) (locatedExternalModule, e
 	}
 
 	if c.sysLibDir != "" {
-		sysOlean := filepath.Join(append([]string{c.sysLibDir}, segs...)...) + ".olean"
+		sysOlean := filepath.Join(c.sysLibDir, relStem) + ".olean"
 		if st, err := os.Stat(sysOlean); err == nil && !st.IsDir() {
 			return locatedExternalModule{status: 1, searchDirIdx: -1}, nil
 		}
