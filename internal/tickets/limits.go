@@ -24,7 +24,9 @@ const (
 	EnvTotalRamMiB          = "LEAN_FAST_TOTAL_RAM_MIB"
 	EnvMaxConcurrent        = "LEAN_FAST_MAX_CONCURRENT"
 	EnvDynamicRamMultiplier = "LEAN_FAST_DYNAMIC_RAM_MULTIPLIER"
+	EnvDefaultExecRamMiB    = "LEAN_FAST_DEFAULT_EXEC_RAM_MIB"
 	DefaultDynamicRamMult   = 2.0
+	DefaultExecRamMiB       = abstract.MiB(4096)
 	maxDynamicRamMultiplier = 100.0
 	maxHostJSONBytes        = 1 << 20
 )
@@ -41,6 +43,24 @@ func invalidf(format string, a ...any) error {
 type HostConfig struct {
 	Limits               abstract.HostLimits
 	DynamicRamMultiplier float64
+	DefaultExecRamMiB    abstract.MiB
+}
+
+// EffectiveDefaultExecRamMiB returns the default RAM cap for exec when no
+// per-invocation MaxRamMiB is given: DefaultExecRamMiB (or explicit
+// default_exec_ram_mib) clamped to MaxTotalRamMiB when bounded, or 0 when both
+// are unset.
+func EffectiveDefaultExecRamMiB(cfg HostConfig) abstract.MiB {
+	if cfg.DefaultExecRamMiB > 0 {
+		if cfg.Limits.MaxTotalRamMiB > 0 {
+			return min(cfg.DefaultExecRamMiB, cfg.Limits.MaxTotalRamMiB)
+		}
+		return cfg.DefaultExecRamMiB
+	}
+	if cfg.Limits.MaxTotalRamMiB > 0 {
+		return min(DefaultExecRamMiB, cfg.Limits.MaxTotalRamMiB)
+	}
+	return 0
 }
 
 // LoadHostConfig loads optional <cacheDir>/host.json with env var fallbacks
@@ -77,6 +97,14 @@ func LoadHostConfig(cacheDir string) (HostConfig, error) {
 			return HostConfig{}, err
 		}
 	}
+	var defaultExecRam int64
+	if raw.DefaultExecRamMiB.set {
+		defaultExecRam = raw.DefaultExecRamMiB.val
+	} else if s, ok := os.LookupEnv(EnvDefaultExecRamMiB); ok && s != "" {
+		if defaultExecRam, err = parseNonNegInt(strings.TrimSpace(s), EnvDefaultExecRamMiB); err != nil {
+			return HostConfig{}, err
+		}
+	}
 	return HostConfig{
 		Limits: abstract.HostLimits{
 			MaxCacheDiskMiB:     abstract.MiB(vals[0]),
@@ -84,6 +112,7 @@ func LoadHostConfig(cacheDir string) (HostConfig, error) {
 			MaxConcurrentChecks: int(vals[2]),
 		},
 		DynamicRamMultiplier: mult,
+		DefaultExecRamMiB:    abstract.MiB(defaultExecRam),
 	}, nil
 }
 
@@ -221,6 +250,7 @@ type rawHostLimits struct {
 	MaxTotalRamMiB       strictInt        `json:"max_total_ram_mib"`
 	MaxConcurrentChecks  strictInt        `json:"max_concurrent_checks"`
 	DynamicRamMultiplier strictMultiplier `json:"dynamic_ram_multiplier"`
+	DefaultExecRamMiB    strictInt        `json:"default_exec_ram_mib"`
 }
 
 func readHostJSON(path string) (rawHostLimits, error) {

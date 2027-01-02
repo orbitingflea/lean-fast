@@ -68,6 +68,15 @@ func acquireAny(kind string, ctx context.Context, dir string, s *Session, claim 
 	case "conc":
 		l, _, f := s.AcquireConcurrencySlot(ctx, wait)
 		return l.Release, l.ClaimMiB(), f
+	case "exec-ram":
+		l, _, f := AcquireExec(ctx, dir, claim, wait)
+		return l.Release, l.ClaimMiB(), f
+	case "job-exec":
+		l, _, f := AcquireJobExec(ctx, dir, claim, wait)
+		return l.Release, l.ClaimMiB(), f
+	case "exec-slot":
+		l, _, f := AcquireExecSlot(ctx, dir, wait)
+		return l.Release, l.ClaimMiB(), f
 	default:
 		l, _, f := AcquireExclusive(ctx, dir, wait)
 		return l.Release, l.ClaimMiB(), f
@@ -318,6 +327,49 @@ func TestFormalTicketsAdmissionAndQuotas(t *testing.T) {
 					}
 				}
 			}
+			for _, cl := range []abstract.MiB{-1, 0, 1, 2, 4, 5} {
+				for _, passEW := range []bool{false, true} {
+					l, f := func() (*Lease, *abstract.Failure) {
+						if passEW {
+							l, _, f := AcquireJobExec(ctx, dir, cl, time.Nanosecond)
+							return l, f
+						}
+						l, _, f := AcquireExec(ctx, dir, cl, time.Nanosecond)
+						return l, f
+					}()
+					tag := fmt.Sprintf("I1-I3 exec(passEW=%v,%d)", passEW, cl)
+					switch {
+					case cl <= 0:
+						assertLease(t, tag, l, f, false, abstract.ErrInvalidInput, false, 0)
+					case c.maxR > 0 && cl > c.maxR:
+						assertLease(t, tag, l, f, false, abstract.ErrTotalRamExceeded, false, 0)
+					default:
+						blocked := c.ew || c.w || c.sw
+						if passEW {
+							blocked = c.sw || (!c.ew && c.w)
+						}
+						ok := !c.exec && !blocked && (c.maxR == 0 || res+cl <= c.maxR)
+						assertLease(t, tag, l, f, ok, abstract.ErrQueueTimedOut, true, cl)
+						if l != nil {
+							if s2, err := Inspect(dir); err != nil || s2.ActiveChecks != len(held) || s2.ActiveExecs != 1 || s2.ReservedRamMiB != res+cl {
+								_ = l.Release()
+								t.Fatalf("I2 post-exec-grant Inspect=%+v err=%v", s2, err)
+							}
+							_ = l.Release()
+						}
+					}
+				}
+			}
+			lexSlot, fexSlot := TryAcquireExecSlot(ctx, dir)
+			assertLease(t, "I1-I2 TryAcquireExecSlot", lexSlot, fexSlot, !c.exec && !c.ew, abstract.ErrQueueTimedOut, true, 0)
+			if lexSlot != nil {
+				if s2, err := Inspect(dir); err != nil || s2.ActiveExecs != 1 || s2.ReservedRamMiB != res {
+					_ = lexSlot.Release()
+					t.Fatalf("I2 post-exec-slot Inspect=%+v err=%v", s2, err)
+				}
+				_ = lexSlot.Release()
+			}
+
 			if sess != nil {
 				ls, fs := sess.TryAcquireConcurrencySlot(ctx)
 				assertLease(t, "I2 TryAcquireConcurrencySlot", ls, fs, !c.exec && !(c.sw || (!c.ew && c.w)) && (c.maxC == 0 || len(held) < c.maxC), abstract.ErrQueueTimedOut, true, 0)
@@ -432,6 +484,7 @@ func TestFormalTicketsDeadlineAndCleanup(t *testing.T) {
 		inSess     bool
 	}{
 		{"session", "", false}, {"job-session", "", false}, {"check", "wait-", false},
+		{"exec-ram", "wait-", false}, {"job-exec", "wait-", false}, {"exec-slot", "", false},
 		{"slot", "slot-wait-", true}, {"conc", "slot-wait-", true}, {"exec", "exec-wait-", false},
 	} {
 		t.Run(e.kind, func(t *testing.T) {

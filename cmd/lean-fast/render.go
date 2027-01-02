@@ -78,6 +78,7 @@ type hostLimitsJSON struct {
 
 type statusResultJSON struct {
 	ActiveChecks    int            `json:"active_checks"`
+	ActiveExecs     int            `json:"active_execs"`
 	ReservedRamMiB  int64          `json:"reserved_ram_mib"`
 	ExclusiveActive bool           `json:"exclusive_active"`
 	Limits          hostLimitsJSON `json:"limits"`
@@ -308,6 +309,7 @@ func writeFetchDepsHuman(stdout, stderr io.Writer, dryRun bool, res abstract.Fet
 func writeStatusJSON(w io.Writer, res abstract.StatusResult) {
 	writeJSON(w, statusResultJSON{
 		ActiveChecks:    res.ActiveChecks,
+		ActiveExecs:     res.ActiveExecs,
 		ReservedRamMiB:  int64(res.ReservedRamMiB),
 		ExclusiveActive: res.ExclusiveActive,
 		Limits: hostLimitsJSON{
@@ -331,6 +333,7 @@ func writeStatusHuman(stdout, stderr io.Writer, res abstract.StatusResult) {
 		return
 	}
 	_, _ = fmt.Fprintf(stdout, "active_checks: %d\n", res.ActiveChecks)
+	_, _ = fmt.Fprintf(stdout, "active_execs: %d\n", res.ActiveExecs)
 	_, _ = fmt.Fprintf(stdout, "reserved_ram_mib: %d\n", res.ReservedRamMiB)
 	_, _ = fmt.Fprintf(stdout, "exclusive_active: %v\n", res.ExclusiveActive)
 	_, _ = fmt.Fprintf(stdout, "limits: max_cache_disk_mib=%d max_total_ram_mib=%d max_concurrent_checks=%d\n",

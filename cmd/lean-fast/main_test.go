@@ -687,3 +687,50 @@ func TestCheckDependencySkips(t *testing.T) {
 		}
 	}
 }
+
+func TestExecExclusiveFlagAndStatusActiveExecs(t *testing.T) {
+	var gotReq abstract.ExecRequest
+	api := cliAPI{
+		exec: func(_ context.Context, _ abstract.Config, req abstract.ExecRequest) abstract.ExecResult {
+			gotReq = req
+			return abstract.ExecResult{ExitCode: 0}
+		},
+		status: func(_ context.Context, _ abstract.Config) abstract.StatusResult {
+			return abstract.StatusResult{
+				ActiveChecks:   1,
+				ActiveExecs:    2,
+				ReservedRamMiB: 3072,
+			}
+		},
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := runWithAPI(context.Background(), api, []string{"exec", "--exclusive", "--max-ram-mb", "2048", "--", "echo", "ok"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("exec --exclusive exit = %d stderr=%q", code, errBuf.String())
+	}
+	if !gotReq.Exclusive || gotReq.MaxRamMiB != 2048 || gotReq.Command != "echo" {
+		t.Fatalf("unexpected ExecRequest: %+v", gotReq)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runWithAPI(context.Background(), api, []string{"status"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("status human exit = %d stderr=%q", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "active_execs: 2\n") || !strings.Contains(out.String(), "reserved_ram_mib: 3072\n") {
+		t.Fatalf("status human output missing active_execs: %q", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runWithAPI(context.Background(), api, []string{"status", "--json"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("status json exit = %d stderr=%q", code, errBuf.String())
+	}
+	var st statusResultJSON
+	if err := json.Unmarshal(out.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.ActiveChecks != 1 || st.ActiveExecs != 2 || st.ReservedRamMiB != 3072 {
+		t.Fatalf("status json = %+v, want ActiveChecks=1 ActiveExecs=2 ReservedRamMiB=3072", st)
+	}
+}

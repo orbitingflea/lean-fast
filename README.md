@@ -35,7 +35,7 @@ lean-fast check --all
 
 ## Other commands
 
-`exec` runs a resource-heavy command exclusively (without overlapping other checkers). Pass `--max-ram-mb` (or configure `max_total_ram_mib`) to enforce a hard OS memory cap (requires Linux with cgroup v2 and a user `systemd` manager; fails closed if unavailable):
+`exec` runs a resource-heavy command under a hard OS memory cap (requires Linux with cgroup v2 and a user `systemd` manager; fails closed if unavailable). When host RAM limits are configured (`max_total_ram_mib` or `default_exec_ram_mib`), `exec` defaults to a bounded cap (`min(4096 MiB, max_total_ram_mib)`, override with `--max-ram-mb`) and reserves its cap from the shared host RAM budget alongside concurrent `check` runs. Pass `--exclusive` to drain active checks and run exclusively:
 
 ```bash
 lean-fast exec --max-ram-mb 2048 -- <command>

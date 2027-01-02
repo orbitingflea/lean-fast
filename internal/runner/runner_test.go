@@ -1100,6 +1100,19 @@ func TestScopeUnitValidationAndScopedBusEnv(t *testing.T) {
 	if len(baseSetEnv) != 2 || baseSetEnv[0] != "XDG_RUNTIME_DIR=/custom/base" || baseSetEnv[1] != "DBUS_SESSION_BUS_ADDRESS=" {
 		t.Fatalf("baseSetEnv = %v, want baseEnv overrides forwarded", baseSetEnv)
 	}
+
+	// Explicit WithMaxTotalRamMiB(0) keeps total RAM unlimited even when defaultMaxRamMiB > 0.
+	probeErr := errors.New("probe-called")
+	res := Run(context.Background(), abstract.Config{ProjectDir: abstract.DirPath(t.TempDir())}, abstract.ExecRequest{
+		Command:   "/bin/sh",
+		Args:      []string{"-c", "exit 0"},
+		MaxRamMiB: 4096,
+	}, WithDefaultMaxRamMiB(2048), WithMaxTotalRamMiB(0), withMemoryCapProbe(func(context.Context, []string) error {
+		return probeErr
+	}))
+	if res.Failure == nil || res.Failure.Kind != abstract.ErrMemoryCapMissing {
+		t.Fatalf("expected request > defaultMaxRamMiB with unlimited WithMaxTotalRamMiB(0) to pass ceiling check and reach probe, got %+v", res.Failure)
+	}
 }
 
 func waitForPIDFile(t *testing.T, pidFile string, maxWait time.Duration) int {
