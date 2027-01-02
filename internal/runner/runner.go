@@ -72,18 +72,21 @@ type memoryCapProbe func(ctx context.Context, env []string) error
 type Option func(*options)
 
 type options struct {
-	lockFn           LockFunc
-	probeFn          memoryCapProbe
-	defaultMaxRamMiB abstract.MiB
-	baseEnv          []string
-	maxCaptureBytes  int
-	stdin            io.Reader
-	stdout           io.Writer
-	stderr           io.Writer
-	scopeObserver    func(unitName string)
-	cgroupRoot       string
-	slice            string
-	scopeUnitFn      func() string
+	lockFn             LockFunc
+	probeFn            memoryCapProbe
+	defaultMaxRamMiB   abstract.MiB
+	maxTotalRamMiB     abstract.MiB
+	hasMaxTotalRamMiB  bool
+	exclusiveCacheLock bool
+	baseEnv            []string
+	maxCaptureBytes    int
+	stdin              io.Reader
+	stdout             io.Writer
+	stderr             io.Writer
+	scopeObserver      func(unitName string)
+	cgroupRoot         string
+	slice              string
+	scopeUnitFn        func() string
 }
 
 // WithLock registers a drain/exclusive-lock hook around the subprocess
@@ -94,12 +97,28 @@ func WithLock(fn LockFunc) Option {
 	}
 }
 
-// WithDefaultMaxRamMiB sets the host RAM default and upper ceiling; requests
-// above it fail fast with ErrTotalRamExceeded, and negative or overflowing
-// limits fail fast with ErrInvalidInput.
+// WithDefaultMaxRamMiB sets the default RAM cap used when req.MaxRamMiB == 0
+// (and also acts as the upper ceiling when WithMaxTotalRamMiB is not set).
 func WithDefaultMaxRamMiB(limit abstract.MiB) Option {
 	return func(o *options) {
 		o.defaultMaxRamMiB = limit
+	}
+}
+
+// WithMaxTotalRamMiB sets the host total RAM upper ceiling; requests above it
+// fail fast with ErrTotalRamExceeded.
+func WithMaxTotalRamMiB(limit abstract.MiB) Option {
+	return func(o *options) {
+		o.maxTotalRamMiB = limit
+		o.hasMaxTotalRamMiB = true
+	}
+}
+
+// WithExclusiveCacheLock controls whether LEAN_FAST_EXEC_CACHE_DIR is exported
+// into the child environment to reject nested same-cache check/clean calls.
+func WithExclusiveCacheLock(exclusive bool) Option {
+	return func(o *options) {
+		o.exclusiveCacheLock = exclusive
 	}
 }
 
@@ -173,13 +192,14 @@ func ProbeMemoryCap(ctx context.Context) error {
 // unresolved commands, canceled contexts, or missing RAM cap support.
 func Run(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest, opts ...Option) abstract.ExecResult {
 	o := options{
-		baseEnv:         os.Environ(),
-		maxCaptureBytes: defaultMaxCaptureBytes,
-		stdin:           os.Stdin,
-		stdout:          os.Stdout,
-		stderr:          os.Stderr,
-		cgroupRoot:      defaultCgroupRoot,
-		slice:           defaultSlice,
+		exclusiveCacheLock: true,
+		baseEnv:            os.Environ(),
+		maxCaptureBytes:    defaultMaxCaptureBytes,
+		stdin:              os.Stdin,
+		stdout:             os.Stdout,
+		stderr:             os.Stderr,
+		cgroupRoot:         defaultCgroupRoot,
+		slice:              defaultSlice,
 	}
 	for _, opt := range opts {
 		opt(&o)
@@ -190,7 +210,7 @@ func Run(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest, opt
 			fmt.Sprintf("recursive exec rejected: %s is already set", SentinelEnvVar), false)
 	}
 
-	if err := validateInputs(cfg, req, o.defaultMaxRamMiB); err != nil {
+	if err := validateInputs(cfg, req, o.defaultMaxRamMiB, o.maxTotalRamMiB); err != nil {
 		return failedResult(exitCodeInfra, abstract.ErrInvalidInput, err.Error(), false)
 	}
 
@@ -199,10 +219,14 @@ func Run(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest, opt
 		return failedResult(exitCodeInfra, abstract.ErrInvalidInput, err.Error(), false)
 	}
 
-	if o.defaultMaxRamMiB > 0 && req.MaxRamMiB > o.defaultMaxRamMiB {
+	ceiling := o.maxTotalRamMiB
+	if !o.hasMaxTotalRamMiB {
+		ceiling = o.defaultMaxRamMiB
+	}
+	if ceiling > 0 && req.MaxRamMiB > ceiling {
 		return failedResult(exitCodeInfra, abstract.ErrTotalRamExceeded,
 			fmt.Sprintf("requested max RAM limit %d MiB exceeds host total RAM limit %d MiB",
-				req.MaxRamMiB, o.defaultMaxRamMiB), false)
+				req.MaxRamMiB, ceiling), false)
 	}
 
 	effectiveMaxRam := req.MaxRamMiB
@@ -210,7 +234,7 @@ func Run(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest, opt
 		effectiveMaxRam = o.defaultMaxRamMiB
 	}
 
-	childEnv := buildChildEnv(o.baseEnv, req.ExtraEnv, cfg.CacheDir)
+	childEnv := buildChildEnv(o.baseEnv, req.ExtraEnv, cfg.CacheDir, o.exclusiveCacheLock)
 	mergedPath, _ := lookupEnv(childEnv, "PATH")
 
 	resolvedCmd, code, err := resolveExecutable(req.Command, workDir, mergedPath)
@@ -488,7 +512,7 @@ func failedResult(exitCode int, kind abstract.ErrorKind, msg string, retryable b
 	}
 }
 
-func validateInputs(cfg abstract.Config, req abstract.ExecRequest, defaultMaxRamMiB abstract.MiB) error {
+func validateInputs(cfg abstract.Config, req abstract.ExecRequest, defaultMaxRamMiB, maxTotalRamMiB abstract.MiB) error {
 	if strings.TrimSpace(req.Command) == "" {
 		return errors.New("command must not be empty")
 	}
@@ -517,6 +541,12 @@ func validateInputs(cfg abstract.Config, req abstract.ExecRequest, defaultMaxRam
 	}
 	if defaultMaxRamMiB > abstract.MiB(maxAllowedMiB) {
 		return fmt.Errorf("default max RAM limit %d MiB overflows byte representation", defaultMaxRamMiB)
+	}
+	if maxTotalRamMiB < 0 {
+		return fmt.Errorf("host total RAM limit must not be negative (got %d MiB)", maxTotalRamMiB)
+	}
+	if maxTotalRamMiB > abstract.MiB(maxAllowedMiB) {
+		return fmt.Errorf("host total RAM limit %d MiB overflows byte representation", maxTotalRamMiB)
 	}
 	if cfg.MaxQueueWait < 0 {
 		return fmt.Errorf("config MaxQueueWait must not be negative (got %s)", cfg.MaxQueueWait)

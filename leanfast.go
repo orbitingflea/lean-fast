@@ -81,17 +81,31 @@ func runExec(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest)
 		return execFail(fail)
 	}
 	cfg.CacheDir = abstract.DirPath(cacheDir)
-	limits, err := tickets.LoadHostLimits(cacheDir)
+	hostCfg, err := tickets.LoadHostConfig(cacheDir)
 	if err != nil {
 		return execFail(classifyTicketsError(err))
 	}
 
 	if mg := memgate.Discover(ctx, os.Environ()); mg != nil {
-		return runExecMemgate(ctx, cfg, req, mg)
+		return runExecMemgate(ctx, cfg, req, hostCfg, mg)
 	}
 
+	defaultMaxRam := tickets.EffectiveDefaultExecRamMiB(hostCfg)
+	effectiveMaxRam := req.MaxRamMiB
+	if effectiveMaxRam == 0 {
+		effectiveMaxRam = defaultMaxRam
+	}
+	exclusive := req.Exclusive || effectiveMaxRam <= 0
+
 	lockFn := func(context.Context) (runner.ReleaseFunc, error) {
-		lease, lfail := acquireCacheExclusive(ctx, cacheDir, cfg.MaxQueueWait)
+		if exclusive {
+			lease, lfail := acquireCacheExclusive(ctx, cacheDir, cfg.MaxQueueWait)
+			if lfail != nil {
+				return nil, &runner.FailureError{Failure: *lfail}
+			}
+			return func() { _ = lease.Release() }, nil
+		}
+		lease, _, lfail := tickets.AcquireExec(ctx, cacheDir, effectiveMaxRam, cfg.MaxQueueWait)
 		if lfail != nil {
 			return nil, &runner.FailureError{Failure: *lfail}
 		}
@@ -99,12 +113,14 @@ func runExec(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest)
 	}
 
 	return runner.Run(ctx, cfg, req,
-		runner.WithDefaultMaxRamMiB(limits.MaxTotalRamMiB),
+		runner.WithDefaultMaxRamMiB(defaultMaxRam),
+		runner.WithMaxTotalRamMiB(hostCfg.Limits.MaxTotalRamMiB),
+		runner.WithExclusiveCacheLock(exclusive),
 		runner.WithLock(lockFn),
 	)
 }
 
-func runExecMemgate(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest, mg *memgate.Client) abstract.ExecResult {
+func runExecMemgate(ctx context.Context, cfg abstract.Config, req abstract.ExecRequest, hostCfg tickets.HostConfig, mg *memgate.Client) abstract.ExecResult {
 	if req.MaxRamMiB == 0 {
 		st, err := mg.Status(ctx)
 		if err != nil {
@@ -113,7 +129,12 @@ func runExecMemgate(ctx context.Context, cfg abstract.Config, req abstract.ExecR
 			}
 			return execFail(&abstract.Failure{Kind: abstract.ErrOther, Message: fmt.Sprintf("query memgated budget: %v", err)})
 		}
-		req.MaxRamMiB = abstract.MiB(memgate.DefaultCapMiB(st))
+		memDefault := abstract.MiB(memgate.DefaultCapMiB(st))
+		defCap := hostCfg.DefaultExecRamMiB
+		if defCap == 0 {
+			defCap = tickets.DefaultExecRamMiB
+		}
+		req.MaxRamMiB = min(defCap, memDefault)
 	}
 	claimBytes := int64(req.MaxRamMiB) * bytesPerMiB
 	if req.MaxRamMiB < 0 || int64(req.MaxRamMiB) > maxAllowedMiB {
@@ -123,17 +144,27 @@ func runExecMemgate(ctx context.Context, cfg abstract.Config, req abstract.ExecR
 
 	var claimedUnit string
 	lockFn := func(context.Context) (runner.ReleaseFunc, error) {
-		unit, release, f := acquireExecMemgate(ctx, string(cfg.CacheDir), cfg.MaxQueueWait, mg, claimBytes, name)
+		if req.Exclusive {
+			unit, release, f := acquireExecMemgate(ctx, string(cfg.CacheDir), cfg.MaxQueueWait, mg, claimBytes, name)
+			if f != nil {
+				return nil, &runner.FailureError{Failure: *f}
+			}
+			claimedUnit = unit
+			return release, nil
+		}
+		unit := memgate.NewUnitName()
+		claim, _, f := mg.ClaimUnit(ctx, unit, claimBytes, cfg.MaxQueueWait, name)
 		if f != nil {
 			return nil, &runner.FailureError{Failure: *f}
 		}
 		claimedUnit = unit
-		return release, nil
+		return func() { _ = claim.Release() }, nil
 	}
 
 	return runner.Run(ctx, cfg, req,
 		runner.WithSlice(memgate.Slice),
 		runner.WithScopeUnitFunc(func() string { return claimedUnit }),
+		runner.WithExclusiveCacheLock(req.Exclusive),
 		runner.WithLock(lockFn),
 	)
 }
@@ -253,6 +284,7 @@ func runStatus(ctx context.Context, cfg abstract.Config) abstract.StatusResult {
 	}
 	res := abstract.StatusResult{
 		ActiveChecks:    snap.ActiveChecks,
+		ActiveExecs:     snap.ActiveExecs,
 		ReservedRamMiB:  snap.ReservedRamMiB,
 		ExclusiveActive: snap.ExclusiveActive,
 		Limits:          snap.Limits,

@@ -318,6 +318,7 @@ func (c *cliRunner) cmdExec(args []string) int {
 	fs.Var(&extraEnv, "env", "")
 	fs.DurationVar(&req.Timeout, "timeout", 0, "")
 	fs.Int64Var(&maxRamMiB, "max-ram-mb", 0, "")
+	fs.BoolVar(&req.Exclusive, "exclusive", false, "")
 	fs.BoolVar(&req.CaptureOutput, "capture", false, "")
 
 	cmdArgs, code, ok := c.parseSubFlags(fs, args, false, true)
@@ -540,7 +541,7 @@ Usage:
 
 Commands:
   check       Kernel-check and lint Lean 4 files using one-shot workers
-  exec        Run a command under a host RAM cap and exclusive lock
+  exec        Run a command under a host RAM cap (shared by default, or --exclusive)
   fetch-deps  Fetch only the remote dependency slice imported by targets
   status      Report live ticket reservations, host limits, and cache disk usage
   clean       Reclaim cache and dependency archive disk space
@@ -593,19 +594,22 @@ Flags:
 	},
 	"exec": {
 		withShared: true,
-		notes:      sharedNotes{unusedDepCache: true, queueWait: "Maximum wait for an exclusive lock slot"},
+		notes:      sharedNotes{unusedDepCache: true, queueWait: "Maximum wait for a RAM or exclusive lock slot"},
 		body: `Usage: lean-fast exec [flags] [--] <command> [args...]
 
-Wait for active checks to drain under an exclusive lock and run one command tree
-capped to --max-ram-mb (or host max_total_ram_mib from host.json). Returns the
-command's own exit code (0-255) on normal completion, 2 on usage or operational
-errors, and 130 on cancellation.
+Run one command tree capped to --max-ram-mb (defaulting to min(4096 MiB,
+max_total_ram_mib) or default_exec_ram_mib when host RAM limits are set),
+sharing the max_total_ram_mib budget with concurrent check runs. Pass
+--exclusive (or run uncapped) to drain active checks and shared execs first.
+Returns the command's own exit code (0-255) on normal completion, 2 on usage
+or operational errors, and 130 on cancellation.
 
 Flags:
   --workdir <dir>          Working directory for the command
   --env <KEY=VALUE>        Extra environment variable for the command (repeatable)
   --timeout <dur>          Execution timeout excluding queue wait (0 = disabled)
   --max-ram-mb <MiB>       Hard RAM cap in MiB (0 = host default)
+  --exclusive              Drain active checks and shared execs under an exclusive lock
   --capture                Buffer stdout and stderr instead of streaming (implied by --json)
 `,
 	},

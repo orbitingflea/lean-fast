@@ -60,6 +60,11 @@ func TestExecMemgate(t *testing.T) {
 	report := func(maxRamMiB abstract.MiB) abstract.ExecRequest {
 		return abstract.ExecRequest{Command: "/bin/sh", Args: []string{"-c", scopeReport}, MaxRamMiB: maxRamMiB, CaptureOutput: true}
 	}
+	reportExclusive := func(maxRamMiB abstract.MiB) abstract.ExecRequest {
+		req := report(maxRamMiB)
+		req.Exclusive = true
+		return req
+	}
 	checkScope := func(t *testing.T, res abstract.ExecResult, claim memgatetest.Claim, wantMiB int64) {
 		t.Helper()
 		if res.Failure != nil || res.ExitCode != 0 {
@@ -130,6 +135,21 @@ func TestExecMemgate(t *testing.T) {
 		checkScope(t, res, newClaims(before)[0], 128)
 	})
 
+	t.Run("shared exec runs concurrently with active check session", func(t *testing.T) {
+		before := len(d.Claims())
+		session, _, f := tickets.AcquireSession(ctx, cacheDir, time.Second)
+		if f != nil {
+			t.Fatalf("AcquireSession: %+v", f)
+		}
+		defer session.Release()
+		res := leanfast.Exec(ctx, cfg, report(128))
+		claims := newClaims(before)
+		if len(claims) != 1 {
+			t.Fatalf("claims = %+v, want single direct memgated claim without yielding", claims)
+		}
+		checkScope(t, res, claims[0], 128)
+	})
+
 	t.Run("yields its claim to active checks and busy memgated", func(t *testing.T) {
 		d.SetCapacity(128 * mibBytes)
 		defer d.SetCapacity(1 << 50)
@@ -140,7 +160,7 @@ func TestExecMemgate(t *testing.T) {
 		}
 		done := make(chan abstract.ExecResult, 1)
 		go func() {
-			done <- leanfast.Exec(ctx, abstract.Config{ProjectDir: cfg.ProjectDir, CacheDir: cfg.CacheDir}, report(128))
+			done <- leanfast.Exec(ctx, abstract.Config{ProjectDir: cfg.ProjectDir, CacheDir: cfg.CacheDir}, reportExclusive(128))
 		}()
 		memgatetest.WaitFor(t, 2*time.Second, "exec claim yielded", func() bool {
 			c := newClaims(before)
@@ -190,7 +210,7 @@ func TestExecMemgate(t *testing.T) {
 		defer session.Release()
 		done := make(chan abstract.ExecResult, 1)
 		go func() {
-			done <- leanfast.Exec(ctx, abstract.Config{ProjectDir: cfg.ProjectDir, CacheDir: cfg.CacheDir, MaxQueueWait: time.Second}, report(128))
+			done <- leanfast.Exec(ctx, abstract.Config{ProjectDir: cfg.ProjectDir, CacheDir: cfg.CacheDir, MaxQueueWait: time.Second}, reportExclusive(128))
 		}()
 		memgatetest.WaitFor(t, 5*time.Second, "exec claim yielded", func() bool {
 			c := newClaims(before)
@@ -222,7 +242,7 @@ func TestExecMemgate(t *testing.T) {
 		defer session.Release()
 		tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		res := leanfast.Exec(tctx, abstract.Config{ProjectDir: cfg.ProjectDir, CacheDir: cfg.CacheDir, MaxQueueWait: 450 * time.Millisecond}, report(128))
+		res := leanfast.Exec(tctx, abstract.Config{ProjectDir: cfg.ProjectDir, CacheDir: cfg.CacheDir, MaxQueueWait: 450 * time.Millisecond}, reportExclusive(128))
 		if res.ExitCode != 2 || res.Failure == nil || res.Failure.Kind != abstract.ErrQueueTimedOut || !res.Failure.Retryable {
 			t.Fatalf("exec = exit %d %+v, want retryable ErrQueueTimedOut", res.ExitCode, res.Failure)
 		}
@@ -255,7 +275,7 @@ func TestExecMemgate(t *testing.T) {
 		if cr.Failure == nil || cr.Failure.Kind != abstract.ErrQueueTimedOut || !cr.Failure.Retryable || !strings.Contains(cr.Failure.Message, "MEMRUN_JOB") {
 			t.Fatalf("clean in a job with an active check = %+v, want retryable ErrQueueTimedOut", cr.Failure)
 		}
-		er := leanfast.Exec(ctx, unbounded, abstract.ExecRequest{Command: "/bin/true", MaxRamMiB: 32})
+		er := leanfast.Exec(ctx, unbounded, abstract.ExecRequest{Command: "/bin/true", MaxRamMiB: 32, Exclusive: true})
 		if er.ExitCode != 2 || er.Failure == nil || er.Failure.Kind != abstract.ErrQueueTimedOut || !er.Failure.Retryable {
 			t.Fatalf("exec in a job with an active check = exit %d %+v, want retryable ErrQueueTimedOut", er.ExitCode, er.Failure)
 		}

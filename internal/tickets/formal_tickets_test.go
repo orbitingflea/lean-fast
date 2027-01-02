@@ -68,6 +68,9 @@ func acquireAny(kind string, ctx context.Context, dir string, s *Session, claim 
 	case "conc":
 		l, _, f := s.AcquireConcurrencySlot(ctx, wait)
 		return l.Release, l.ClaimMiB(), f
+	case "exec-ram":
+		l, _, f := AcquireExec(ctx, dir, claim, wait)
+		return l.Release, l.ClaimMiB(), f
 	default:
 		l, _, f := AcquireExclusive(ctx, dir, wait)
 		return l.Release, l.ClaimMiB(), f
@@ -432,7 +435,8 @@ func TestFormalTicketsDeadlineAndCleanup(t *testing.T) {
 		inSess     bool
 	}{
 		{"session", "", false}, {"job-session", "", false}, {"check", "wait-", false},
-		{"slot", "slot-wait-", true}, {"conc", "slot-wait-", true}, {"exec", "exec-wait-", false},
+		{"exec-ram", "wait-", false}, {"slot", "slot-wait-", true}, {"conc", "slot-wait-", true},
+		{"exec", "exec-wait-", false},
 	} {
 		t.Run(e.kind, func(t *testing.T) {
 			t.Parallel()

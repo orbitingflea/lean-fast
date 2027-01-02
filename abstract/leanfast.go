@@ -107,6 +107,7 @@ type ExecRequest struct {
 	ExtraEnv      map[string]string
 	Timeout       time.Duration
 	MaxRamMiB     MiB
+	Exclusive     bool
 	CaptureOutput bool
 }
 
@@ -136,6 +137,7 @@ type FetchDepsResult struct {
 
 type StatusResult struct {
 	ActiveChecks    int
+	ActiveExecs     int
 	ReservedRamMiB  MiB
 	ExclusiveActive bool
 	Limits          HostLimits
@@ -173,8 +175,10 @@ type CleanResult struct {
 // CacheDir/host.json (or env defaults); claims above MaxTotalRamMiB fail fast.
 type CheckFn func(ctx context.Context, cfg Config, req CheckRequest) CheckResult
 
-// ExecFn waits for active checks to drain via an exclusive lock under CacheDir
-// and runs one command tree capped to MaxRamMiB (defaults to host total RAM).
+// ExecFn runs one command tree, reserving its hard-capped MaxRamMiB from the
+// shared host RAM budget alongside active checks (defaulting to a bounded host
+// cap when host RAM limits are configured) or draining active checks and shared
+// execs under an exclusive lock when Exclusive is true or no RAM cap applies.
 // Fails closed without hard RAM cap support; rejects nested calls. Ordinary
 // non-zero command exits return ExitCode with Failure == nil.
 type ExecFn func(ctx context.Context, cfg Config, req ExecRequest) ExecResult

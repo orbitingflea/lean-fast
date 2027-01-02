@@ -1914,3 +1914,152 @@ func TestLockedCheckTicketRequiresExplicitClaimMiB(t *testing.T) {
 		})
 	}
 }
+
+func TestDefaultExecRamMiBConfigAndClamping(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(EnvCacheDiskMiB, "")
+	t.Setenv(EnvTotalRamMiB, "")
+	t.Setenv(EnvMaxConcurrent, "")
+	t.Setenv(EnvDynamicRamMultiplier, "")
+	t.Setenv(EnvDefaultExecRamMiB, "3072")
+
+	cfg, err := LoadHostConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadHostConfig env: %v", err)
+	}
+	if cfg.DefaultExecRamMiB != 3072 || EffectiveDefaultExecRamMiB(cfg) != 3072 {
+		t.Fatalf("env default_exec_ram_mib = (%d, eff=%d), want (3072, 3072)", cfg.DefaultExecRamMiB, EffectiveDefaultExecRamMiB(cfg))
+	}
+
+	writeLimits(t, dir, `{"max_total_ram_mib": 16384, "default_exec_ram_mib": 2048}`)
+	cfg, err = LoadHostConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadHostConfig host.json: %v", err)
+	}
+	if cfg.DefaultExecRamMiB != 2048 || EffectiveDefaultExecRamMiB(cfg) != 2048 {
+		t.Fatalf("host.json default_exec_ram_mib = (%d, eff=%d), want (2048, 2048)", cfg.DefaultExecRamMiB, EffectiveDefaultExecRamMiB(cfg))
+	}
+
+	for _, tc := range []struct {
+		name string
+		cfg  HostConfig
+		want abstract.MiB
+	}{
+		{"unbounded", HostConfig{}, 0},
+		{"bounded_default_4096", HostConfig{Limits: abstract.HostLimits{MaxTotalRamMiB: 16384}}, DefaultExecRamMiB},
+		{"bounded_clamped_below_4096", HostConfig{Limits: abstract.HostLimits{MaxTotalRamMiB: 2048}}, 2048},
+		{"explicit_clamped_to_total", HostConfig{Limits: abstract.HostLimits{MaxTotalRamMiB: 2048}, DefaultExecRamMiB: 8192}, 2048},
+		{"explicit_under_total", HostConfig{Limits: abstract.HostLimits{MaxTotalRamMiB: 16384}, DefaultExecRamMiB: 8192}, 8192},
+		{"explicit_without_total", HostConfig{DefaultExecRamMiB: 2048}, 2048},
+	} {
+		if got := EffectiveDefaultExecRamMiB(tc.cfg); got != tc.want {
+			t.Errorf("%s: EffectiveDefaultExecRamMiB = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestAcquireExecConcurrentWithCheckAndFIFONoStarvation(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	writeLimits(t, dir, `{"max_total_ram_mib": 1000, "max_concurrent_checks": 1}`)
+
+	if _, _, f := AcquireExec(ctx, dir, 0, time.Second); f == nil || f.Kind != abstract.ErrInvalidInput {
+		t.Fatalf("AcquireExec(0) = %+v, want ErrInvalidInput", f)
+	}
+	if _, _, f := AcquireExec(ctx, dir, 1001, time.Second); f == nil || f.Kind != abstract.ErrTotalRamExceeded {
+		t.Fatalf("AcquireExec(1001) = %+v, want ErrTotalRamExceeded", f)
+	}
+
+	sess, _, f := AcquireSession(ctx, dir, time.Second)
+	if f != nil {
+		t.Fatalf("AcquireSession: %+v", f)
+	}
+	defer sess.Release()
+
+	chk, _, f := sess.AcquireCheck(ctx, 400, time.Second)
+	if f != nil {
+		t.Fatalf("AcquireCheck(400): %+v", f)
+	}
+
+	// Shared exec runs concurrently even when max_concurrent_checks=1 is full,
+	// sharing max_total_ram_mib and appearing in Inspect.
+	ex1, _, f := AcquireExec(ctx, dir, 500, time.Second)
+	if f != nil {
+		_ = chk.Release()
+		t.Fatalf("AcquireExec(500) alongside check(400): %+v", f)
+	}
+
+	snap, err := Inspect(dir)
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+	if snap.ActiveChecks != 1 || snap.ActiveExecs != 1 || snap.ReservedRamMiB != 900 || snap.ExclusiveActive {
+		t.Fatalf("Inspect = %+v, want ActiveChecks=1 ActiveExecs=1 ReservedRamMiB=900 ExclusiveActive=false", snap)
+	}
+
+	// TryUpgradeExclusive must fail while a shared exec is active.
+	if _, f := sess.TryUpgradeExclusive(ctx); f == nil || f.Kind != abstract.ErrQueueTimedOut {
+		t.Fatalf("TryUpgradeExclusive with active shared exec = %+v, want ErrQueueTimedOut", f)
+	}
+
+	// Larger exec(600) queues behind active check(400)+exec(500); once check(400)
+	// releases (leaving 500 used), a later small check(100) must NOT jump ahead
+	// of the queued exec(600).
+	order := make(chan string, 2)
+	ex2Done := make(chan *abstract.Failure, 1)
+	go func() {
+		l, _, af := AcquireExec(ctx, dir, 600, 3*time.Second)
+		if af == nil {
+			order <- "exec600"
+			_ = l.Release()
+		}
+		ex2Done <- af
+	}()
+	waitForPrefix(t, dir, "wait-", 2*time.Second)
+
+	_ = chk.Release()
+
+	chk2Done := make(chan *abstract.Failure, 1)
+	go func() {
+		l, _, af := AcquireCheck(ctx, dir, 100, 3*time.Second)
+		if af == nil {
+			order <- "check100"
+			_ = l.Release()
+		}
+		chk2Done <- af
+	}()
+	time.Sleep(80 * time.Millisecond)
+	select {
+	case got := <-order:
+		t.Fatalf("smaller check jumped ahead of queued exec: %s", got)
+	default:
+	}
+
+	_ = ex1.Release()
+	if af := <-ex2Done; af != nil {
+		t.Fatalf("queued exec600 failed: %+v", af)
+	}
+	if af := <-chk2Done; af != nil {
+		t.Fatalf("queued check100 failed: %+v", af)
+	}
+	if a, b := <-order, <-order; a != "exec600" || b != "check100" {
+		t.Fatalf("FIFO order = [%s %s], want [exec600 check100]", a, b)
+	}
+
+	// Exclusive lease must wait for active shared exec to finish.
+	exHold, _, f := AcquireExec(ctx, dir, 200, time.Second)
+	if f != nil {
+		t.Fatalf("AcquireExec(200): %+v", f)
+	}
+	_ = sess.Release()
+	if _, f := TryAcquireExclusive(ctx, dir); f == nil || f.Kind != abstract.ErrQueueTimedOut {
+		_ = exHold.Release()
+		t.Fatalf("TryAcquireExclusive with active shared exec = %+v, want ErrQueueTimedOut", f)
+	}
+	_ = exHold.Release()
+	excl, f := TryAcquireExclusive(ctx, dir)
+	if f != nil {
+		t.Fatalf("TryAcquireExclusive after shared exec release: %+v", f)
+	}
+	_ = excl.Release()
+}

@@ -267,23 +267,28 @@ under a build lock inside `<cacheDir>/toolchains/<key>/`. Each one-shot worker:
 
 `HostConfig` is read from `<cacheDir>/host.json` (with env fallbacks
 `LEAN_FAST_CACHE_DISK_MIB`, `LEAN_FAST_TOTAL_RAM_MIB`,
-`LEAN_FAST_MAX_CONCURRENT`, and `LEAN_FAST_DYNAMIC_RAM_MULTIPLIER`; values set
-in `host.json` take precedence over environment variables).[^tickets-limits] The
-public `HostLimits` struct exposes the first three fields:[^abstract-contract]
+`LEAN_FAST_MAX_CONCURRENT`, `LEAN_FAST_DYNAMIC_RAM_MULTIPLIER`, and
+`LEAN_FAST_DEFAULT_EXEC_RAM_MIB`; values set in `host.json` take precedence over
+environment variables).[^tickets-limits] The public `HostLimits` struct exposes
+the first three fields:[^abstract-contract]
 
 - `max_cache_disk_mib`: Global LRU eviction ceiling covering `cache.sqlite`,
   sidecars, and `modules/`. When `check` evicts entries last used within
   24 hours, both `CheckResult.EvictedUnder24h` and `StatusResult.EvictedUnder24h`
   surface the churn count.
 - `max_total_ram_mib`: Shared RAM reservation ceiling enforced across active
-  `check` tickets (`--max-ram-mb` > `.proof-memory.json` > `max_total_ram_mib`).
-  Claims exceeding `max_total_ram_mib` fail fast with `total_ram_exceeded`
-  instead of being silently clamped. For `exec`, `MaxRamMiB == 0` defaults to
-  `max_total_ram_mib`, and requests above it also fail fast before waiting.
-- `max_concurrent_checks`: Upper bound on simultaneous `check` ticket holders.
+  `check` and RAM-budgeted `exec` tickets (`--max-ram-mb` > `.proof-memory.json`
+  > `max_total_ram_mib` for `check`; `--max-ram-mb` > `min(default_exec_ram_mib, max_total_ram_mib)`
+  with default `4096 MiB` for `exec`). Claims exceeding `max_total_ram_mib` fail
+  fast with `total_ram_exceeded` instead of being silently clamped.
+- `max_concurrent_checks`: Upper bound on simultaneous `check` ticket holders
+  (applies only to `check`, not to RAM-budgeted `exec` tickets).
 
 `HostConfig` additionally reads:[^tickets-limits]
 
+- `default_exec_ram_mib` (env fallback `LEAN_FAST_DEFAULT_EXEC_RAM_MIB`, default
+  `4096 MiB` clamped against `max_total_ram_mib` when bounded): Default hard
+  memory cap for `exec` when `--max-ram-mb` is omitted.
 - `dynamic_ram_multiplier` (env fallback `LEAN_FAST_DYNAMIC_RAM_MULTIPLIER`,
   default `2.0`, `0` disables): On Linux (where the `RssAnon` watchdog enforces
   per-file caps), each uncached module claims
@@ -295,26 +300,34 @@ public `HostLimits` struct exposes the first three fields:[^abstract-contract]
   watchdog, the worker releases its small RAM slot (keeping its session lease)
   before re-acquiring `fixed_cap` and retrying once.
 
-`exec` and `clean` acquire an exclusive ticket after active sessions and checks
-drain (`exec-wait` blocks new sessions and standalone `check` entrants from
-sneaking ahead while allowing already-active sessions to acquire their
-remaining per-file RAM slots and finish without deadlock).
+RAM-budgeted `exec` runs reserve their hard-capped `MaxRamMiB` from the shared
+ticket pool (`AcquireExec`, sharing the FIFO `wait` queue with `check` so larger
+`exec` requests never starve behind churning smaller checks) and execute
+concurrently with `check` runs. `clean`, `exec --exclusive`, and uncapped `exec`
+runs acquire an exclusive ticket after active sessions, checks, and shared
+`exec` runs drain (`exec-wait` blocks new sessions, standalone `check`, and
+shared `exec` entrants from sneaking ahead while allowing already-active
+sessions to acquire their remaining per-file RAM slots and finish without
+deadlock).
 
 On Linux hosts running `memgated`, `check` and `exec` automatically use
 `memgated` as the machine-wide RAM arbiter instead of `host.json`'s static
 `max_total_ram_mib` (while keeping local `tickets/` for cache exclusivity,
 `max_concurrent_checks`, and offline fallback). Cross-queue lock cycles are
 avoided by taking `memgated` claims before local concurrency slots in `check`,
-never holding an exclusive cache ticket while queued in `memgated` (and
+running non-exclusive `exec` with a `memgated` claim alone (no exclusive cache
+ticket), never holding an exclusive cache ticket while queued in `memgated` (and
 yielding the claim if active check sessions need `memgated` RAM to drain) in
-`exec`, skipping queued exclusive waiters for nested `MEMRUN_JOB` check
-sessions, and failing fast instead of blocking unboundedly on exclusive cache
-locks inside `MEMRUN_JOB`. Uncached Lean workers and dynamic `lakefile.lean`
-evaluations run in uncapped `memgate.slice` scopes (accounting non-reclaimable
-memory while leaving shared `.olean` page cache uncapped and enforcing private
-`RssAnon` via the watchdog); `exec` runs in a `MemoryMax`-capped
-`memgate.slice` scope with `MEMRUN_JOB` exported so nested `memrun` calls run
-in place. When no explicit per-file or `exec` RAM cap is set, the default cap
+`exec --exclusive`, skipping queued exclusive waiters for nested `MEMRUN_JOB`
+check sessions, and failing fast instead of blocking unboundedly on exclusive
+cache locks inside `MEMRUN_JOB`. Uncached Lean workers and dynamic
+`lakefile.lean` evaluations run in uncapped `memgate.slice` scopes (accounting
+non-reclaimable memory while leaving shared `.olean` page cache uncapped and
+enforcing private `RssAnon` via the watchdog); `exec` runs in a
+`MemoryMax`-capped `memgate.slice` scope with `MEMRUN_JOB` exported so nested
+`memrun` calls run in place. When no explicit `exec` RAM cap is set, the default
+cap is `min(default_exec_ram_mib, 90% of memgated max_claim)` (with
+`default_exec_ram_mib` defaulting to `4096 MiB`); for `check`, the default cap
 is 90% of `memgated`'s current `max_claim`.
 
 [^abstract-contract]: `abstract/leanfast.go`

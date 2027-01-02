@@ -110,13 +110,17 @@ func lookupEnv(env []string, key string) (string, bool) {
 	return val, found
 }
 
-func buildChildEnv(baseEnv []string, extra map[string]string, cacheDir abstract.DirPath) []string {
+func buildChildEnv(baseEnv []string, extra map[string]string, cacheDir abstract.DirPath, exclusiveCacheLock bool) []string {
 	kv := envSliceToMap(baseEnv)
 	for k, v := range extra {
 		kv[k] = v
 	}
 	kv[SentinelEnvVar] = "1"
-	kv[ExecCacheEnvVar] = string(cacheDir)
+	if exclusiveCacheLock {
+		kv[ExecCacheEnvVar] = string(cacheDir)
+	} else {
+		delete(kv, ExecCacheEnvVar)
+	}
 	return formatSortedEnv(kv)
 }
 

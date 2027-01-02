@@ -1321,3 +1321,42 @@ func TestNestedCacheTestIgnoresInheritedEnv(t *testing.T) {
 		t.Fatal("marker outside exec sentinel and cwd must not trigger child mode")
 	}
 }
+
+func TestStatusReportsActiveSharedExecReservations(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+	cacheDir := filepath.Join(tmp, "cache")
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cacheDir, tickets.HostLimitsFile),
+		[]byte(`{"max_total_ram_mib": 4096, "max_concurrent_checks": 1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(tickets.EnvTotalRamMiB, "")
+	t.Setenv(tickets.EnvMaxConcurrent, "")
+
+	chk, _, fail := tickets.AcquireCheck(ctx, cacheDir, 512, time.Second)
+	if fail != nil {
+		t.Fatalf("AcquireCheck: %+v", fail)
+	}
+	defer chk.Release()
+
+	ex, _, fail := tickets.AcquireExec(ctx, cacheDir, 1024, time.Second)
+	if fail != nil {
+		t.Fatalf("AcquireExec: %+v", fail)
+	}
+	defer ex.Release()
+
+	st := leanfast.Status(ctx, abstract.Config{
+		ProjectDir:  abstract.DirPath(tmp),
+		CacheDir:    abstract.DirPath(cacheDir),
+		DepCacheDir: abstract.DirPath(filepath.Join(tmp, "deps")),
+	})
+	if st.Failure != nil {
+		t.Fatalf("Status: %+v", st.Failure)
+	}
+	if st.ActiveChecks != 1 || st.ActiveExecs != 1 || st.ReservedRamMiB != 1536 || st.ExclusiveActive {
+		t.Fatalf("Status = %+v, want ActiveChecks=1 ActiveExecs=1 ReservedRamMiB=1536 ExclusiveActive=false", st)
+	}
+}
