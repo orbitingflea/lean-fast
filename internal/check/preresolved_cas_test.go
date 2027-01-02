@@ -634,3 +634,350 @@ func BenchmarkCheckWarmAll1000Modules(b *testing.B) {
 		runShape(b, 25, 40)
 	})
 }
+
+func TestPreResolvedTrackerInvalidatesDependentsOnUpstreamHashChange(t *testing.T) {
+	projDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{
+		"Demo/A.lean": "def a : Nat := 1\n",
+		"Demo/B.lean": "import Demo.A\ndef b : Nat := a + 1\n",
+		"Demo/C.lean": "import Demo.B\ndef c : Nat := b + 1\n",
+		"Demo/D.lean": "def d : Nat := 9\n",
+	})
+	clientEnv := buildClientEnv(baseEnv, nil)
+	ctx := context.Background()
+
+	coldPlan, err := workspace.PlanCheck(ctx, cacheDir, workspace.CheckPlanInput{
+		WorktreeDir: projDir,
+		All:         true,
+		ClientEnv:   clientEnv,
+	})
+	if err != nil {
+		t.Fatalf("cold PlanCheck: %v", err)
+	}
+	resolvedSeed := make(map[string]workspace.ResolvedModuleArtifact)
+	oleanByMod := make(map[string][]string)
+	metaByMod := make(map[string]string)
+	for _, lvl := range coldPlan.Levels {
+		for _, pm := range lvl {
+			exp := "exp-v1-" + pm.Module
+			_, mPath, oParts, iParts := seedModuleCASBundle(t, cacheDir, coldPlan.Layout, coldPlan.Layout.PackageName, pm, resolvedSeed, exp, true, pm.NeedsRuntimeIR)
+			oleanByMod[pm.Module] = oParts
+			metaByMod[pm.Module] = mPath
+			resolvedSeed[pm.Module] = workspace.ResolvedModuleArtifact{
+				Module:               pm.Module,
+				IsModule:             pm.Header.IsModule,
+				BaseOleanPath:        oParts[0],
+				OleanParts:           oParts,
+				IRParts:              iParts,
+				OleanExportHash:      exp,
+				PrivateExportHash:    exp,
+				ModuleAutomationHash: "auto-" + exp,
+				AxiomDigest:          "ax-" + exp,
+				Unstubbed:            true,
+				BackendCompiled:      true,
+			}
+		}
+	}
+
+	warmPlan, err := workspace.PlanCheck(ctx, cacheDir, workspace.CheckPlanInput{
+		WorktreeDir: projDir,
+		All:         true,
+		ClientEnv:   clientEnv,
+	})
+	if err != nil {
+		t.Fatalf("warm PlanCheck: %v", err)
+	}
+
+	if err := os.Remove(oleanByMod["Demo.A"][0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(metaByMod["Demo.D"]); err != nil {
+		t.Fatal(err)
+	}
+
+	callLog := filepath.Join(t.TempDir(), "calls")
+	bin := makeFakeWorker(t, fakeWorkerSpec{
+		CallCountPath: callLog,
+		ExportHashByMod: map[string]string{
+			"Demo.A": "exp-v2-Demo.A",
+			"Demo.B": "exp-v2-Demo.B",
+			"Demo.C": "exp-v2-Demo.C",
+		},
+	})
+	session, _, acqFail := tickets.AcquireSession(ctx, cacheDir, 0)
+	if acqFail != nil {
+		t.Fatalf("AcquireSession: %+v", acqFail)
+	}
+	defer func() { _ = session.Release() }()
+	st, err := store.Open(cacheDir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	temps := runTempDirs{cacheDir: cacheDir}
+	defer temps.cleanup()
+	w := &waveExecContext{
+		store:            st,
+		gate:             &subprocessGate{qBudget: &queueBudget{}, session: session},
+		cacheDir:         cacheDir,
+		canonProj:        projDir,
+		baseEnv:          baseEnv,
+		clientEnv:        clientEnv,
+		ensureScratchLib: temps.ensureScratchLib,
+		addCleanupDir:    temps.addCleanupDir,
+		opts:             checkOptions{workerBin: bin},
+	}
+
+	mods, _, gotRes, allOK, _, fail := w.executePlan(ctx, warmPlan)
+	if !allOK || fail != nil || len(mods) != 4 {
+		t.Fatalf("executePlan failed: allOK=%v fail=%v mods=%+v", allOK, fail, mods)
+	}
+	if gotCalls := countLines(t, callLog); gotCalls != 3 {
+		t.Fatalf("worker calls = %d, want 3 (Demo.A, Demo.B, Demo.C)", gotCalls)
+	}
+	byMod := make(map[string]abstract.ModuleResult, len(mods))
+	for _, m := range mods {
+		byMod[string(m.Module)] = m
+	}
+	for _, mod := range []string{"Demo.A", "Demo.B", "Demo.C"} {
+		if byMod[mod].ModuleCacheHit {
+			t.Fatalf("%s unexpectedly hit stale PreResolved cache after upstream hash change", mod)
+		}
+		if got := gotRes[mod].OleanExportHash; got != "exp-v2-"+mod {
+			t.Fatalf("%s export hash = %q, want exp-v2-%s", mod, got, mod)
+		}
+	}
+	if !byMod["Demo.D"].ModuleCacheHit {
+		t.Fatalf("independent Demo.D should still reuse trusted PreResolved CAS entry")
+	}
+	if got := gotRes["Demo.D"].OleanExportHash; got != "exp-v1-Demo.D" {
+		t.Fatalf("Demo.D export hash = %q, want exp-v1-Demo.D", got)
+	}
+}
+
+func TestPreResolvedCASBatchTouchesStaleModulesAcrossChunks(t *testing.T) {
+	const count = 600
+	files := make(map[string]string, count)
+	for i := 0; i < count; i++ {
+		files[fmt.Sprintf("Demo/M%04d.lean", i)] = fmt.Sprintf("def m%d : Nat := %d\n", i, i)
+	}
+	projDir, cacheDir, baseEnv := makeFakeProject(t, files)
+	clientEnv := buildClientEnv(baseEnv, nil)
+	ctx := context.Background()
+
+	coldPlan, err := workspace.PlanCheck(ctx, cacheDir, workspace.CheckPlanInput{
+		WorktreeDir: projDir,
+		All:         true,
+		ClientEnv:   clientEnv,
+	})
+	if err != nil {
+		t.Fatalf("cold PlanCheck: %v", err)
+	}
+	casKeys := make(map[string]string, count)
+	for _, lvl := range coldPlan.Levels {
+		for _, pm := range lvl {
+			exp := "exp-" + pm.Module
+			key, _, _, _ := seedModuleCASBundle(t, cacheDir, coldPlan.Layout, coldPlan.Layout.PackageName, pm, nil, exp, true, false)
+			casKeys[pm.Module] = key
+		}
+	}
+	warmPlan, err := workspace.PlanCheck(ctx, cacheDir, workspace.CheckPlanInput{
+		WorktreeDir: projDir,
+		All:         true,
+		ClientEnv:   clientEnv,
+	})
+	if err != nil {
+		t.Fatalf("warm PlanCheck: %v", err)
+	}
+
+	now := time.Unix(1_750_000_000, 0).UTC()
+	st, err := store.Open(cacheDir, store.WithNow(func() time.Time { return now }), store.WithTouchInterval(10*time.Second))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	w := &waveExecContext{
+		store:     st,
+		cacheDir:  cacheDir,
+		canonProj: projDir,
+		baseEnv:   baseEnv,
+		clientEnv: clientEnv,
+	}
+	mods1, _, _, allOK1, wrote1, fail1 := w.executePlan(ctx, warmPlan)
+	if !allOK1 || fail1 != nil || len(mods1) != count || !wrote1 {
+		t.Fatalf("first executePlan: allOK=%v fail=%v mods=%d wrote=%v", allOK1, fail1, len(mods1), wrote1)
+	}
+
+	t2 := now.Add(2 * time.Hour)
+	now = t2
+	mods2, _, _, allOK2, wrote2, fail2 := w.executePlan(ctx, warmPlan)
+	if !allOK2 || fail2 != nil || len(mods2) != count || wrote2 {
+		t.Fatalf("second executePlan: allOK=%v fail=%v mods=%d wrote=%v", allOK2, fail2, len(mods2), wrote2)
+	}
+	for mod, key := range casKeys {
+		ent, ok, err := st.GetModule(ctx, key)
+		if err != nil || !ok {
+			t.Fatalf("%s GetModule(%s) = (%v, %v)", mod, key, ok, err)
+		}
+		if ent.LastUsedUnix != t2.Unix() {
+			t.Fatalf("%s LastUsedUnix = %d, want %d", mod, ent.LastUsedUnix, t2.Unix())
+		}
+	}
+}
+
+func TestPreResolvedCASKeyTrustedRejectsPostPlanMutations(t *testing.T) {
+	projDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{
+		"Demo/A.lean": "def a : Nat := 1\n",
+	})
+	clientEnv := buildClientEnv(baseEnv, nil)
+	ctx := context.Background()
+
+	coldPlan, err := workspace.PlanCheck(ctx, cacheDir, workspace.CheckPlanInput{
+		WorktreeDir: projDir,
+		All:         true,
+		ClientEnv:   clientEnv,
+	})
+	if err != nil {
+		t.Fatalf("cold PlanCheck: %v", err)
+	}
+	seedModuleCASBundle(t, cacheDir, coldPlan.Layout, coldPlan.Layout.PackageName, coldPlan.Levels[0][0], nil, "exp-a", true, false)
+
+	warmPlan, err := workspace.PlanCheck(ctx, cacheDir, workspace.CheckPlanInput{
+		WorktreeDir: projDir,
+		All:         true,
+		ClientEnv:   clientEnv,
+	})
+	if err != nil {
+		t.Fatalf("warm PlanCheck: %v", err)
+	}
+	basePM := warmPlan.Levels[0][0]
+	tcDig := warmPlan.Layout.Toolchain.Digest
+	pkg := warmPlan.Layout.PackageName
+	if !basePM.PreResolvedCASKeyTrusted(cacheDir, pkg, tcDig) {
+		t.Fatalf("expected unmodified warm PlannedModule to be trusted")
+	}
+
+	cases := []struct {
+		name  string
+		check func() bool
+	}{
+		{"wrong_cache_dir", func() bool {
+			pm := basePM
+			return pm.PreResolvedCASKeyTrusted(t.TempDir(), pkg, tcDig)
+		}},
+		{"wrong_pkg", func() bool {
+			pm := basePM
+			return pm.PreResolvedCASKeyTrusted(cacheDir, "other-pkg", tcDig)
+		}},
+		{"wrong_toolchain", func() bool {
+			pm := basePM
+			bad := tcDig
+			bad[0] ^= 0xff
+			return pm.PreResolvedCASKeyTrusted(cacheDir, pkg, bad)
+		}},
+		{"mutated_cas_key", func() bool {
+			pm := basePM
+			pm.PreResolvedCASKey = strings.Repeat("a", 64)
+			return pm.PreResolvedCASKeyTrusted(cacheDir, pkg, tcDig)
+		}},
+		{"mutated_source_hash", func() bool {
+			pm := basePM
+			pm.SourceHash[0] ^= 0xff
+			return pm.PreResolvedCASKeyTrusted(cacheDir, pkg, tcDig)
+		}},
+		{"mutated_opts_hash", func() bool {
+			pm := basePM
+			pm.OptsHash[0] ^= 0xff
+			return pm.PreResolvedCASKeyTrusted(cacheDir, pkg, tcDig)
+		}},
+		{"mutated_needs_ir", func() bool {
+			pm := basePM
+			pm.NeedsRuntimeIR = !pm.NeedsRuntimeIR
+			return pm.PreResolvedCASKeyTrusted(cacheDir, pkg, tcDig)
+		}},
+		{"mutated_require_unstubbed", func() bool {
+			pm := basePM
+			pm.RequireUnstubbed = !pm.RequireUnstubbed
+			return pm.PreResolvedCASKeyTrusted(cacheDir, pkg, tcDig)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.check() {
+				t.Fatalf("%s: expected PreResolvedCASKeyTrusted == false", tc.name)
+			}
+		})
+	}
+}
+
+func BenchmarkCheckWarmAll1000ModulesStaleTouch(b *testing.B) {
+	const layers, perLayer = 10, 100
+	const total = layers * perLayer
+	files := make(map[string]string, total)
+	for lv := 0; lv < layers; lv++ {
+		for i := 0; i < perLayer; i++ {
+			var sb strings.Builder
+			if lv > 0 {
+				fmt.Fprintf(&sb, "import Demo.L%02d.M%03d\n", lv-1, i)
+				fmt.Fprintf(&sb, "import Demo.L%02d.M%03d\n", lv-1, (i+1)%perLayer)
+			}
+			fmt.Fprintf(&sb, "def v_%d_%d : Nat := %d\n", lv, i, lv*perLayer+i)
+			files[fmt.Sprintf("Demo/L%02d/M%03d.lean", lv, i)] = sb.String()
+		}
+	}
+	projDir, cacheDir, baseEnv := makeFakeProject(b, files)
+	clientEnv := buildClientEnv(baseEnv, nil)
+	ctx := context.Background()
+	coldPlan, err := workspace.PlanCheck(ctx, cacheDir, workspace.CheckPlanInput{
+		WorktreeDir: projDir,
+		All:         true,
+		ClientEnv:   clientEnv,
+	})
+	if err != nil {
+		b.Fatalf("cold PlanCheck: %v", err)
+	}
+	resolvedSeed := make(map[string]workspace.ResolvedModuleArtifact, total)
+	for _, lvl := range coldPlan.Levels {
+		for _, pm := range lvl {
+			sum := sha256.Sum256([]byte(pm.Module + ":" + string(pm.Source)))
+			exp := hex.EncodeToString(sum[:])
+			_, _, oParts, iParts := seedModuleCASBundle(b, cacheDir, coldPlan.Layout, coldPlan.Layout.PackageName, pm, resolvedSeed, exp, true, pm.NeedsRuntimeIR)
+			resolvedSeed[pm.Module] = workspace.ResolvedModuleArtifact{
+				Module:               pm.Module,
+				IsModule:             pm.Header.IsModule,
+				BaseOleanPath:        oParts[0],
+				OleanParts:           oParts,
+				IRParts:              iParts,
+				OleanExportHash:      exp,
+				PrivateExportHash:    exp,
+				ModuleAutomationHash: "auto-" + exp,
+				AxiomDigest:          "ax-" + exp,
+				Unstubbed:            true,
+				BackendCompiled:      true,
+			}
+		}
+	}
+
+	now := time.Unix(1_760_000_000, 0).UTC()
+	nowFn := func() time.Time { return now }
+	bin := makeFakeWorker(b, fakeWorkerSpec{})
+	cfg := abstract.Config{
+		ProjectDir: abstract.DirPath(projDir),
+		CacheDir:   abstract.DirPath(cacheDir),
+	}
+	req := abstract.CheckRequest{CheckAll: true}
+	if warmRes := Check(ctx, cfg, req, WithBaseEnv(baseEnv), WithNow(nowFn), withWorkerBinary(bin)); !warmRes.Passed || warmRes.Failure != nil || len(warmRes.Modules) != total {
+		b.Fatalf("warmup Check failed: passed=%v mods=%d failure=%+v", warmRes.Passed, len(warmRes.Modules), warmRes.Failure)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		now = now.Add(2 * time.Hour)
+		res := Check(ctx, cfg, req, WithBaseEnv(baseEnv), WithNow(nowFn), withWorkerBinary(bin))
+		if !res.Passed || res.Failure != nil || len(res.Modules) != total {
+			b.Fatalf("warm stale-touch Check failed: passed=%v mods=%d failure=%+v", res.Passed, len(res.Modules), res.Failure)
+		}
+	}
+}

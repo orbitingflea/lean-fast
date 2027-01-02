@@ -391,6 +391,89 @@ type donorModValidity struct {
 	unstubbedValid bool
 }
 
+// preResolvedTracker tracks inductively over direct LocalDeps whether every
+// upstream dependency resolved to the exact export/axiom hashes PlanCheck used
+// when pre-resolving CAS artifacts.
+type preResolvedTracker struct {
+	preByMod map[string]*workspace.ResolvedModuleArtifact
+	matched  map[string]bool
+}
+
+func newPreResolvedTracker(plan *workspace.CheckPlan, totalMods int) *preResolvedTracker {
+	t := &preResolvedTracker{
+		matched: make(map[string]bool, totalMods),
+	}
+	if plan == nil {
+		return t
+	}
+	for _, lvl := range plan.Levels {
+		for i := range lvl {
+			dep := &lvl[i]
+			if dep.InitialPlan != workspace.PlanElaborate && dep.PreResolved != nil {
+				if t.preByMod == nil {
+					t.preByMod = make(map[string]*workspace.ResolvedModuleArtifact, totalMods)
+				}
+				t.preByMod[dep.Module] = dep.PreResolved
+			}
+		}
+	}
+	return t
+}
+
+func preResolvedArtHashesMatch(pre *workspace.ResolvedModuleArtifact, got workspace.ResolvedModuleArtifact) bool {
+	if pre == nil {
+		return false
+	}
+	return got.OleanExportHash == pre.OleanExportHash &&
+		got.PrivateExportHash == pre.PrivateExportHash &&
+		got.AxiomDigest == pre.AxiomDigest
+}
+
+func (t *preResolvedTracker) record(pm *workspace.PlannedModule, art workspace.ResolvedModuleArtifact) {
+	if t == nil || len(t.preByMod) == 0 {
+		return
+	}
+	if !preResolvedArtHashesMatch(t.preByMod[pm.Module], art) {
+		t.matched[pm.Module] = false
+		return
+	}
+	deps := pm.LocalDeps
+	if len(deps) == 0 && len(pm.TransitiveDeps) > 0 {
+		deps = pm.TransitiveDeps
+	}
+	for _, d := range deps {
+		if !t.matched[d] {
+			t.matched[pm.Module] = false
+			return
+		}
+	}
+	t.matched[pm.Module] = true
+}
+
+func (t *preResolvedTracker) depsUnchanged(pm *workspace.PlannedModule, resolved map[string]workspace.ResolvedModuleArtifact) bool {
+	if len(pm.TransitiveDeps) == 0 && len(pm.LocalDeps) == 0 {
+		return true
+	}
+	if t == nil || len(t.preByMod) == 0 {
+		return false
+	}
+	if len(pm.LocalDeps) > 0 {
+		for _, d := range pm.LocalDeps {
+			if !t.matched[d] {
+				return false
+			}
+		}
+		return true
+	}
+	for _, d := range pm.TransitiveDeps {
+		got, ok := resolved[d]
+		if !ok || !preResolvedArtHashesMatch(t.preByMod[d], got) {
+			return false
+		}
+	}
+	return true
+}
+
 // donorTracker precomputes donor plan metadata once per CheckPlan and tracks
 // transitive donor-link validity inductively over direct LocalDeps as modules
 // resolve in topological level order.

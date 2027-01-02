@@ -1059,6 +1059,11 @@ func (w *waveExecContext) executePlan(
 	}
 
 	tracker := newDonorTracker(plan, totalMods)
+	preTracker := newPreResolvedTracker(plan, totalMods)
+	var hitCASKeys []string
+	if w.store != nil && totalMods > 0 {
+		hitCASKeys = make([]string, 0, totalMods)
+	}
 	mods = make([]abstract.ModuleResult, 0, totalMods)
 	resolved = make(map[string]workspace.ResolvedModuleArtifact, totalMods)
 	okMods = make(map[string]bool, totalMods)
@@ -1109,13 +1114,17 @@ func (w *waveExecContext) executePlan(
 			}
 
 			needUnstubbed := w.req.ExportOleanDir != "" || requireUnstubbed[pm.Module]
-			out := w.executeModule(ctx, plan, pm, depHeaders, resolved, tracker, dispRoot, dispFile, needUnstubbed)
+			out := w.executeModule(ctx, plan, pm, depHeaders, resolved, tracker, preTracker, dispRoot, dispFile, needUnstubbed)
 			if out.wroteCache {
 				wroteCache = true
+			}
+			if out.matchedCASKey != "" && w.store != nil {
+				hitCASKeys = append(hitCASKeys, out.matchedCASKey)
 			}
 			if out.hasArt {
 				resolved[pm.Module] = out.art
 				tracker.record(pm, out.art)
+				preTracker.record(pm, out.art)
 			}
 			if out.result.Passed && out.result.Failure == nil {
 				okMods[pm.Module] = true
@@ -1130,15 +1139,39 @@ func (w *waveExecContext) executePlan(
 			}
 		}
 	}
+	if w.flushTouchedCASKeys(ctx, hitCASKeys) {
+		wroteCache = true
+	}
 	return mods, okMods, resolved, allOK, wroteCache, firstFail
+}
+
+func (w *waveExecContext) flushTouchedCASKeys(ctx context.Context, keys []string) bool {
+	if w.store == nil || len(keys) == 0 || ctx.Err() != nil {
+		return false
+	}
+	missing, err := w.store.TouchModules(ctx, keys)
+	if err != nil {
+		return false
+	}
+	registeredAny := false
+	for _, key := range missing {
+		if ctx.Err() != nil {
+			break
+		}
+		if w.registerCASBundle(ctx, key) {
+			registeredAny = true
+		}
+	}
+	return registeredAny
 }
 
 // moduleOutcome is the result of checking one planned module.
 type moduleOutcome struct {
-	result     abstract.ModuleResult
-	art        workspace.ResolvedModuleArtifact
-	hasArt     bool
-	wroteCache bool
+	result        abstract.ModuleResult
+	art           workspace.ResolvedModuleArtifact
+	hasArt        bool
+	wroteCache    bool
+	matchedCASKey string
 	// infraFail stops the run's remaining modules.
 	infraFail *abstract.Failure
 }
@@ -1180,6 +1213,7 @@ func (w *waveExecContext) executeModule(
 	depHeaders map[string]workspace.ParsedHeader,
 	resolved map[string]workspace.ResolvedModuleArtifact,
 	tracker *donorTracker,
+	preTracker *preResolvedTracker,
 	dispRoot displayRoot,
 	dispFile string,
 	needUnstubbed bool,
@@ -1200,14 +1234,20 @@ func (w *waveExecContext) executeModule(
 	}
 
 	if mustElab, donorArt := donorMustElaborateWithTracker(plan, pm, resolved, tracker, w.req.FailOnWarning, w.req.DenySorry, needUnstubbed); !mustElab && donorArt != nil {
-		return m.cacheHit(*donorArt, false)
+		return m.cacheHit(*donorArt, false, "")
+	}
+
+	if m.canPersistCAS {
+		if art, matchedKey, ok := m.tryTrustedPreResolvedCAS(preTracker); ok {
+			return m.cacheHit(art, false, matchedKey)
+		}
 	}
 
 	m.setupSpec = layout.SetupSpecForFile(pm.AbsFile)
 	if m.canPersistCAS {
 		m.casKey = workspace.ComputeModuleCASKeyForModule(layout.Toolchain.Digest, m.setupSpec.PackageName, *pm, resolved)
-		if art, registered, ok := m.matchCAS(ctx, true); ok {
-			return m.cacheHit(art, registered)
+		if art, matchedKey, ok := m.findCASMatch(true); ok {
+			return m.cacheHit(art, false, matchedKey)
 		}
 		if m.needUnstubbed && !pm.RequireUnstubbed {
 			m.casKey = workspace.ComputeModuleCASKeyForModule(layout.Toolchain.Digest, m.setupSpec.PackageName, m.casPlannedModule(), resolved)
@@ -1234,7 +1274,7 @@ func (w *waveExecContext) executeModule(
 }
 
 // cacheHit reports a module served from a donor or CAS artifact.
-func (m *moduleJob) cacheHit(art workspace.ResolvedModuleArtifact, wroteCache bool) moduleOutcome {
+func (m *moduleJob) cacheHit(art workspace.ResolvedModuleArtifact, wroteCache bool, matchedCASKey string) moduleOutcome {
 	diags := rehydrateDiagnosticsWithRoot(m.layout, m.dispRoot, m.pm.AbsFile, art.Diagnostics)
 	passed := !hasFailureGate(false, diags, art.WarningCount, art.SorryCount, art.SorryDecls, m.w.req.FailOnWarning, m.w.req.DenySorry)
 	return moduleOutcome{
@@ -1246,9 +1286,10 @@ func (m *moduleJob) cacheHit(art workspace.ResolvedModuleArtifact, wroteCache bo
 			Elapsed:        time.Since(m.start),
 			Diagnostics:    diags,
 		},
-		art:        art,
-		hasArt:     true,
-		wroteCache: wroteCache,
+		art:           art,
+		hasArt:        true,
+		wroteCache:    wroteCache,
+		matchedCASKey: matchedCASKey,
 	}
 }
 
@@ -1280,9 +1321,29 @@ func (m *moduleJob) casPlannedModule() workspace.PlannedModule {
 	return pm
 }
 
-func (m *moduleJob) matchCAS(ctx context.Context, allowPreResolved bool) (art workspace.ResolvedModuleArtifact, registered, ok bool) {
+func (m *moduleJob) tryTrustedPreResolvedCAS(preTracker *preResolvedTracker) (workspace.ResolvedModuleArtifact, string, bool) {
+	pm := m.pm
+	if m.layout == nil || m.w.cacheDir == "" {
+		return workspace.ResolvedModuleArtifact{}, "", false
+	}
+	if !pm.PreResolvedCASKeyTrusted(m.w.cacheDir, m.layout.PackageName, m.layout.Toolchain.Digest) {
+		return workspace.ResolvedModuleArtifact{}, "", false
+	}
+	if !preTracker.depsUnchanged(pm, m.resolved) {
+		return workspace.ResolvedModuleArtifact{}, "", false
+	}
+	art := *pm.PreResolved
+	if m.needUnstubbed && (!art.Unstubbed || art.HasStubbedTheorems) {
+		return workspace.ResolvedModuleArtifact{}, "", false
+	}
+	if !preResolvedPartsExist(pm, &art) {
+		return workspace.ResolvedModuleArtifact{}, "", false
+	}
+	return art, pm.PreResolvedCASKey, true
+}
+
+func (m *moduleJob) findCASMatch(allowPreResolved bool) (art workspace.ResolvedModuleArtifact, matchedKey string, ok bool) {
 	checkPM := m.casPlannedModule()
-	var matchedKey string
 	if allowPreResolved {
 		art, matchedKey, ok = m.preResolvedCASArtifact()
 	}
@@ -1302,6 +1363,14 @@ func (m *moduleJob) matchCAS(ctx context.Context, allowPreResolved bool) (art wo
 		}
 	}
 	if !ok || (m.needUnstubbed && (!art.Unstubbed || art.HasStubbedTheorems)) {
+		return workspace.ResolvedModuleArtifact{}, "", false
+	}
+	return art, matchedKey, true
+}
+
+func (m *moduleJob) matchCAS(ctx context.Context, allowPreResolved bool) (art workspace.ResolvedModuleArtifact, registered, ok bool) {
+	art, matchedKey, ok := m.findCASMatch(allowPreResolved)
+	if !ok {
 		return workspace.ResolvedModuleArtifact{}, false, false
 	}
 	if m.w.store != nil {

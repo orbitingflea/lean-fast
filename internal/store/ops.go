@@ -394,6 +394,155 @@ func (s *Store) TouchModule(ctx context.Context, key string) (bool, error) {
 	return true, nil
 }
 
+const moduleTouchChunkSize = 500
+
+var moduleTouchFullChunkQuery = buildTouchModulesChunkQuery(moduleTouchChunkSize)
+
+func buildTouchModulesChunkQuery(n int) string {
+	return `SELECT key, last_used_unix FROM modules WHERE key IN (?` +
+		strings.Repeat(",?", n-1) + `)`
+}
+
+// TouchModules refreshes last_used_unix for every present module in keys whose
+// timestamp is older than touchInterval using batched reads and a single write
+// transaction, returning the unique keys missing from modules in first-seen order.
+func (s *Store) TouchModules(ctx context.Context, keys []string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for _, key := range keys {
+		if err := validateKey(key); err != nil {
+			return nil, err
+		}
+	}
+	if err := s.rlockWrite(); err != nil {
+		return nil, err
+	}
+	defer s.opMu.RUnlock()
+
+	if len(keys) == 0 {
+		return nil, nil
+	}
+
+	unique := make([]string, 0, len(keys))
+	seen := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		unique = append(unique, k)
+	}
+
+	found, err := loadModuleLastUsed(ctx, s.readDB, unique)
+	if err != nil {
+		return nil, err
+	}
+
+	nowUnix := s.now().Unix()
+	var missing []string
+	var stale []string
+	for _, k := range unique {
+		lastUsed, ok := found[k]
+		if !ok {
+			missing = append(missing, k)
+			continue
+		}
+		if shouldTouch(nowUnix, lastUsed, s.touchInterval) {
+			stale = append(stale, k)
+		}
+	}
+
+	if len(stale) > 0 {
+		if uerr := touchModuleKeysTx(ctx, s.writeDB, stale, nowUnix); uerr != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	return missing, nil
+}
+
+func loadModuleLastUsed(ctx context.Context, db *sql.DB, keys []string) (map[string]int64, error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	args := make([]any, min(len(keys), moduleTouchChunkSize))
+	var fullStmt *sql.Stmt
+	if len(keys) >= 2*moduleTouchChunkSize {
+		fullStmt, err = tx.PrepareContext(ctx, moduleTouchFullChunkQuery)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = fullStmt.Close() }()
+	}
+
+	found := make(map[string]int64, len(keys))
+	for start := 0; start < len(keys); start += moduleTouchChunkSize {
+		chunk := keys[start:min(start+moduleTouchChunkSize, len(keys))]
+		for i, k := range chunk {
+			args[i] = k
+		}
+		var rows *sql.Rows
+		if fullStmt != nil && len(chunk) == moduleTouchChunkSize {
+			rows, err = fullStmt.QueryContext(ctx, args...)
+		} else {
+			q := moduleTouchFullChunkQuery
+			if len(chunk) != moduleTouchChunkSize {
+				q = buildTouchModulesChunkQuery(len(chunk))
+			}
+			rows, err = tx.QueryContext(ctx, q, args[:len(chunk)]...)
+		}
+		if err != nil {
+			return nil, err
+		}
+		var scanErr error
+		for rows.Next() {
+			var k string
+			var lastUsed int64
+			if scanErr = rows.Scan(&k, &lastUsed); scanErr != nil {
+				break
+			}
+			found[k] = lastUsed
+		}
+		if scanErr == nil {
+			scanErr = rows.Err()
+		}
+		closeErr := rows.Close()
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+	}
+	return found, nil
+}
+
+func touchModuleKeysTx(ctx context.Context, db *sql.DB, keys []string, nowUnix int64) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx, `UPDATE modules SET last_used_unix = ? WHERE key = ? AND last_used_unix < ?`)
+	if err != nil {
+		return err
+	}
+	for _, k := range keys {
+		if _, err := stmt.ExecContext(ctx, nowUnix, k, nowUnix); err != nil {
+			_ = stmt.Close()
+			return err
+		}
+	}
+	if err := stmt.Close(); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // HasModule reports whether key exists in the modules table without updating
 // last_used_unix.
 func (s *Store) HasModule(ctx context.Context, key string) (bool, error) {
