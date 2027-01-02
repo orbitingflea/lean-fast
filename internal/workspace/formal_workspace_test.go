@@ -215,8 +215,22 @@ func TestFormalWorkspaceBaseline(t *testing.T) {
 	writePhase(2)
 	for state, layout := range layouts {
 		phases := [3]int{state % 3, state / 3 % 3, state / 9}
-		if len(store.Load(layout)) != 3 {
-			t.Fatalf("I10 checks=%v: incomplete donor baseline", phases)
+		raw, ok := store.readPath(filepath.Join(string(layout.OverlayRoot), "last_hashes.json"))
+		if !ok || len(raw) != 3 {
+			t.Fatalf("I10 checks=%v: incomplete on-disk donor baseline: %+v", phases, raw)
+		}
+		wantLocal := map[string]string{}
+		for i, name := range []string{"A", "B", "C"} {
+			if phases[i] != 1 {
+				wantLocal[name] = "donor-" + name
+			}
+		}
+		gotLocal := map[string]string{}
+		for name, b := range store.Load(layout) {
+			gotLocal[name] = b.OleanExportHash
+		}
+		if !maps.Equal(gotLocal, wantLocal) {
+			t.Fatalf("I10 checks=%v: local Load %v want %v", phases, gotLocal, wantLocal)
 		}
 		child.DonorOverlayLib = OverlayLibDir(filepath.Join(string(layout.OverlayRoot), "lib", "lean"))
 		want := map[string]string{"B": "local"}
@@ -230,6 +244,27 @@ func TestFormalWorkspaceBaseline(t *testing.T) {
 		if !maps.Equal(got, want) {
 			t.Fatalf("I10 checks=%v: inherited %v want %v", phases, got, want)
 		}
+	}
+
+	// Updating child against the eligible clean donor (state == 0) materializes donor records locally
+	// so they survive later donor invalidation, while moving child to a new commit discards them.
+	matChild := &ProjectLayout{
+		ProjectRoot:     wt,
+		OverlayRoot:     OverlayDir(t.TempDir()),
+		DonorOverlayLib: OverlayLibDir(filepath.Join(string(layouts[0].OverlayRoot), "lib", "lean")),
+	}
+	update(matChild, "B", "local")
+	matChild.DonorOverlayLib = OverlayLibDir(filepath.Join(string(layouts[1].OverlayRoot), "lib", "lean"))
+	gotMat := map[string]string{}
+	for name, b := range store.Load(matChild) {
+		gotMat[name] = b.OleanExportHash
+	}
+	if !maps.Equal(gotMat, map[string]string{"A": "donor-A", "B": "local", "C": "donor-C"}) {
+		t.Fatalf("I10 materialized child after donor invalidation = %v, want A/B/C", gotMat)
+	}
+	runGit(t, wt, "commit", "--allow-empty", "-m", "next")
+	if gotNext := store.Load(matChild); len(gotNext) != 0 {
+		t.Fatalf("I10 child after commit advance = %v, want empty", gotNext)
 	}
 }
 

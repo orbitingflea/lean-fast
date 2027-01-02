@@ -1796,6 +1796,218 @@ func TestRippleFailureDoesNotCommitUpstreamBaseline(t *testing.T) {
 	}
 }
 
+func TestIssue87BaselineDonorIneligibleDoesNotHideBrokenImporter(t *testing.T) {
+	t.Run("a_only_branch_then_switch_and_donor_ineligible", func(t *testing.T) {
+		donorDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{
+			"Demo/A.lean": "def a : Nat := 1\n",
+		})
+		runGit(t, donorDir, "init")
+		runGit(t, donorDir, "add", ".")
+		runGit(t, donorDir, "commit", "-m", "c0-a-only")
+		runGit(t, donorDir, "branch", "a-only")
+
+		if err := os.WriteFile(filepath.Join(donorDir, "Demo", "B.lean"), []byte("import Demo.A\ndef b : Nat := a + 1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, donorDir, "add", ".")
+		runGit(t, donorDir, "commit", "-m", "c1-with-b")
+		runGit(t, donorDir, "branch", "with-b")
+
+		wtDir := filepath.Join(t.TempDir(), "wt")
+		runGit(t, donorDir, "worktree", "add", wtDir, "a-only")
+		t.Cleanup(func() {
+			_ = exec.Command("git", "-C", donorDir, "worktree", "remove", "--force", wtDir).Run()
+		})
+
+		donorCfg := abstract.Config{ProjectDir: abstract.DirPath(donorDir), CacheDir: abstract.DirPath(cacheDir)}
+		wtCfg := abstract.Config{ProjectDir: abstract.DirPath(wtDir), CacheDir: abstract.DirPath(cacheDir)}
+
+		// Donor records a clean CheckAll baseline at c1 (A and B both passing at exp-a-v1).
+		okV1Bin := makeFakeWorker(t, fakeWorkerSpec{
+			ExportHashByMod: map[string]string{"Demo.A": "exp-a-v1", "Demo.B": "exp-b-v1"},
+		})
+		if r := Check(context.Background(), donorCfg, abstract.CheckRequest{CheckAll: true},
+			WithBaseEnv(baseEnv), withWorkerBinary(okV1Bin)); !r.Passed || len(r.Modules) != 2 {
+			t.Fatalf("donor CheckAll failed: %+v", r)
+		}
+
+		// Worktree checks A on the A-only branch with exp-a-v2 (which will break B on c1).
+		if err := os.WriteFile(filepath.Join(wtDir, "Demo", "A.lean"), []byte("def a : Bool := true\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		breakBBin := makeFakeWorker(t, fakeWorkerSpec{
+			ExportHashByMod: map[string]string{"Demo.A": "exp-a-v2"},
+			FailModules:     map[string]bool{"Demo.B": true},
+			DiagsByMod: map[string][]workerDiagJSON{
+				"Demo.B": {{File: "Demo/B.lean", Line: 2, Col: 0, Severity: "error", Message: "broken against Demo.A v2"}},
+			},
+		})
+		if r := Check(context.Background(), wtCfg, abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/A.lean"}},
+			WithBaseEnv(baseEnv), withWorkerBinary(breakBBin)); !r.Passed {
+			t.Fatalf("expected A-only branch check to pass, got %+v", r)
+		}
+
+		// Switch worktree to c1 and apply the breaking edit to A.
+		runGit(t, wtDir, "checkout", "--force", "--detach", "with-b")
+		if err := os.WriteFile(filepath.Join(wtDir, "Demo", "A.lean"), []byte("def a : Bool := true\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// First check sees donor baseline and fails on B.
+		if r := Check(context.Background(), wtCfg, abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/A.lean"}},
+			WithBaseEnv(baseEnv), withWorkerBinary(breakBBin)); r.Passed || r.Failure != nil {
+			t.Fatalf("expected check with eligible donor to ripple to broken B, got %+v", r)
+		}
+
+		// Donor now becomes ineligible (dirty checkout checked in donor).
+		if err := os.WriteFile(filepath.Join(donorDir, "Demo", "Dirty.lean"), []byte("def d := 1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if r := Check(context.Background(), donorCfg, abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/Dirty.lean"}},
+			WithBaseEnv(baseEnv), withWorkerBinary(okV1Bin)); !r.Passed {
+			t.Fatalf("donor dirty check failed: %+v", r)
+		}
+
+		// Repeating check on Demo/A.lean in wt must still ripple to broken Demo/B.lean!
+		for attempt := 1; attempt <= 2; attempt++ {
+			res := Check(context.Background(), wtCfg, abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/A.lean"}},
+				WithBaseEnv(baseEnv), withWorkerBinary(breakBBin))
+			if res.Passed || res.Failure != nil {
+				t.Fatalf("attempt %d: expected ripple failure on Demo.B after donor became ineligible, got %+v", attempt, res)
+			}
+			var sawBFail bool
+			for _, m := range res.Modules {
+				if m.Module == "Demo.B" && !m.Passed {
+					sawBFail = true
+				}
+			}
+			if !sawBFail {
+				t.Fatalf("attempt %d: expected Demo.B to fail, got modules=%+v", attempt, res.Modules)
+			}
+		}
+	})
+
+	t.Run("cold_other_target_does_not_baseline_unverified_dependency", func(t *testing.T) {
+		projDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{
+			"Demo/A.lean": "def a : Bool := true\n",
+			"Demo/B.lean": "import Demo.A\ndef b : Nat := a + 1\n",
+			"Demo/C.lean": "import Demo.A\ndef c : Bool := a\n",
+		})
+		cfg := abstract.Config{ProjectDir: abstract.DirPath(projDir), CacheDir: abstract.DirPath(cacheDir)}
+
+		breakBBin := makeFakeWorker(t, fakeWorkerSpec{
+			ExportHashByMod: map[string]string{"Demo.A": "exp-a-v2", "Demo.C": "exp-c-v2"},
+			FailModules:     map[string]bool{"Demo.B": true},
+			DiagsByMod: map[string][]workerDiagJSON{
+				"Demo.B": {{File: "Demo/B.lean", Line: 2, Col: 0, Severity: "error", Message: "broken against Demo.A v2"}},
+			},
+		})
+
+		// Cold check of Demo/C.lean succeeds without checking Demo/B.lean and must not baseline Demo.A.
+		rC := Check(context.Background(), cfg, abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/C.lean"}},
+			WithBaseEnv(baseEnv), withWorkerBinary(breakBBin))
+		if !rC.Passed || rC.Failure != nil {
+			t.Fatalf("expected cold check of Demo/C.lean to pass, got %+v", rC)
+		}
+
+		// Subsequent check of Demo/A.lean must treat Demo.A as unbaselined and ripple to broken Demo.B.
+		for attempt := 1; attempt <= 2; attempt++ {
+			rA := Check(context.Background(), cfg, abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/A.lean"}},
+				WithBaseEnv(baseEnv), withWorkerBinary(breakBBin))
+			if rA.Passed || rA.Failure != nil {
+				t.Fatalf("attempt %d: expected Demo/A.lean to ripple to broken Demo.B, got %+v", attempt, rA)
+			}
+			var sawBFail bool
+			for _, m := range rA.Modules {
+				if m.Module == "Demo.B" && !m.Passed {
+					sawBFail = true
+				}
+			}
+			if !sawBFail {
+				t.Fatalf("attempt %d: expected Demo.B failure, got modules=%+v", attempt, rA.Modules)
+			}
+		}
+	})
+
+	t.Run("donor_materialization_preserves_importers_and_proof_printers_after_donor_churn", func(t *testing.T) {
+		donorDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{
+			"Demo/A.lean": "theorem a : True := trivial\n",
+			"Demo/B.lean": "import Demo.A\n#print a\n",
+			"Demo/C.lean": "import Demo.A\ndef c : True := a\n",
+		})
+		runGit(t, donorDir, "init")
+		runGit(t, donorDir, "add", ".")
+		runGit(t, donorDir, "commit", "-m", "c1")
+
+		wtDir := filepath.Join(t.TempDir(), "wt")
+		runGit(t, donorDir, "worktree", "add", "--detach", wtDir, "HEAD")
+		t.Cleanup(func() {
+			_ = exec.Command("git", "-C", donorDir, "worktree", "remove", "--force", wtDir).Run()
+		})
+
+		donorCfg := abstract.Config{ProjectDir: abstract.DirPath(donorDir), CacheDir: abstract.DirPath(cacheDir)}
+		wtCfg := abstract.Config{ProjectDir: abstract.DirPath(wtDir), CacheDir: abstract.DirPath(cacheDir)}
+
+		okBin := makeFakeWorker(t, fakeWorkerSpec{
+			ExportHashByMod: map[string]string{"Demo.A": "exp-a-stable", "Demo.B": "exp-b-v1", "Demo.C": "exp-c-v1"},
+		})
+		if r := Check(context.Background(), donorCfg, abstract.CheckRequest{CheckAll: true},
+			WithBaseEnv(baseEnv), withWorkerBinary(okBin)); !r.Passed || len(r.Modules) != 3 {
+			t.Fatalf("donor CheckAll failed: %+v", r)
+		}
+
+		// Worktree edits C (leaving A unchanged) and checks Demo/C.lean, which writes local baseline
+		// and materializes donor's B (#print consumer) for this commit.
+		if err := os.WriteFile(filepath.Join(wtDir, "Demo", "C.lean"), []byte("import Demo.A\ndef c : True := a\ndef c2 : Nat := 1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if r := Check(context.Background(), wtCfg, abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/C.lean"}},
+			WithBaseEnv(baseEnv), withWorkerBinary(okBin)); !r.Passed {
+			t.Fatalf("wt check Demo/C.lean failed: %+v", r)
+		}
+
+		// Make donor ineligible (dirty + new commit).
+		if err := os.WriteFile(filepath.Join(donorDir, "Demo", "C.lean"), []byte("import Demo.A\ndef c : True := a\ndef d : Nat := 2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, donorDir, "add", ".")
+		runGit(t, donorDir, "commit", "-m", "c2")
+		if r := Check(context.Background(), donorCfg, abstract.CheckRequest{CheckAll: true},
+			WithBaseEnv(baseEnv), withWorkerBinary(okBin)); !r.Passed {
+			t.Fatalf("donor c2 CheckAll failed: %+v", r)
+		}
+
+		// Proof-only edit to Demo/A.lean (unchanged export hash, changed source hash) must still
+		// ripple to materialized #print consumer Demo/B.lean and fail!
+		if err := os.WriteFile(filepath.Join(wtDir, "Demo", "A.lean"), []byte("theorem a : True := by trivial\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		breakBProofBin := makeFakeWorker(t, fakeWorkerSpec{
+			ExportHashByMod: map[string]string{"Demo.A": "exp-a-stable", "Demo.C": "exp-c-v1"},
+			FailModules:     map[string]bool{"Demo.B": true},
+			DiagsByMod: map[string][]workerDiagJSON{
+				"Demo.B": {{File: "Demo/B.lean", Line: 2, Col: 0, Severity: "error", Message: "proof print changed"}},
+			},
+		})
+		for attempt := 1; attempt <= 2; attempt++ {
+			res := Check(context.Background(), wtCfg, abstract.CheckRequest{Targets: []abstract.FilePath{"Demo/A.lean"}},
+				WithBaseEnv(baseEnv), withWorkerBinary(breakBProofBin))
+			if res.Passed || res.Failure != nil {
+				t.Fatalf("attempt %d: expected proof-only edit on A to ripple to #print consumer B after donor churn, got %+v", attempt, res)
+			}
+			var sawBFail bool
+			for _, m := range res.Modules {
+				if m.Module == "Demo.B" && !m.Passed {
+					sawBFail = true
+				}
+			}
+			if !sawBFail {
+				t.Fatalf("attempt %d: expected Demo.B failure, got modules=%+v", attempt, res.Modules)
+			}
+		}
+	})
+}
+
 func TestLaterWaveDependencyChangePreservesEarlierWaveBaseline(t *testing.T) {
 	projDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{
 		"Demo/A.lean": "def a : Nat := 1\n",
