@@ -448,14 +448,34 @@ private unsafe def diffPHashNodeUnsafe {α : Type} {β : Type} [BEq α] [Hashabl
     | _, _ =>
       collectPHashNode pred postNode acc
 
-private unsafe def phashMapDiffNewUnsafe {α : Type} {β : Type} [BEq α] [Hashable α]
-    (pre post : PHashMap α β) (pred : α → β → Bool) : Array (α × β) :=
-  diffPHashNodeUnsafe pred pre.root post.root #[]
+private unsafe def phashMapDiffChangedUnsafe {α : Type} {β : Type} [BEq α] [Hashable α]
+    (pre post : PHashMap α β) (sameVal : β → β → Bool) (pred : α → β → Bool) : Array (α × β) :=
+  let keep (k : α) (v : β) : Bool :=
+    if !pred k v then
+      false
+    else
+      match pre.find? k with
+      | some v0 => !sameVal v0 v
+      | none => true
+  diffPHashNodeUnsafe keep pre.root post.root #[]
 
-@[implemented_by phashMapDiffNewUnsafe]
-def phashMapDiffNew {α : Type} {β : Type} [BEq α] [Hashable α]
-    (_pre post : PHashMap α β) (pred : α → β → Bool) : Array (α × β) :=
-  post.foldl (init := #[]) fun acc k v => if pred k v then acc.push (k, v) else acc
+@[implemented_by phashMapDiffChangedUnsafe]
+private def phashMapDiffChanged {α : Type} {β : Type} [BEq α] [Hashable α]
+    (pre post : PHashMap α β) (sameVal : β → β → Bool) (pred : α → β → Bool) : Array (α × β) :=
+  post.foldl (init := #[]) fun acc k v =>
+    if !pred k v then
+      acc
+    else
+      match pre.find? k with
+      | some v0 => if sameVal v0 v then acc else acc.push (k, v)
+      | none => acc.push (k, v)
+
+def diffAddedConstGens (preEnv postEnv : Environment) : Array (Name × Nat) :=
+  if postEnv.constGen <= preEnv.constGen then
+    #[]
+  else
+    let baseGen := preEnv.constGen
+    phashMapDiffChanged preEnv.constAddedGens postEnv.constAddedGens (· == ·) fun _ g => g > baseGen
 
 private def isTheoremSubDeclCore (thmSet : NameSet) : Name → Bool
   | .anonymous => false
@@ -496,20 +516,18 @@ private def collectAddedLocalDeclsSince (env : Environment) (baseGen : Nat) : Ar
       else
         acc
 
-private def collectAddedLocalDeclsDiff (preEnv postEnv : Environment) : Array (Nat × AsyncConstantInfo) :=
-  if postEnv.constGen <= preEnv.constGen then
-    #[]
-  else Id.run do
-    let baseGen := preEnv.constGen
-    let envPriv := postEnv.setExporting false
-    let fresh := phashMapDiffNew preEnv.constAddedGens postEnv.constAddedGens fun _ g => g > baseGen
-    let mut acc : Array (Nat × AsyncConstantInfo) := Array.mkEmpty fresh.size
-    for (n, g) in fresh do
-      if !Lean.isReservedName envPriv n then
-        if let some a := envPriv.findAsync? n (skipRealize := true) then
-          if (envPriv.getModuleIdxFor? n).isNone then
-            acc := acc.push (g, a)
-    return acc
+private def collectAddedLocalDeclsDiff (preEnv postEnv : Environment) : Array (Nat × AsyncConstantInfo) := Id.run do
+  let fresh := diffAddedConstGens preEnv postEnv
+  if fresh.isEmpty then
+    return #[]
+  let envPriv := postEnv.setExporting false
+  let mut acc : Array (Nat × AsyncConstantInfo) := Array.mkEmpty fresh.size
+  for (n, g) in fresh do
+    if !Lean.isReservedName envPriv n then
+      if let some a := envPriv.findAsync? n (skipRealize := true) then
+        if (envPriv.getModuleIdxFor? n).isNone then
+          acc := acc.push (g, a)
+  return acc
 
 def collectAllAddedLocalDecls (preEnv postEnv : Environment) : Array AsyncConstantInfo :=
   let sorted := (collectAddedLocalDeclsDiff preEnv postEnv).qsort fun a b =>
@@ -521,8 +539,7 @@ def collectNewMainDecls
   filterPrincipalDecls (collectAllAddedLocalDecls preEnv postEnv) explicitNames
 
 def diffCheckedLocalConsts (preEnv postEnv : Environment) : Array ConstantInfo :=
-  let preMap := preEnv.constants.map₂
-  (phashMapDiffNew preMap postEnv.constants.map₂ fun n _ => !preMap.contains n).map Prod.snd
+  (phashMapDiffChanged preEnv.constants.map₂ postEnv.constants.map₂ (fun _ _ => true) (fun _ _ => true)).map Prod.snd
 
 def collectRawLocalAsyncDecls (finalEnv : Environment) (baseGen : Nat) : Array AsyncConstantInfo := Id.run do
   let envPriv := finalEnv.setExporting false

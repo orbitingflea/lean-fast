@@ -165,7 +165,7 @@ def runCheck
     isMinImportsActive env0 semOpts ||
     (← shouldBypassProofCache warm.coreCmdLinters warm.auditedHeaderStatefulOnly cstate.env exploreOpts)
 
-  let mut fileAutoDigest := sha256 (HashBuf.putBool (HashBuf.putStr HashBuf.empty "LFAUTOv1") warm.isModule)
+  let mut fileAutoDigest := sha256 (HashBuf.putBool (HashBuf.putStr HashBuf.empty "LFAUTOv2") warm.isModule)
   let mut theoremsTotal : Nat := 0
   let mut theoremHits : Nat := 0
   let mut sorrySt : SorryTracker := {}

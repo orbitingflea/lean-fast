@@ -351,8 +351,8 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 			"abbrev K := Nat\nstructure S where\n  a : Nat\n@[ext] structure Box (α : Type) where\n  val : α\naxiom my_ext (x y : Box K) : x = y\nmacro \"mark_ext\" s:ident t:ident : command => `(attribute [ext (iff := false)] $s $t)\nmark_ext S my_ext\n",
 			"theorem useExt (x y : Box Nat) (h : x.val = y.val) : x = y := by\n  ext\n  exact h\n"},
 		{"zero_arg_macro_attribute_ext",
-			"abbrev K := Bool\nstructure S where\n  a : Nat\n@[ext] structure Box (α : Type) where\n  val : α\naxiom my_ext (x y : Box K) : x = y\nmacro \"mark_my_ext\" : command => `(attribute [ext (iff := false)] S my_ext)\nmark_my_ext\n",
-			"abbrev K := Nat\nstructure S where\n  a : Nat\n@[ext] structure Box (α : Type) where\n  val : α\naxiom my_ext (x y : Box K) : x = y\nmacro \"mark_my_ext\" : command => `(attribute [ext (iff := false)] S my_ext)\nmark_my_ext\n",
+			"macro \"mark_my_ext\" : command => do\n  let s := Lean.mkIdent `S\n  let t := Lean.mkIdent `my_ext\n  `(attribute [ext (iff := false)] $s $t)\nabbrev K := Bool\nstructure S where\n  a : Nat\n@[ext] structure Box (α : Type) where\n  val : α\naxiom my_ext (x y : Box K) : x = y\nmark_my_ext\n",
+			"macro \"mark_my_ext\" : command => do\n  let s := Lean.mkIdent `S\n  let t := Lean.mkIdent `my_ext\n  `(attribute [ext (iff := false)] $s $t)\nabbrev K := Nat\nstructure S where\n  a : Nat\n@[ext] structure Box (α : Type) where\n  val : α\naxiom my_ext (x y : Box K) : x = y\nmark_my_ext\n",
 			"theorem useExt (x y : Box Nat) (h : x.val = y.val) : x = y := by\n  ext\n  exact h\n"},
 		{"mutual_underscore_named_simp_theorem",
 			"abbrev K := Bool\nopaque wrap (α : Type) (x : α) : α := x\naxiom wrap_eq (α : Type) (x : α) : wrap α x = x\nmutual\n  theorem t : True := trivial\n  @[simp] theorem t._rule (x : K) : wrap K x = x := wrap_eq K x\nend\n",
@@ -492,6 +492,29 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		r1 := runWorkerCheckWithProofCache(t, chainCtx, binPath, tc, proofs, nil, b.String())
 		if !r1.OK || r1.TheoremsTotal != 1 {
 			t.Fatalf("instance chain should complete cleanly, ok=%v total=%d diags=%+v", r1.OK, r1.TheoremsTotal, r1.Diags)
+		}
+	})
+
+	t.Run("mutual_def_local_binder_does_not_alias_global_def", func(t *testing.T) {
+		proofs := make(map[string]string)
+		mkSrc := func(val string) string {
+			return strings.Join([]string{
+				"def n : Nat := " + val,
+				"mutual",
+				"  def evenF (n : Nat) : Bool := match n with | 0 => true | k + 1 => oddF k",
+				"  def oddF (n : Nat) : Bool := match n with | 0 => false | k + 1 => evenF k",
+				"end",
+				"theorem unrelated : 1 + 1 = 2 := rfl",
+				"",
+			}, "\n")
+		}
+		r1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("1"))
+		if !r1.OK || r1.TheoremsTotal != 1 || len(proofs) == 0 {
+			t.Fatalf("v1 should pass and store proof, ok=%v total=%d stored=%d diags=%+v", r1.OK, r1.TheoremsTotal, len(proofs), r1.Diags)
+		}
+		r2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("2"))
+		if !r2.OK || r2.TheoremHits != 1 {
+			t.Fatalf("editing unrelated global def shadowed by mutual def binder must preserve hit, ok=%v hits=%d diags=%+v", r2.OK, r2.TheoremHits, r2.Diags)
 		}
 	})
 

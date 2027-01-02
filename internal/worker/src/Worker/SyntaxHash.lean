@@ -432,6 +432,9 @@ partial def isStandardDeclCmd (stx : Syntax) (sc : Scope) : Bool :=
       isStandardDeclKind decl.getKind &&
       !hasNestedAttributes decl &&
       declModsAttrsSafe mods sc
+  else if stx.isOfKind ``Parser.Command.mutual && stx.getNumArgs >= 3 then
+    let elems := stx[1].getArgs
+    !elems.isEmpty && elems.all (fun e => isStandardDeclCmd e sc)
   else if stx.isOfKind ``Parser.Command.in && stx.getNumArgs == 3 then
     isPureInPrefixCmd stx[0].getKind &&
       isStandardDeclCmd stx[2] { sc with opts := applySetOptionStx sc.opts stx[0] }
