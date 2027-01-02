@@ -1198,6 +1198,179 @@ func propagateGenBits(
 	return seenSlab
 }
 
+func orBitSlabs(a, b []uint64) []uint64 {
+	if len(a) == 0 {
+		return b
+	}
+	if len(b) == 0 {
+		return a
+	}
+	out := slices.Clone(a)
+	for i, v := range b {
+		out[i] |= v
+	}
+	return out
+}
+
+func propagateChannelObs(
+	f *baselineFile,
+	idToMod []string,
+	modToID map[string]int,
+	gens []uint64,
+	genIdx map[uint64]int,
+	words int,
+	useImportAll bool,
+	seedFn func(rec baselineRecord) ([]string, bool),
+	overrideFn func(rec baselineRecord) map[string]string,
+) (hashObs, depsObs []uint64) {
+	noOvSlab := propagateGenBits(f, idToMod, modToID, gens, genIdx, words, useImportAll, func(rec baselineRecord) ([]string, bool) {
+		deps, ok := seedFn(rec)
+		if !ok || len(deps) == 0 || len(overrideFn(rec)) > 0 {
+			return nil, false
+		}
+		return deps, true
+	})
+
+	var withOvByGen map[int][]baselineRecord
+	for _, rec := range f.Modules {
+		if rec.DepOnly || rec.CheckedGen == 0 {
+			continue
+		}
+		deps, ok := seedFn(rec)
+		if !ok || len(deps) == 0 || len(overrideFn(rec)) == 0 {
+			continue
+		}
+		gIdx := genIdx[rec.CheckedGen]
+		if withOvByGen == nil {
+			withOvByGen = make(map[int][]baselineRecord)
+		}
+		withOvByGen[gIdx] = append(withOvByGen[gIdx], rec)
+	}
+	if len(withOvByGen) == 0 {
+		return noOvSlab, noOvSlab
+	}
+
+	ovReach := propagateGenBits(f, idToMod, modToID, gens, genIdx, words, useImportAll, func(rec baselineRecord) ([]string, bool) {
+		deps, ok := seedFn(rec)
+		if !ok || len(deps) == 0 || len(overrideFn(rec)) == 0 {
+			return nil, false
+		}
+		return deps, true
+	})
+	if len(ovReach) == 0 {
+		return noOvSlab, noOvSlab
+	}
+	depsObs = orBitSlabs(noOvSlab, ovReach)
+	ovHash := slices.Clone(ovReach)
+
+	for gIdx, consumers := range withOvByGen {
+		w := gIdx / 64
+		m := uint64(1) << (gIdx % 64)
+		if len(consumers) == 1 {
+			for d, val := range overrideFn(consumers[0]) {
+				if val == "" {
+					continue
+				}
+				if dID, ok := modToID[d]; ok {
+					ovHash[dID*words+w] &^= m
+				}
+			}
+			continue
+		}
+
+		ovCount := make(map[string]int)
+		for _, rec := range consumers {
+			for d, val := range overrideFn(rec) {
+				if val != "" {
+					ovCount[d]++
+				}
+			}
+		}
+		var partial []string
+		for d, cnt := range ovCount {
+			dID, ok := modToID[d]
+			if !ok {
+				continue
+			}
+			if cnt == len(consumers) {
+				ovHash[dID*words+w] &^= m
+				continue
+			}
+			if ovHash[dID*words+w]&m == 0 {
+				continue
+			}
+			if len(noOvSlab) > 0 && noOvSlab[dID*words+w]&m != 0 {
+				continue
+			}
+			partial = append(partial, d)
+		}
+		if len(partial) == 0 {
+			continue
+		}
+
+		g := gens[gIdx]
+		revNodes := make(map[int][]int)
+		revConsumers := make(map[int][]int)
+		for cIdx, rec := range consumers {
+			deps, _ := seedFn(rec)
+			for _, d := range deps {
+				if dID, ok := modToID[d]; ok {
+					revConsumers[dID] = append(revConsumers[dID], cIdx)
+				}
+			}
+		}
+		for uID, uMod := range idToMod {
+			if ovReach[uID*words+w]&m == 0 {
+				continue
+			}
+			ld, _, impAll := depsAtGen(f.Modules[uMod], g)
+			nextDeps := ld
+			if useImportAll {
+				nextDeps = impAll
+			}
+			for _, d := range nextDeps {
+				if dID, ok := modToID[d]; ok {
+					revNodes[dID] = append(revNodes[dID], uID)
+				}
+			}
+		}
+
+		visited := make([]int, len(idToMod))
+		var queue []int
+		for stamp, d := range partial {
+			dID := modToID[d]
+			mark := stamp + 1
+			visited[dID] = mark
+			queue = append(queue[:0], dID)
+			observedByNonOverrider := false
+			for head := 0; head < len(queue) && !observedByNonOverrider; head++ {
+				cur := queue[head]
+				for _, cIdx := range revConsumers[cur] {
+					if overrideFn(consumers[cIdx])[d] == "" {
+						observedByNonOverrider = true
+						break
+					}
+				}
+				if observedByNonOverrider {
+					break
+				}
+				for _, parent := range revNodes[cur] {
+					if visited[parent] != mark {
+						visited[parent] = mark
+						queue = append(queue, parent)
+					}
+				}
+			}
+			if !observedByNonOverrider {
+				ovHash[dID*words+w] &^= m
+			}
+		}
+	}
+
+	hashObs = orBitSlabs(noOvSlab, ovHash)
+	return hashObs, depsObs
+}
+
 func gcBaselineFile(f *baselineFile) {
 	if f == nil || len(f.Modules) == 0 {
 		if f != nil {
@@ -1261,8 +1434,18 @@ func gcBaselineFile(f *baselineFile) {
 				bit := genIdx[rec.CheckedGen]
 				w := bit / 64
 				m := uint64(1) << (bit % 64)
+				var impAllSet map[string]struct{}
+				if len(rec.ImportAllDeps) > 0 {
+					impAllSet = make(map[string]struct{}, len(rec.ImportAllDeps))
+					for _, d := range rec.ImportAllDeps {
+						impAllSet[d] = struct{}{}
+					}
+				}
 				for _, d := range rec.LocalDeps {
-					if rec.UpstreamExportHashes[d] != "" || (len(rec.ImportAllDeps) > 0 && slices.Contains(rec.ImportAllDeps, d)) {
+					if rec.UpstreamExportHashes[d] != "" {
+						continue
+					}
+					if _, isImpAll := impAllSet[d]; isImpAll {
 						continue
 					}
 					dID, ok := modToID[d]
@@ -1276,18 +1459,24 @@ func gcBaselineFile(f *baselineFile) {
 				}
 			}
 
-			obsLocalPriv := propagateGenBits(f, idToMod, modToID, gens, genIdx, words, false, func(rec baselineRecord) ([]string, bool) {
-				return rec.LocalDeps, rec.AllDepsPrivate
-			})
-			obsImpAll := propagateGenBits(f, idToMod, modToID, gens, genIdx, words, true, func(rec baselineRecord) ([]string, bool) {
-				return rec.ImportAllDeps, !rec.AllDepsPrivate && len(rec.ImportAllDeps) > 0
-			})
-			obsAx := propagateGenBits(f, idToMod, modToID, gens, genIdx, words, false, func(rec baselineRecord) ([]string, bool) {
-				return rec.LocalDeps, rec.InspectsAxioms
-			})
-			obsSrc := propagateGenBits(f, idToMod, modToID, gens, genIdx, words, false, func(rec baselineRecord) ([]string, bool) {
-				return rec.LocalDeps, rec.PrintsProofs
-			})
+			obsLocalPrivHash, obsLocalPrivDeps := propagateChannelObs(f, idToMod, modToID, gens, genIdx, words, false,
+				func(rec baselineRecord) ([]string, bool) { return rec.LocalDeps, rec.AllDepsPrivate },
+				func(rec baselineRecord) map[string]string { return rec.UpstreamExportHashes },
+			)
+			obsImpAllHash, obsImpAllDeps := propagateChannelObs(f, idToMod, modToID, gens, genIdx, words, true,
+				func(rec baselineRecord) ([]string, bool) {
+					return rec.ImportAllDeps, !rec.AllDepsPrivate && len(rec.ImportAllDeps) > 0
+				},
+				func(rec baselineRecord) map[string]string { return rec.UpstreamExportHashes },
+			)
+			obsAxHash, obsAxDeps := propagateChannelObs(f, idToMod, modToID, gens, genIdx, words, false,
+				func(rec baselineRecord) ([]string, bool) { return rec.LocalDeps, rec.InspectsAxioms },
+				func(rec baselineRecord) map[string]string { return rec.UpstreamAxiomDigests },
+			)
+			obsSrcHash, obsSrcDeps := propagateChannelObs(f, idToMod, modToID, gens, genIdx, words, false,
+				func(rec baselineRecord) ([]string, bool) { return rec.LocalDeps, rec.PrintsProofs },
+				func(rec baselineRecord) map[string]string { return rec.UpstreamSourceHashes },
+			)
 
 			for id, mod := range idToMod {
 				rec := f.Modules[mod]
@@ -1303,13 +1492,13 @@ func gcBaselineFile(f *baselineFile) {
 						if hasModBitInRange(obsPub, id, words, lo, hi) {
 							mask |= histMaskPub
 						}
-						if hasModBitInRange(obsLocalPriv, id, words, lo, hi) || hasModBitInRange(obsImpAll, id, words, lo, hi) {
+						if hasModBitInRange(obsLocalPrivHash, id, words, lo, hi) || hasModBitInRange(obsImpAllHash, id, words, lo, hi) {
 							mask |= histMaskPriv
 						}
-						if hasModBitInRange(obsAx, id, words, lo, hi) {
+						if hasModBitInRange(obsAxHash, id, words, lo, hi) {
 							mask |= histMaskAx
 						}
-						if hasModBitInRange(obsSrc, id, words, lo, hi) {
+						if hasModBitInRange(obsSrcHash, id, words, lo, hi) {
 							mask |= histMaskSrc
 						}
 						if mask == 0 {
@@ -1373,12 +1562,12 @@ func gcBaselineFile(f *baselineFile) {
 						hi, _ := slices.BinarySearch(gens, sp.UntilGen)
 						prevUntil = sp.UntilGen
 						var mask uint8
-						if hasModBitInRange(obsLocalPriv, id, words, lo, hi) ||
-							hasModBitInRange(obsAx, id, words, lo, hi) ||
-							hasModBitInRange(obsSrc, id, words, lo, hi) {
+						if hasModBitInRange(obsLocalPrivDeps, id, words, lo, hi) ||
+							hasModBitInRange(obsAxDeps, id, words, lo, hi) ||
+							hasModBitInRange(obsSrcDeps, id, words, lo, hi) {
 							mask |= depsMaskLocal
 						}
-						if hasModBitInRange(obsImpAll, id, words, lo, hi) {
+						if hasModBitInRange(obsImpAllDeps, id, words, lo, hi) {
 							mask |= depsMaskImpAll
 						}
 						if mask == 0 {
@@ -1432,10 +1621,10 @@ func gcBaselineFile(f *baselineFile) {
 						continue
 					}
 					if !hasModAnyBit(obsPub, id, words) &&
-						!hasModAnyBit(obsLocalPriv, id, words) &&
-						!hasModAnyBit(obsImpAll, id, words) &&
-						!hasModAnyBit(obsAx, id, words) &&
-						!hasModAnyBit(obsSrc, id, words) {
+						!hasModAnyBit(obsLocalPrivDeps, id, words) &&
+						!hasModAnyBit(obsImpAllDeps, id, words) &&
+						!hasModAnyBit(obsAxDeps, id, words) &&
+						!hasModAnyBit(obsSrcDeps, id, words) {
 						delete(f.Modules, mod)
 					}
 				}

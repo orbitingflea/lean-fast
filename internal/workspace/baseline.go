@@ -564,14 +564,105 @@ func classifyBaselinePrivateDeps(pm *PlannedModule, canonLocalDeps []string) (al
 	return false, importAllDeps, true
 }
 
-func isPrivateExportDep(pm *PlannedModule, depMod string) bool {
-	return pm != nil && (!pm.Header.IsModule || pm.PrivateExportDeps[depMod])
+func exportHashForPriv(isPriv bool, dr ResolvedModuleArtifact) string {
+	if isPriv {
+		return dr.effectivePrivateExportHash()
+	}
+	return dr.OleanExportHash
+}
+
+func resolvedDepSourceHash(infos map[string]plannedBaselineInfo, dep string, dr ResolvedModuleArtifact) string {
+	var depPM *PlannedModule
+	if dInfo, ok := infos[dep]; ok {
+		depPM = dInfo.pm
+	}
+	return effectiveSourceHash(depPM, dr)
+}
+
+func collectReachableDeps(info plannedBaselineInfo, infos map[string]plannedBaselineInfo) []string {
+	if info.pm == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(info.localDeps)+len(info.pm.TransitiveDeps))
+	out := make([]string, 0, len(info.localDeps)+len(info.pm.TransitiveDeps))
+	add := func(d string) {
+		if _, ok := seen[d]; !ok {
+			seen[d] = struct{}{}
+			out = append(out, d)
+		}
+	}
+	for _, d := range info.localDeps {
+		add(d)
+	}
+	for _, d := range info.pm.TransitiveDeps {
+		add(d)
+	}
+	for head := 0; head < len(out); head++ {
+		if dInfo, ok := infos[out[head]]; ok {
+			for _, d := range dInfo.localDeps {
+				add(d)
+			}
+		}
+	}
+	return out
+}
+
+func collectImportAllDeps(info plannedBaselineInfo, infos map[string]plannedBaselineInfo) []string {
+	if len(info.importAllDeps) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(info.importAllDeps))
+	out := make([]string, 0, len(info.importAllDeps))
+	add := func(d string) {
+		if _, ok := seen[d]; !ok {
+			seen[d] = struct{}{}
+			out = append(out, d)
+		}
+	}
+	for _, d := range info.importAllDeps {
+		add(d)
+	}
+	for head := 0; head < len(out); head++ {
+		if dInfo, ok := infos[out[head]]; ok {
+			for _, d := range dInfo.importAllDeps {
+				add(d)
+			}
+		}
+	}
+	return out
+}
+
+func collectExportDeps(info plannedBaselineInfo, infos map[string]plannedBaselineInfo, reachable []string) map[string]bool {
+	pm := info.pm
+	if pm == nil {
+		return nil
+	}
+	expDeps := make(map[string]bool, len(info.localDeps)+len(pm.PrivateExportDeps))
+	if !pm.Header.IsModule {
+		for _, d := range reachable {
+			expDeps[d] = true
+		}
+	} else {
+		for _, d := range info.localDeps {
+			expDeps[d] = false
+		}
+		for _, d := range collectImportAllDeps(info, infos) {
+			expDeps[d] = true
+		}
+	}
+	for d, isPriv := range pm.PrivateExportDeps {
+		if isPriv {
+			expDeps[d] = true
+		}
+	}
+	return expDeps
 }
 
 func snapshotMatchesModule(
 	snap *BaselineSnapshot,
 	prev baselineRecord,
 	info plannedBaselineInfo,
+	infos map[string]plannedBaselineInfo,
 	resolved map[string]ResolvedModuleArtifact,
 	gitHead, cleanHead string,
 ) bool {
@@ -585,19 +676,16 @@ func snapshotMatchesModule(
 		prev.CleanGitHead != cleanHead {
 		return false
 	}
-	expDeps := make(map[string]bool, len(info.localDeps)+len(pm.PrivateExportDeps))
-	for _, d := range info.localDeps {
-		expDeps[d] = isPrivateExportDep(pm, d)
+	needAllReach := prev.AllDepsPrivate || prev.InspectsAxioms || prev.PrintsProofs
+	var reachable []string
+	if !pm.Header.IsModule || info.inspectsAxioms || info.printsProofs ||
+		(prev.CheckedGen > 0 && (needAllReach || len(prev.UpstreamAxiomDigests) > 0 || len(prev.UpstreamSourceHashes) > 0)) {
+		reachable = collectReachableDeps(info, infos)
 	}
-	for d, isPriv := range pm.PrivateExportDeps {
-		if isPriv {
-			expDeps[d] = true
-		}
-	}
+	expDeps := collectExportDeps(info, infos, reachable)
 	var allReach map[string]struct{}
 	var privReach map[string]struct{}
 	var prevLocalSet map[string]struct{}
-	needAllReach := prev.AllDepsPrivate || prev.InspectsAxioms || prev.PrintsProofs
 	if prev.CheckedGen > 0 {
 		if prev.InspectsAxioms != info.inspectsAxioms ||
 			prev.PrintsProofs != info.printsProofs ||
@@ -716,8 +804,8 @@ func snapshotMatchesModule(
 	if prev.CheckedGen > 0 {
 		var transSet map[string]struct{}
 		if needAllReach || len(prev.UpstreamAxiomDigests) > 0 || len(prev.UpstreamSourceHashes) > 0 {
-			transSet = make(map[string]struct{}, len(pm.TransitiveDeps))
-			for _, td := range pm.TransitiveDeps {
+			transSet = make(map[string]struct{}, len(reachable))
+			for _, td := range reachable {
 				transSet[td] = struct{}{}
 			}
 		}
@@ -768,7 +856,7 @@ func snapshotMatchesModule(
 		dr, ok := resolved[d]
 		wantHash := ""
 		if ok {
-			wantHash = EffectiveUpstreamExportHash(pm, d, dr)
+			wantHash = exportHashForPriv(wantPriv, dr)
 		}
 		gotHash, gotPriv, hasGot := obsExp(d)
 		if wantHash == "" {
@@ -788,10 +876,13 @@ func snapshotMatchesModule(
 				continue
 			}
 			if pm.PrivateExportDeps[d] {
+				if !prev.PrivateExportDeps[d] {
+					return false
+				}
 				privCount++
 				continue
 			}
-			if dr, ok := resolved[d]; ok && EffectiveUpstreamExportHash(pm, d, dr) != "" {
+			if dr, ok := resolved[d]; ok && exportHashForPriv(true, dr) != "" {
 				privCount++
 			}
 		}
@@ -799,8 +890,8 @@ func snapshotMatchesModule(
 			return false
 		}
 		wantExpCount := 0
-		for d := range expDeps {
-			if dr, ok := resolved[d]; ok && EffectiveUpstreamExportHash(pm, d, dr) != "" {
+		for d, isPriv := range expDeps {
+			if dr, ok := resolved[d]; ok && exportHashForPriv(isPriv, dr) != "" {
 				wantExpCount++
 			}
 		}
@@ -815,12 +906,7 @@ func snapshotMatchesModule(
 		}
 	} else {
 		wantAxCount := 0
-		seenAx := make(map[string]struct{}, len(pm.TransitiveDeps))
-		for _, td := range pm.TransitiveDeps {
-			if _, dup := seenAx[td]; dup {
-				continue
-			}
-			seenAx[td] = struct{}{}
+		for _, td := range reachable {
 			if r, ok := resolved[td]; ok && r.AxiomDigest != "" {
 				gotAx, okAx := obsAx(td)
 				if !okAx || gotAx != r.AxiomDigest {
@@ -838,18 +924,15 @@ func snapshotMatchesModule(
 		return len(prev.UpstreamSourceHashes) == 0
 	}
 	wantSrcCount := 0
-	seenSrc := make(map[string]struct{}, len(pm.TransitiveDeps))
-	for _, td := range pm.TransitiveDeps {
-		if _, dup := seenSrc[td]; dup {
-			continue
-		}
-		seenSrc[td] = struct{}{}
-		if r, ok := resolved[td]; ok && r.SourceHash != "" {
-			gotSrc, okSrc := obsSrc(td)
-			if !okSrc || gotSrc != r.SourceHash {
-				return false
+	for _, td := range reachable {
+		if r, ok := resolved[td]; ok {
+			if srcHash := resolvedDepSourceHash(infos, td, r); srcHash != "" {
+				gotSrc, okSrc := obsSrc(td)
+				if !okSrc || gotSrc != srcHash {
+					return false
+				}
+				wantSrcCount++
 			}
-			wantSrcCount++
 		}
 	}
 	if prev.CheckedGen == 0 && len(prev.UpstreamSourceHashes) != wantSrcCount {
@@ -1126,12 +1209,7 @@ func (b *BaselineStore) Update(
 				slices.Equal(dRec.LocalDeps, dInfo.localDeps) &&
 				slices.Equal(dRec.ImportAllDeps, dInfo.importAllDeps)
 		}
-		for _, d := range info.localDeps {
-			if !checkDep(d) {
-				return false
-			}
-		}
-		for _, d := range info.pm.TransitiveDeps {
+		for _, d := range collectReachableDeps(info, infos) {
 			if !checkDep(d) {
 				return false
 			}
@@ -1222,10 +1300,10 @@ func (b *BaselineStore) Update(
 				if depsMatch && prev.CheckedGen >= reqGen {
 					continue
 				}
-				if snapshotMatchesModule(getExistingSnap(), prev, info, resolved, head, cleanHead) {
+				if snapshotMatchesModule(getExistingSnap(), prev, info, infos, resolved, head, cleanHead) {
 					continue
 				}
-			} else if snapshotMatchesModule(getExistingSnap(), prev, info, resolved, head, cleanHead) {
+			} else if snapshotMatchesModule(getExistingSnap(), prev, info, infos, resolved, head, cleanHead) {
 				continue
 			}
 		}
@@ -1388,20 +1466,21 @@ func (b *BaselineStore) Update(
 			if privHash == res.OleanExportHash {
 				privHash = ""
 			}
+			var reachable []string
+			hasReachable := false
+			getReachable := func() []string {
+				if !hasReachable {
+					reachable = collectReachableDeps(info, infos)
+					hasReachable = true
+				}
+				return reachable
+			}
 			hasDivergentGraph := false
 			if len(divergentVerifiedDepGraph) > 0 {
-				for _, td := range pm.TransitiveDeps {
+				for _, td := range getReachable() {
 					if divergentVerifiedDepGraph[td] {
 						hasDivergentGraph = true
 						break
-					}
-				}
-				if !hasDivergentGraph {
-					for _, ld := range info.localDeps {
-						if divergentVerifiedDepGraph[ld] {
-							hasDivergentGraph = true
-							break
-						}
 					}
 				}
 			}
@@ -1434,20 +1513,30 @@ func (b *BaselineStore) Update(
 				if useExplicit {
 					nextRec.CheckedGen = 0
 				}
+				var expReachable []string
+				if !pm.Header.IsModule {
+					expReachable = getReachable()
+				}
 				needExpOverride := func(d string) bool {
 					return info.irregularPriv || useExplicit || divergentVerifiedDeps[d]
 				}
-				for _, d := range info.localDeps {
+				for d, isPriv := range collectExportDeps(info, infos, expReachable) {
 					if !needExpOverride(d) {
 						continue
 					}
+					if pm.PrivateExportDeps[d] {
+						if nextRec.PrivateExportDeps == nil {
+							nextRec.PrivateExportDeps = make(map[string]bool)
+						}
+						nextRec.PrivateExportDeps[d] = true
+					}
 					if dr, ok := resolved[d]; ok {
-						if h := EffectiveUpstreamExportHash(pm, d, dr); h != "" {
+						if h := exportHashForPriv(isPriv, dr); h != "" {
 							if nextRec.UpstreamExportHashes == nil {
 								nextRec.UpstreamExportHashes = make(map[string]string)
 							}
 							nextRec.UpstreamExportHashes[d] = h
-							if isPrivateExportDep(pm, d) {
+							if isPriv {
 								if nextRec.PrivateExportDeps == nil {
 									nextRec.PrivateExportDeps = make(map[string]bool)
 								}
@@ -1456,25 +1545,8 @@ func (b *BaselineStore) Update(
 						}
 					}
 				}
-				for d, isPriv := range pm.PrivateExportDeps {
-					if !isPriv || !needExpOverride(d) {
-						continue
-					}
-					if nextRec.PrivateExportDeps == nil {
-						nextRec.PrivateExportDeps = make(map[string]bool)
-					}
-					nextRec.PrivateExportDeps[d] = true
-					if dr, ok := resolved[d]; ok {
-						if h := EffectiveUpstreamExportHash(pm, d, dr); h != "" {
-							if nextRec.UpstreamExportHashes == nil {
-								nextRec.UpstreamExportHashes = make(map[string]string)
-							}
-							nextRec.UpstreamExportHashes[d] = h
-						}
-					}
-				}
 				if info.inspectsAxioms && (useExplicit || len(divergentVerifiedDeps) > 0) {
-					for _, td := range pm.TransitiveDeps {
+					for _, td := range getReachable() {
 						if !useExplicit && !divergentVerifiedDeps[td] {
 							continue
 						}
@@ -1487,15 +1559,17 @@ func (b *BaselineStore) Update(
 					}
 				}
 				if info.printsProofs && (useExplicit || len(divergentVerifiedDeps) > 0) {
-					for _, td := range pm.TransitiveDeps {
+					for _, td := range getReachable() {
 						if !useExplicit && !divergentVerifiedDeps[td] {
 							continue
 						}
-						if dr, ok := resolved[td]; ok && dr.SourceHash != "" {
-							if nextRec.UpstreamSourceHashes == nil {
-								nextRec.UpstreamSourceHashes = make(map[string]string)
+						if dr, ok := resolved[td]; ok {
+							if srcHash := resolvedDepSourceHash(infos, td, dr); srcHash != "" {
+								if nextRec.UpstreamSourceHashes == nil {
+									nextRec.UpstreamSourceHashes = make(map[string]string)
+								}
+								nextRec.UpstreamSourceHashes[td] = srcHash
 							}
-							nextRec.UpstreamSourceHashes[td] = dr.SourceHash
 						}
 					}
 				}
