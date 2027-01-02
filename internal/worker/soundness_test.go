@@ -350,8 +350,8 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 			if r := check(test.before); !r.OK || len(proofs) == 0 {
 				t.Fatalf("expected a stored proof, got %+v", r.Diags)
 			}
-			if r := check(test.before + "def Other.plusOne (n : Nat) := n + 3\n"); !r.OK || r.TheoremHits < 1 {
-				t.Fatalf("expected a cache hit after unrelated edit, got hits=%d diags=%+v", r.TheoremHits, r.Diags)
+			if r := check(test.before + "def Other.plusOne (n : Nat) := n + 3\n"); !r.OK || r.TheoremHits != r.TheoremsTotal {
+				t.Fatalf("expected all %d theorem(s) to hit cache after unrelated edit, got hits=%d diags=%+v", r.TheoremsTotal, r.TheoremHits, r.Diags)
 			}
 			if r := check(test.after); r.OK || r.TheoremHits != 0 {
 				t.Fatalf("expected proof to fail, got ok=%v hits=%d", r.OK, r.TheoremHits)
@@ -380,6 +380,54 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		r2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("by exact wrap_eq K x"))
 		if !r2.OK || r2.TheoremHits != 1 {
 			t.Fatalf("proof-only edit of @[simp] theorem should preserve downstream hit, ok=%v hits=%d diags=%+v", r2.OK, r2.TheoremHits, r2.Diags)
+		}
+	})
+
+	t.Run("structure_local_binder_does_not_alias_global_def", func(t *testing.T) {
+		proofs := make(map[string]string)
+		mkSrc := func(val string) string {
+			return strings.Join([]string{
+				"def n : Nat := " + val,
+				"structure S (n : Nat) where",
+				"  v : Fin n",
+				"theorem unrelated : 1 + 1 = 2 := rfl",
+				"",
+			}, "\n")
+		}
+		r1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("1"))
+		if !r1.OK || r1.TheoremsTotal != 1 || len(proofs) == 0 {
+			t.Fatalf("v1 should pass and store proof, ok=%v total=%d stored=%d diags=%+v", r1.OK, r1.TheoremsTotal, len(proofs), r1.Diags)
+		}
+		r2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("2"))
+		if !r2.OK || r2.TheoremHits != 1 {
+			t.Fatalf("editing unrelated global def shadowed by structure binder must preserve hit, ok=%v hits=%d diags=%+v", r2.OK, r2.TheoremHits, r2.Diags)
+		}
+	})
+
+	t.Run("dense_mutual_clique_does_not_stall_worker", func(t *testing.T) {
+		proofs := make(map[string]string)
+		src := strings.Join([]string{
+			"mutual",
+			"  unsafe def c0 : Nat → Nat | 0 => 0 | n + 1 => c1 n + c2 n + c3 n + c4 n + c5 n + c6 n + c7 n + c8 n + c9 n + c10 n",
+			"  unsafe def c1 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c2 n + c3 n + c4 n + c5 n + c6 n + c7 n + c8 n + c9 n + c10 n",
+			"  unsafe def c2 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c3 n + c4 n + c5 n + c6 n + c7 n + c8 n + c9 n + c10 n",
+			"  unsafe def c3 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c2 n + c4 n + c5 n + c6 n + c7 n + c8 n + c9 n + c10 n",
+			"  unsafe def c4 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c2 n + c3 n + c5 n + c6 n + c7 n + c8 n + c9 n + c10 n",
+			"  unsafe def c5 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c2 n + c3 n + c4 n + c6 n + c7 n + c8 n + c9 n + c10 n",
+			"  unsafe def c6 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c2 n + c3 n + c4 n + c5 n + c7 n + c8 n + c9 n + c10 n",
+			"  unsafe def c7 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c2 n + c3 n + c4 n + c5 n + c6 n + c8 n + c9 n + c10 n",
+			"  unsafe def c8 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c2 n + c3 n + c4 n + c5 n + c6 n + c7 n + c9 n + c10 n",
+			"  unsafe def c9 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c2 n + c3 n + c4 n + c5 n + c6 n + c7 n + c8 n + c10 n",
+			"  unsafe def c10 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c2 n + c3 n + c4 n + c5 n + c6 n + c7 n + c8 n + c9 n",
+			"end",
+			"theorem afterClique : 1 + 1 = 2 := rfl",
+			"",
+		}, "\n")
+		cliqueCtx, cliqueCancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cliqueCancel()
+		r1 := runWorkerCheckWithProofCache(t, cliqueCtx, binPath, tc, proofs, nil, src)
+		if !r1.OK || r1.TheoremsTotal != 1 {
+			t.Fatalf("dense mutual clique should complete cleanly, ok=%v total=%d diags=%+v", r1.OK, r1.TheoremsTotal, r1.Diags)
 		}
 	})
 
@@ -721,12 +769,15 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 			"  let some _ ← computeMerkleConstSig envPriv envPub localMods sharedMemo `mA | throw <| IO.userError \"missing mA\"",
 			"  let stAfterA ← sharedMemo.get",
 			"  if !stAfterA.memo.contains `acyc then throw <| IO.userError \"expected acyc memoized\"",
-			"  if stAfterA.memo.contains `mA || stAfterA.memo.contains `mB then",
-			"    throw <| IO.userError \"cycle-truncated mutual constant was memoized\"",
+			"  if !stAfterA.memo.contains `mA || !stAfterA.memo.contains `mB then",
+			"    throw <| IO.userError \"expected complete mutual SCC constants memoized\"",
 			"  let some dBShared ← computeMerkleConstSig envPriv envPub localMods sharedMemo `mB | throw <| IO.userError \"missing mB shared\"",
 			"  let some dBFresh ← computeMerkleConstSig envPriv envPub localMods freshMemo `mB | throw <| IO.userError \"missing mB fresh\"",
 			"  if dBShared != dBFresh then",
 			"    throw <| IO.userError s!\"shared memo diverged from fresh: {bytesToHex dBShared} != {bytesToHex dBFresh}\"",
+			"  let merkleClique ← IO.mkRef ({} : MerkleState)",
+			"  for cn in #[`c0, `c1, `c2, `c3, `c4, `c5, `c6, `c7, `c8, `c9, `c10] do",
+			"    let some _ ← computeMerkleConstSig envPriv envPub localMods merkleClique cn | throw <| IO.userError s!\"missing clique sig for {cn}\"",
 			"  -- Verify AxiomCollectorState does not memoize cycle-truncated mutual recursion.",
 			"  Lean.enableInitializersExecution",
 			"  let some localEnv ← Elab.runFrontend (← IO.FS.readFile (System.FilePath.mk searchDir / \"CycleFixture.lean\")) {} \"CycleFixture.lean\" `LocalCycle | throw <| IO.userError \"runFrontend failed\"",

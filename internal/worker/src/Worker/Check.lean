@@ -241,6 +241,7 @@ def runCheck
         warm.isModule modName req.packageName scopeFp fileAutoDigest identHash spanDigest
       let allowCacheUse := !bypassProofCache && !wasFirstPostHeader
       let mut hitDone := false
+      let mut addedNames : Array Name := #[]
       if !req.noCache && !skipStubReplay && allowCacheUse then
         let cands ← proofCache.lookup keyHex
         if !cands.isEmpty then
@@ -249,6 +250,7 @@ def runCheck
               localModIdxs loopMemoRef cands cancelTk then
             theoremHits := theoremHits + 1
             hitDone := true
+            addedNames := hitRec.addedDecls.map (·.name)
             cstate := stAfter
             for (dn, axs) in hitRec.declAxioms do
               localAxiomOverlay := localAxiomOverlay.insert dn axs
@@ -267,6 +269,7 @@ def runCheck
           break
         cstate := stAfter
         optsDirty := true
+        addedNames := (collectNewMainDecls preEnv cstate.env).map (·.name)
         let miss? : Option DeferredMiss :=
           if !allowCacheUse || parseHadErr || raw.syncErr then none
           else some { keyHex, anchorByte, clampedEnd, surfaceConsts }
@@ -274,13 +277,12 @@ def runCheck
           cmdStx, parseMsgs := parseMsgArr, parseErr
           payload := .asyncCmd raw parseHadErr preEnv cstate.env true false miss?
         })
-      let addedTop := collectNewMainDecls preEnv cstate.env
       let mut hb := HashBuf.putStr HashBuf.empty "LFTHMAUTOv2"
       hb := HashBuf.putRaw32 hb fileAutoDigest
       hb := HashBuf.putRaw32 hb scopeFp
       hb := HashBuf.putRaw32 hb hdrDigest
       hb ← foldTrackedConstSigs hb (cstate.env.setExporting false) (cstate.env.setExporting true)
-        localModIdxs loopMemoRef (addedTop.map (·.name))
+        localModIdxs loopMemoRef addedNames
       fileAutoDigest := sha256 hb
 
     | .pureNoop | .plainValueDecl | .automationMutator _ =>
@@ -302,13 +304,17 @@ def runCheck
       if let .automationMutator fullDigest := cls then
         loopMemoRef.set {}
         let addedTop := collectNewMainDecls preEnv cstate.env
-        let (_, cmdSurfaceConsts) := computeIdentResolutionHashAndSurfaceConsts cstate.env sc cmdStx
+        let targetNames :=
+          if !addedTop.isEmpty then
+            addedTop.map (·.name)
+          else
+            (computeIdentResolutionHashAndSurfaceConsts cstate.env sc cmdStx).2
         let mut hb := HashBuf.putStr HashBuf.empty "LFMUTAUTOv2"
         hb := HashBuf.putRaw32 hb fileAutoDigest
         hb := HashBuf.putRaw32 hb scopeFp
         hb := HashBuf.putRaw32 hb fullDigest
         hb ← foldTrackedConstSigs hb (cstate.env.setExporting false) (cstate.env.setExporting true)
-          localModIdxs loopMemoRef (addedTop.map (·.name) ++ cmdSurfaceConsts)
+          localModIdxs loopMemoRef targetNames
         fileAutoDigest := sha256 hb
 
   priorCmds := #[]

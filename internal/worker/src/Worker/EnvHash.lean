@@ -201,8 +201,7 @@ private def putNonThmConstantInfo (buf : ByteArray) : ConstantInfo → ByteArray
     buf.push 17
 
 structure MerkleState where
-  memo     : NameMap ByteArray := {}
-  visiting : NameSet := {}
+  memo : NameMap ByteArray := {}
 
 inductive TrackedSigResult where
   | external
@@ -210,21 +209,32 @@ inductive TrackedSigResult where
   | unresolved
   deriving Inhabited
 
-mutual
-private partial def computeMerkleConstSigCore
-    (envPriv : Environment) (envPub : Environment)
-    (localModIdxs : Std.HashSet ModuleIdx)
-    (memoRef : IO.Ref MerkleState) (c : Name) : BaseIO (Option (ByteArray × Bool)) := do
-  unless isTrackedConst envPriv localModIdxs c do
-    return none
-  let st ← memoRef.get
-  if let some d := st.memo.find? c then
-    return some (d, false)
-  if st.visiting.contains c then
-    return some (sha256 (HashBuf.putName (HashBuf.putStr HashBuf.empty "LFCYCLE") c), true)
-  let some ainfo := envPriv.findAsync? c (skipRealize := true) | return none
-  memoRef.modify fun s => { s with visiting := s.visiting.insert c }
+private structure MerkleTarjanState where
+  nextIdx  : Nat := 0
+  index    : NameMap Nat := {}
+  onStack  : NameSet := {}
+  stack    : Array Name := #[]
+  localHdr : NameMap ByteArray := {}
+  depNodes : NameMap (Array Name) := {}
 
+private def resolveTrackedNode?
+    (envPriv : Environment) (localModIdxs : Std.HashSet ModuleIdx) (u : Name) : Option Name := Id.run do
+  unless isTrackedConst envPriv localModIdxs u do
+    return none
+  if (envPriv.findAsync? u (skipRealize := true)).isSome then
+    return some u
+  let mut cur := u.getPrefix
+  while !cur.isAnonymous do
+    if !isTrackedConst envPriv localModIdxs cur then
+      return none
+    if (envPriv.findAsync? cur (skipRealize := true)).isSome then
+      return some cur
+    cur := cur.getPrefix
+  return none
+
+private def merkleLocalInfo
+    (envPriv envPub : Environment) (localModIdxs : Std.HashSet ModuleIdx)
+    (c : Name) (ainfo : AsyncConstantInfo) : ByteArray × Array Name := Id.run do
   let sig := ainfo.toConstantVal
   let mut b := HashBuf.putStr HashBuf.empty "LFCONSTv3"
   b := b.push (constKindByte ainfo.kind)
@@ -232,58 +242,137 @@ private partial def computeMerkleConstSigCore
   b := putConstModifierTags b envPriv envPub c
   b := HashBuf.putListName b sig.levelParams
   b := HashBuf.putRaw32 b (exprStructDigest sig.type)
-
   let mut usedArr : Array Name := sig.type.getUsedConstants
   if ainfo.kind != .thm then
     let cinfo := ainfo.toConstantInfo
     b := putNonThmConstantInfo b cinfo
     for ex in constInfoExtraExprs cinfo do
       usedArr := usedArr ++ ex.getUsedConstants
-
-  let mut depPairs : Array (Name × ByteArray) := #[]
-  let mut hitCycle := false
+  let mut resolvedDeps : Array Name := #[]
   for u in dedupSortNames usedArr do
-    if u != c then
-      match ← resolveTrackedConstOrParentSig envPriv envPub localModIdxs memoRef u with
-      | .resolved dn dd cyc =>
-        depPairs := depPairs.push (dn, dd)
-        if cyc then hitCycle := true
-      | .external | .unresolved => pure ()
-  b := HashBuf.putNat b depPairs.size
-  for (dn, dd) in depPairs do
-    b := HashBuf.putName b dn
-    b := HashBuf.putRaw32 b dd
+    if let some dn := resolveTrackedNode? envPriv localModIdxs u then
+      if dn != c then
+        resolvedDeps := resolvedDeps.push dn
+  return (b, dedupSortNames resolvedDeps)
 
-  let digest := sha256 b
-  memoRef.modify fun s =>
-    { memo := if hitCycle then s.memo else s.memo.insert c digest
-      visiting := s.visiting.erase c }
-  return some (digest, hitCycle)
-
-partial def resolveTrackedConstOrParentSig
-    (envPriv envPub : Environment) (localModIdxs : Std.HashSet ModuleIdx)
-    (memoRef : IO.Ref MerkleState) (u : Name) : BaseIO TrackedSigResult := do
-  unless isTrackedConst envPriv localModIdxs u do
-    return .external
-  if let some (d, cyc) ← computeMerkleConstSigCore envPriv envPub localModIdxs memoRef u then
-    return .resolved u d cyc
-  let mut cur := u.getPrefix
-  while !cur.isAnonymous do
-    if !isTrackedConst envPriv localModIdxs cur then
-      return .external
-    if (envPriv.findAsync? cur (skipRealize := true)).isSome then
-      if let some (d, cyc) ← computeMerkleConstSigCore envPriv envPub localModIdxs memoRef cur then
-        return .resolved cur d cyc
-      return .unresolved
-    cur := cur.getPrefix
-  return .unresolved
-end
+private partial def computeMerkleTarjan
+    (envPriv envPub : Environment)
+    (localModIdxs : Std.HashSet ModuleIdx)
+    (memoRef : IO.Ref MerkleState)
+    (tRef : IO.Ref MerkleTarjanState)
+    (c : Name) : BaseIO (Option Nat) := do
+  if (← memoRef.get).memo.contains c then
+    return none
+  let some ainfo := envPriv.findAsync? c (skipRealize := true) | return none
+  let enter ← tRef.modifyGet fun ts =>
+    if ts.onStack.contains c then
+      (Sum.inl (ts.index.find? c), ts)
+    else
+      let idx := ts.nextIdx
+      (Sum.inr idx, {
+        ts with
+        nextIdx := idx + 1
+        index := ts.index.insert c idx
+        onStack := ts.onStack.insert c
+        stack := ts.stack.push c
+      })
+  let idx ← match enter with
+    | .inl backIdx? => return backIdx?
+    | .inr idx => pure idx
+  let (hdrBuf, deps) := merkleLocalInfo envPriv envPub localModIdxs c ainfo
+  tRef.modify fun ts => {
+    ts with
+    localHdr := ts.localHdr.insert c hdrBuf
+    depNodes := ts.depNodes.insert c deps
+  }
+  let mut low := idx
+  for dn in deps do
+    if let some subLow ← computeMerkleTarjan envPriv envPub localModIdxs memoRef tRef dn then
+      low := min low subLow
+  if low == idx then
+    let popped ← tRef.modifyGet fun ts => Id.run do
+      let mut stk := ts.stack
+      let mut onS := ts.onStack
+      let mut out : Array Name := #[]
+      while !stk.isEmpty do
+        let u := stk.back!
+        stk := stk.pop
+        onS := onS.erase u
+        out := out.push u
+        if u == c then
+          break
+      return (out, { ts with onStack := onS, stack := stk })
+    let st ← memoRef.get
+    if popped.size == 1 then
+      let mut b := HashBuf.putNat hdrBuf deps.size
+      for dn in deps do
+        if let some dd := st.memo.find? dn then
+          b := HashBuf.putName b dn
+          b := HashBuf.putRaw32 b dd
+      let digest := sha256 b
+      memoRef.modify fun s => { memo := s.memo.insert c digest }
+    else
+      let ts ← tRef.get
+      let scc := popped.qsort Name.lt
+      let sccSet := NameSet.ofArray scc
+      let mut sb := HashBuf.putStr HashBuf.empty "LFMERKLESCCv1"
+      sb := HashBuf.putNat sb scc.size
+      for u in scc do
+        let uHdr := (ts.localHdr.find? u).getD HashBuf.empty
+        let uDeps := (ts.depNodes.find? u).getD #[]
+        sb := HashBuf.putName sb u
+        sb := HashBuf.putBytes sb uHdr
+        sb := HashBuf.putNat sb uDeps.size
+        for dn in uDeps do
+          sb := HashBuf.putName sb dn
+          if sccSet.contains dn then
+            sb := sb.push 1
+          else if let some dd := st.memo.find? dn then
+            sb := HashBuf.putRaw32 (sb.push 0) dd
+          else
+            sb := sb.push 2
+      let sccDigest := sha256 sb
+      memoRef.modify fun s =>
+        let m := scc.foldl (init := s.memo) fun acc u =>
+          let nodeDigest := sha256 (HashBuf.putRaw32 (HashBuf.putName (HashBuf.putStr HashBuf.empty "LFMERKLESCCNODEv1") u) sccDigest)
+          acc.insert u nodeDigest
+        { memo := m }
+    return none
+  return some low
 
 def computeMerkleConstSig
     (envPriv : Environment) (envPub : Environment)
     (localModIdxs : Std.HashSet ModuleIdx)
     (memoRef : IO.Ref MerkleState) (c : Name) : BaseIO (Option ByteArray) := do
-  return (← computeMerkleConstSigCore envPriv envPub localModIdxs memoRef c).map Prod.fst
+  unless isTrackedConst envPriv localModIdxs c do
+    return none
+  if let some d := (← memoRef.get).memo.find? c then
+    return some d
+  if (envPriv.findAsync? c (skipRealize := true)).isNone then
+    return none
+  let tRef ← IO.mkRef ({} : MerkleTarjanState)
+  let _ ← computeMerkleTarjan envPriv envPub localModIdxs memoRef tRef c
+  return (← memoRef.get).memo.find? c
+
+def resolveTrackedConstOrParentSig
+    (envPriv envPub : Environment) (localModIdxs : Std.HashSet ModuleIdx)
+    (memoRef : IO.Ref MerkleState) (u : Name) : BaseIO TrackedSigResult := do
+  unless isTrackedConst envPriv localModIdxs u do
+    return .external
+  if (envPriv.findAsync? u (skipRealize := true)).isSome then
+    if let some d ← computeMerkleConstSig envPriv envPub localModIdxs memoRef u then
+      return .resolved u d false
+    return .unresolved
+  let mut cur := u.getPrefix
+  while !cur.isAnonymous do
+    if !isTrackedConst envPriv localModIdxs cur then
+      return .external
+    if (envPriv.findAsync? cur (skipRealize := true)).isSome then
+      if let some d ← computeMerkleConstSig envPriv envPub localModIdxs memoRef cur then
+        return .resolved cur d false
+      return .unresolved
+    cur := cur.getPrefix
+  return .unresolved
 
 def foldTrackedConstSigs
     (buf : ByteArray) (envPriv envPub : Environment)
