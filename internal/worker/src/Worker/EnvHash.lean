@@ -285,6 +285,25 @@ def computeMerkleConstSig
     (memoRef : IO.Ref MerkleState) (c : Name) : BaseIO (Option ByteArray) := do
   return (← computeMerkleConstSigCore envPriv envPub localModIdxs memoRef c).map Prod.fst
 
+def foldTrackedConstSigs
+    (buf : ByteArray) (envPriv envPub : Environment)
+    (localModIdxs : Std.HashSet ModuleIdx) (memoRef : IO.Ref MerkleState)
+    (names : Array Name) : BaseIO ByteArray := do
+  let mut resolved : NameMap ByteArray := {}
+  for n in dedupSortNames names do
+    match ← resolveTrackedConstOrParentSig envPriv envPub localModIdxs memoRef n with
+    | .resolved dn dd _ => resolved := resolved.insert dn dd
+    | .external | .unresolved => pure ()
+  let mut pairs : Array (Name × ByteArray) := Array.mkEmpty resolved.size
+  for (dn, dd) in resolved do
+    pairs := pairs.push (dn, dd)
+  pairs := pairs.qsort (fun a c => Name.lt a.1 c.1)
+  let mut b := HashBuf.putNat buf pairs.size
+  for (dn, dd) in pairs do
+    b := HashBuf.putName b dn
+    b := HashBuf.putRaw32 b dd
+  return b
+
 private def isTheoremSubDeclCore (thmSet : NameSet) : Name → Bool
   | .anonymous => false
   | .str p s =>

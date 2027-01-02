@@ -230,6 +230,7 @@ def runCheck
 
     match cls with
     | .stubbableTheorem hdrDigest doclessDigest =>
+      let preEnv := cstate.env
       theoremsTotal := theoremsTotal + 1
       let (anchorByte, clampedEnd) :=
         computeClampedSpanBounds ictx.fileMap srcBytes.size beginPos psNext.pos cmdStx
@@ -259,7 +260,6 @@ def runCheck
         cancelled := true
         break
       if !hitDone then
-        let preEnv := cstate.env
         let (stAfter, raw) ← elabOneCmdAsync ictx cstate beginPos cmdStx cancelTk
           (collectDeps := allowCacheUse && !req.noCache && !parseHadErr)
         if (← cancelTk.isSet) then
@@ -274,10 +274,13 @@ def runCheck
           cmdStx, parseMsgs := parseMsgArr, parseErr
           payload := .asyncCmd raw parseHadErr preEnv cstate.env true false miss?
         })
-      let mut hb := HashBuf.putStr HashBuf.empty "LFTHMAUTO"
+      let addedTop := collectNewMainDecls preEnv cstate.env
+      let mut hb := HashBuf.putStr HashBuf.empty "LFTHMAUTOv2"
       hb := HashBuf.putRaw32 hb fileAutoDigest
       hb := HashBuf.putRaw32 hb scopeFp
       hb := HashBuf.putRaw32 hb hdrDigest
+      hb ← foldTrackedConstSigs hb (cstate.env.setExporting false) (cstate.env.setExporting true)
+        localModIdxs loopMemoRef (addedTop.map (·.name))
       fileAutoDigest := sha256 hb
 
     | .pureNoop | .plainValueDecl | .automationMutator _ =>
@@ -297,12 +300,16 @@ def runCheck
         payload := .asyncCmd raw parseHadErr preEnv cstate.env checkDecls resetMemoAfter none
       })
       if let .automationMutator fullDigest := cls then
-        let mut hb := HashBuf.putStr HashBuf.empty "LFMUTAUTO"
+        loopMemoRef.set {}
+        let addedTop := collectNewMainDecls preEnv cstate.env
+        let (_, cmdSurfaceConsts) := computeIdentResolutionHashAndSurfaceConsts cstate.env sc cmdStx
+        let mut hb := HashBuf.putStr HashBuf.empty "LFMUTAUTOv2"
         hb := HashBuf.putRaw32 hb fileAutoDigest
         hb := HashBuf.putRaw32 hb scopeFp
         hb := HashBuf.putRaw32 hb fullDigest
+        hb ← foldTrackedConstSigs hb (cstate.env.setExporting false) (cstate.env.setExporting true)
+          localModIdxs loopMemoRef (addedTop.map (·.name) ++ cmdSurfaceConsts)
         fileAutoDigest := sha256 hb
-        loopMemoRef.set {}
 
   priorCmds := #[]
   let emitOlean := !req.emitOleanBase.isEmpty
