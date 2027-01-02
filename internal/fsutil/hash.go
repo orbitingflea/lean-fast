@@ -133,6 +133,16 @@ func (fw *FramedSHA256) WriteStatStamp(st fs.FileInfo) {
 	binary.BigEndian.PutUint64(fw.buf[fw.n+8:], uint64(st.ModTime().UnixNano()))
 	fw.n += 16
 }
+func (fw *FramedSHA256) Sum256() [32]byte {
+	if fw.n > 0 {
+		_, _ = fw.h.Write(fw.buf[:fw.n])
+		fw.n = 0
+	}
+	var sum [32]byte
+	copy(sum[:], fw.h.Sum(fw.buf[:0]))
+	return sum
+}
+
 func (fw *FramedSHA256) SumHex() string {
 	if fw.n > 0 {
 		_, _ = fw.h.Write(fw.buf[:fw.n])

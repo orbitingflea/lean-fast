@@ -3,7 +3,6 @@ package workspace
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -123,19 +122,12 @@ type preResolvedCASProof struct {
 }
 
 func preResolvedDepsDigest(pm *PlannedModule) [32]byte {
-	h := sha256.New()
-	var buf [8]byte
-	writeLen := func(n int) {
-		binary.LittleEndian.PutUint64(buf[:], uint64(n))
-		_, _ = h.Write(buf[:])
-	}
-	writeStr := func(s string) {
-		writeLen(len(s))
-		_, _ = h.Write([]byte(s))
-	}
-	writeLen(len(pm.Header.Imports))
+	fw := fsutil.AcquireFramedSHA256()
+	defer fw.Release()
+
+	fw.WriteFramedInt(len(pm.Header.Imports))
 	for _, imp := range pm.Header.Imports {
-		writeStr(imp.Module)
+		fw.WriteFramedString(imp.Module)
 		var flags byte
 		if imp.ImportAll {
 			flags |= 1
@@ -146,20 +138,22 @@ func preResolvedDepsDigest(pm *PlannedModule) [32]byte {
 		if imp.IsMeta {
 			flags |= 4
 		}
-		buf[0] = flags
-		_, _ = h.Write(buf[:1])
+		fw.WriteRawByte(flags)
 	}
-	writeLen(len(pm.TransitiveDeps))
+	fw.WriteFramedInt(len(pm.TransitiveDeps))
 	matchedPriv := 0
-	for _, d := range pm.TransitiveDeps {
-		writeStr(d)
+	sortedUnique := true
+	for i, d := range pm.TransitiveDeps {
+		if i > 0 && d <= pm.TransitiveDeps[i-1] {
+			sortedUnique = false
+		}
+		fw.WriteFramedString(d)
 		if pm.PrivateExportDeps[d] {
-			buf[0] = 1
+			fw.WriteRawByte(1)
 			matchedPriv++
 		} else {
-			buf[0] = 0
+			fw.WriteRawByte(0)
 		}
-		_, _ = h.Write(buf[:1])
 	}
 	truePriv := 0
 	for _, v := range pm.PrivateExportDeps {
@@ -167,7 +161,7 @@ func preResolvedDepsDigest(pm *PlannedModule) [32]byte {
 			truePriv++
 		}
 	}
-	if truePriv != matchedPriv {
+	if !sortedUnique || truePriv != matchedPriv {
 		inTrans := make(map[string]struct{}, len(pm.TransitiveDeps))
 		for _, d := range pm.TransitiveDeps {
 			inTrans[d] = struct{}{}
@@ -181,16 +175,14 @@ func preResolvedDepsDigest(pm *PlannedModule) [32]byte {
 			}
 		}
 		sort.Strings(extras)
-		writeLen(len(extras))
+		fw.WriteFramedInt(len(extras))
 		for _, d := range extras {
-			writeStr(d)
+			fw.WriteFramedString(d)
 		}
 	} else {
-		writeLen(0)
+		fw.WriteFramedInt(0)
 	}
-	var sum [32]byte
-	h.Sum(sum[:0])
-	return sum
+	return fw.Sum256()
 }
 
 // PreResolvedCASKeyTrusted reports whether pm.PreResolvedCASKey was verified by

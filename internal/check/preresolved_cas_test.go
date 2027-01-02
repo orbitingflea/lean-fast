@@ -828,8 +828,13 @@ func TestPreResolvedCASBatchTouchesStaleModulesAcrossChunks(t *testing.T) {
 }
 
 func TestPreResolvedCASKeyTrustedRejectsPostPlanMutations(t *testing.T) {
+	const (
+		longModA = "Demo.LongNamespaceSegmentForAllocationCheck.AlphaModule"
+		longModB = "Demo.LongNamespaceSegmentForAllocationCheck.BetaModule"
+	)
 	projDir, cacheDir, baseEnv := makeFakeProject(t, map[string]string{
-		"Demo/A.lean": "def a : Nat := 1\n",
+		"Demo/LongNamespaceSegmentForAllocationCheck/AlphaModule.lean": "def a : Nat := 1\n",
+		"Demo/LongNamespaceSegmentForAllocationCheck/BetaModule.lean":  "import " + longModA + "\ndef b : Nat := a\n",
 	})
 	clientEnv := buildClientEnv(baseEnv, nil)
 	ctx := context.Background()
@@ -842,7 +847,17 @@ func TestPreResolvedCASKeyTrustedRejectsPostPlanMutations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cold PlanCheck: %v", err)
 	}
-	seedModuleCASBundle(t, cacheDir, coldPlan.Layout, coldPlan.Layout.PackageName, coldPlan.Levels[0][0], nil, "exp-a", true, false)
+	resolved := map[string]workspace.ResolvedModuleArtifact{}
+	for _, lvl := range coldPlan.Levels {
+		for _, pm := range lvl {
+			seedModuleCASBundle(t, cacheDir, coldPlan.Layout, coldPlan.Layout.PackageName, pm, resolved, "exp-"+pm.Module, true, false)
+			art, _, ok := workspace.MatchCASArtifact(cacheDir, coldPlan.Layout.Toolchain.Digest, coldPlan.Layout.PackageName, pm, resolved, "")
+			if !ok {
+				t.Fatalf("MatchCASArtifact failed after seeding %s", pm.Module)
+			}
+			resolved[pm.Module] = art
+		}
+	}
 
 	warmPlan, err := workspace.PlanCheck(ctx, cacheDir, workspace.CheckPlanInput{
 		WorktreeDir: projDir,
@@ -852,7 +867,17 @@ func TestPreResolvedCASKeyTrustedRejectsPostPlanMutations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("warm PlanCheck: %v", err)
 	}
-	basePM := warmPlan.Levels[0][0]
+	var basePM workspace.PlannedModule
+	for _, lvl := range warmPlan.Levels {
+		for _, pm := range lvl {
+			if pm.Module == longModB {
+				basePM = pm
+			}
+		}
+	}
+	if basePM.Module != longModB {
+		t.Fatalf("missing %s in warm plan", longModB)
+	}
 	tcDig := warmPlan.Layout.Toolchain.Digest
 	pkg := warmPlan.Layout.PackageName
 	if !basePM.PreResolvedCASKeyTrusted(cacheDir, pkg, tcDig) {
@@ -902,9 +927,16 @@ func TestPreResolvedCASKeyTrustedRejectsPostPlanMutations(t *testing.T) {
 			pm.RequireUnstubbed = !pm.RequireUnstubbed
 			return pm.PreResolvedCASKeyTrusted(cacheDir, pkg, tcDig)
 		}},
-		{"mutated_header_imports", func() bool {
+		{"mutated_header_imports_append", func() bool {
 			pm := basePM
 			pm.Header.Imports = append(append([]leanlex.ImportSpec(nil), pm.Header.Imports...), leanlex.ImportSpec{Module: "Demo.Extra"})
+			return pm.PreResolvedCASKeyTrusted(cacheDir, pkg, tcDig)
+		}},
+		{"mutated_header_import_flags", func() bool {
+			pm := basePM
+			imps := append([]leanlex.ImportSpec(nil), pm.Header.Imports...)
+			imps[0].IsMeta = !imps[0].IsMeta
+			pm.Header.Imports = imps
 			return pm.PreResolvedCASKeyTrusted(cacheDir, pkg, tcDig)
 		}},
 		{"mutated_transitive_deps", func() bool {
@@ -912,7 +944,17 @@ func TestPreResolvedCASKeyTrustedRejectsPostPlanMutations(t *testing.T) {
 			pm.TransitiveDeps = append(append([]string(nil), pm.TransitiveDeps...), "Demo.Extra")
 			return pm.PreResolvedCASKeyTrusted(cacheDir, pkg, tcDig)
 		}},
-		{"mutated_private_export_deps", func() bool {
+		{"mutated_private_export_dep_toggle", func() bool {
+			pm := basePM
+			priv := make(map[string]bool, len(pm.PrivateExportDeps))
+			for k, v := range pm.PrivateExportDeps {
+				priv[k] = v
+			}
+			priv[longModA] = !priv[longModA]
+			pm.PrivateExportDeps = priv
+			return pm.PreResolvedCASKeyTrusted(cacheDir, pkg, tcDig)
+		}},
+		{"mutated_private_export_deps_outside_key", func() bool {
 			pm := basePM
 			priv := make(map[string]bool, len(pm.PrivateExportDeps)+1)
 			for k, v := range pm.PrivateExportDeps {
@@ -922,11 +964,25 @@ func TestPreResolvedCASKeyTrustedRejectsPostPlanMutations(t *testing.T) {
 			pm.PrivateExportDeps = priv
 			return pm.PreResolvedCASKeyTrusted(cacheDir, pkg, tcDig)
 		}},
-		{"mutated_pre_resolved_hashes_in_place", func() bool {
+		{"mutated_pre_resolved_export_in_place", func() bool {
 			pm := basePM
 			orig := pm.PreResolved.OleanExportHash
 			pm.PreResolved.OleanExportHash = "tampered-export-hash"
 			defer func() { pm.PreResolved.OleanExportHash = orig }()
+			return pm.PreResolvedCASKeyTrusted(cacheDir, pkg, tcDig)
+		}},
+		{"mutated_pre_resolved_private_in_place", func() bool {
+			pm := basePM
+			orig := pm.PreResolved.PrivateExportHash
+			pm.PreResolved.PrivateExportHash = "tampered-private-hash"
+			defer func() { pm.PreResolved.PrivateExportHash = orig }()
+			return pm.PreResolvedCASKeyTrusted(cacheDir, pkg, tcDig)
+		}},
+		{"mutated_pre_resolved_axiom_in_place", func() bool {
+			pm := basePM
+			orig := pm.PreResolved.AxiomDigest
+			pm.PreResolved.AxiomDigest = "tampered-axiom-hash"
+			defer func() { pm.PreResolved.AxiomDigest = orig }()
 			return pm.PreResolvedCASKeyTrusted(cacheDir, pkg, tcDig)
 		}},
 	}
@@ -937,6 +993,17 @@ func TestPreResolvedCASKeyTrustedRejectsPostPlanMutations(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("trusted_check_zero_allocs_long_names", func(t *testing.T) {
+		allocs := testing.AllocsPerRun(50, func() {
+			if !basePM.PreResolvedCASKeyTrusted(cacheDir, pkg, tcDig) {
+				t.Fatal("expected trusted")
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("PreResolvedCASKeyTrusted allocated %.1f times for >32-byte module names, want 0", allocs)
+		}
+	})
 
 	t.Run("tracker_snapshots_preresolved_hashes_by_value", func(t *testing.T) {
 		artA := &workspace.ResolvedModuleArtifact{
