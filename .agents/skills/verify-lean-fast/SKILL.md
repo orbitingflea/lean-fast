@@ -19,7 +19,7 @@ Run exhaustive Go-native state-matrix and input-lattice checks directly against 
   - `internal/workspace/targets.go` — target deduplication and duplicate-module collision detection invoked by `PlanCheck`
   - `internal/workspace/donor.go` — `parseDonorLakeTraceInfo`
   - `internal/workspace/olean_imports.go` — `computeDigestWithMTime`, `computeDigestUncached`
-  - `internal/workspace/baseline.go` — `BaselineStore.Update`, `gitCleanHeadCommit`, `gitCleanHeadCommitForHead`, `BaselineStore.Load`, `NextRippleTargets`, `detectStaleBaselineChildren`
+  - `internal/workspace/baseline.go`, `internal/workspace/baseline_snapshot.go` — `BaselineStore.Update`, `gitCleanHeadCommit`, `gitCleanHeadCommitForHead`, `BaselineStore.Load`, `NextRippleTargets`, `detectStaleBaselineChildren`, `BaselineSnapshot`, `mergeBaselineFiles`, `gcBaselineFile`
   - `internal/leanlex/analyze.go` — `AnalyzeSource`, `analyzeMaskedSinglePass`, `scanOpenClauseNamespaces`, `maskStrings`, `SourceAnalysis.HasUnkeyedAmbientIO`, `HasAmbientSource`, `ExecutesAmbientIO`, `NeedsDirectNoCache`
   - `internal/leanlex/decl_classify.go` — `classifyAttributeList`, `classifySingleInit`, `isDeterministicLinterOrNoopInit`, `isPureInitRHS`, `exportShadowsInitAlloc`, `isSinglePureMacro`
   - `internal/leanlex/scanner.go` — `StripCommentsPreserveLines` and hash-command/identifier boundary helpers used by `AnalyzeSource`
@@ -30,7 +30,7 @@ Check whether your change touches covered code:
 
 ```sh
 git diff --name-only 54575fffa4de7c42a45ebdf82619481d4d7173fa -- internal/tickets/tickets.go internal/check/ram_history.go internal/check/validate.go \
-  internal/workspace/plan.go internal/workspace/graph.go internal/workspace/targets.go internal/workspace/donor.go internal/workspace/olean_imports.go internal/workspace/baseline.go \
+  internal/workspace/plan.go internal/workspace/graph.go internal/workspace/targets.go internal/workspace/donor.go internal/workspace/olean_imports.go internal/workspace/baseline.go internal/workspace/baseline_snapshot.go \
   internal/leanlex/analyze.go internal/leanlex/decl_classify.go internal/leanlex/scanner.go internal/toolchain/env.go internal/toolchain/toolchain.go
 ```
 

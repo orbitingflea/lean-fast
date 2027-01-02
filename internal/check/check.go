@@ -37,14 +37,14 @@ var runScratchSeq atomic.Uint64
 type Option func(*checkOptions)
 
 type checkOptions struct {
-	nowFn            func() time.Time
-	baseEnv          []string
-	hasBaseEnv       bool
-	workerBin        string
-	sampleInterval   time.Duration
-	memSampleFn      func(pid, pgid int) int64
-	stampObserver    func(stampMetrics)
-	claimObserver    func(module string, claimMiB abstract.MiB, isRetry bool)
+	nowFn              func() time.Time
+	baseEnv            []string
+	hasBaseEnv         bool
+	workerBin          string
+	sampleInterval     time.Duration
+	memSampleFn        func(pid, pgid int) int64
+	stampObserver      func(stampMetrics)
+	claimObserver      func(module string, claimMiB abstract.MiB, isRetry bool)
 	moduleTimeoutCtx   func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	workerBuildTimeout time.Duration
 	beforeSession      func(cacheDir string) *abstract.Failure
@@ -593,7 +593,7 @@ func (r *checkRun) runWave(ctx context.Context, wave int, rip *rippleState, prog
 	}
 
 	shouldRipple := !r.req.CheckAll && !r.req.SkipReverseDeps && !r.vin.isStdin
-	var preBaseline map[string]workspace.ModuleBaseline
+	var preBaseline *workspace.BaselineSnapshot
 	if shouldRipple {
 		preBaseline = rip.baselines.Load(plan.Layout)
 	}
@@ -698,7 +698,7 @@ func (r *checkRun) adoptFirstPlan(ctx context.Context, plan *workspace.CheckPlan
 // cannot record A's baseline without ever checking A's other importers.
 func verifiedRippleBaselineMods(
 	plan *workspace.CheckPlan,
-	preBaseline map[string]workspace.ModuleBaseline,
+	preBaseline *workspace.BaselineSnapshot,
 	okMods map[string]bool,
 ) map[string]bool {
 	out := make(map[string]bool, len(okMods))
@@ -711,7 +711,7 @@ func verifiedRippleBaselineMods(
 				out[pm.Module] = true
 				continue
 			}
-			if _, hasPrev := preBaseline[pm.Module]; hasPrev {
+			if preBaseline.Has(pm.Module) {
 				out[pm.Module] = true
 			}
 		}
@@ -727,7 +727,7 @@ func (r *checkRun) executeWave(
 	wave int,
 	plan *workspace.CheckPlan,
 	shouldRipple bool,
-	preBaseline map[string]workspace.ModuleBaseline,
+	preBaseline *workspace.BaselineSnapshot,
 	rip *rippleState,
 	prog *checkProgress,
 ) (map[string]workspace.ResolvedModuleArtifact, *abstract.Failure) {
@@ -790,7 +790,7 @@ func (rip *rippleState) advance(
 	ctx context.Context,
 	revStore *store.Store,
 	plan *workspace.CheckPlan,
-	preBaseline map[string]workspace.ModuleBaseline,
+	preBaseline *workspace.BaselineSnapshot,
 	waveResolved map[string]workspace.ResolvedModuleArtifact,
 	metrics *stampMetrics,
 ) (bool, *abstract.Failure) {

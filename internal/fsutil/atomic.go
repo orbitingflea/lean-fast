@@ -33,12 +33,26 @@ func ResolveCacheDir(cacheRoot string) (string, error) {
 }
 
 // WriteJSONAtomic marshals v with indentation and atomically writes it to dst.
-func WriteJSONAtomic(dst string, v any) (err error) {
+func WriteJSONAtomic(dst string, v any) error {
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
+	return writeBytesAtomic(dst, data)
+}
+
+// WriteCompactJSONAtomic marshals v as compact JSON and atomically writes it to dst.
+func WriteCompactJSONAtomic(dst string, v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	return writeBytesAtomic(dst, data)
+}
+
+func writeBytesAtomic(dst string, data []byte) (err error) {
 	dir := filepath.Dir(dst)
 	if err = os.MkdirAll(dir, 0o700); err != nil {
 		return err

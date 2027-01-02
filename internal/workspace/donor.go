@@ -334,7 +334,7 @@ func chooseDonor(
 		for _, f := range fallbacks {
 			if f.manifestOK &&
 				donorManifestMatchesWorktree(projRoot, f.root, wtManifest, f.manifest) &&
-				len(store.donorBaseline(string(f.overlay), head)) != 0 {
+				store.donorBaselineFile(string(f.overlay), head) != nil {
 				return f.root, f.manifest, nil
 			}
 		}

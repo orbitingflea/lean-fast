@@ -2,7 +2,6 @@ package workspace
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -385,7 +384,7 @@ func TestWorkspaceReverseDepsTrickyGraphsEquivalence(t *testing.T) {
 		pre := map[string]ModuleBaseline{
 			"T": {OleanExportHash: "pub-old", PrivateExportHash: "priv-old", AxiomDigest: "ax-old"},
 		}
-		gotFiles, gotMods, err := NextRippleTargets(plan, pre, wave, &rd, map[string]bool{}, nil)
+		gotFiles, gotMods, err := NextRippleTargets(plan, BaselineSnapshotFromMap(pre), wave, &rd, map[string]bool{}, nil)
 		if err != nil {
 			t.Fatalf("NextRippleTargets error: %v", err)
 		}
@@ -424,7 +423,7 @@ func TestWorkspaceReverseDepsTrickyGraphsEquivalence(t *testing.T) {
 			"A": {Module: "A", IsModule: true, OleanExportHash: "pub1", PrivateExportHash: "priv1", AxiomDigest: "ax1"},
 		}
 		var revPtr *WorkspaceReverseDeps
-		files, mods, err := NextRippleTargets(plan, pre, wave, &revPtr, nil, nil)
+		files, mods, err := NextRippleTargets(plan, BaselineSnapshotFromMap(pre), wave, &revPtr, nil, nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -474,7 +473,7 @@ func TestWorkspaceReverseDepsTrickyGraphsEquivalence(t *testing.T) {
 			"Base": {Module: "Base", IsModule: true, OleanExportHash: "pub1", PrivateExportHash: "priv1", AxiomDigest: "ax1"},
 		}
 		promoted := map[string]bool{}
-		gotFiles1, gotMods1, err := NextRippleTargets(plan, pre, wave1, &rd, promoted, nil)
+		gotFiles1, gotMods1, err := NextRippleTargets(plan, BaselineSnapshotFromMap(pre), wave1, &rd, promoted, nil)
 		if err != nil {
 			t.Fatalf("wave1 error: %v", err)
 		}
@@ -494,7 +493,7 @@ func TestWorkspaceReverseDepsTrickyGraphsEquivalence(t *testing.T) {
 		wave2 := map[string]ResolvedModuleArtifact{
 			"PrivMid": {Module: "PrivMid", IsModule: true, OleanExportHash: "pubM-new", PrivateExportHash: "privM-new", AxiomDigest: "axM"},
 		}
-		gotFiles2, gotMods2, err := NextRippleTargets(plan2, pre, wave2, &rd, promoted, nil)
+		gotFiles2, gotMods2, err := NextRippleTargets(plan2, BaselineSnapshotFromMap(pre), wave2, &rd, promoted, nil)
 		if err != nil {
 			t.Fatalf("wave2 error: %v", err)
 		}
@@ -694,7 +693,7 @@ func TestNextRippleTargetsRandomizedEquivalence(t *testing.T) {
 		}
 
 		plan := &CheckPlan{Levels: levels}
-		gotFiles, gotMods, err := NextRippleTargets(plan, preBaseline, waveResolved, &rd, alreadyPromoted, nil)
+		gotFiles, gotMods, err := NextRippleTargets(plan, BaselineSnapshotFromMap(preBaseline), waveResolved, &rd, alreadyPromoted, nil)
 		if err != nil {
 			t.Fatalf("trial %d: NextRippleTargets error: %v", trial, err)
 		}
@@ -756,8 +755,10 @@ func TestBaselineStoreCacheNoopAndInvalidation(t *testing.T) {
 	}
 	// Prime cache with the adjusted timestamp.
 	pre := store.Load(layout)
-	if pre["Demo.B"].UpstreamExportHashes["Demo.A"] != "priv-a1" || pre["Demo.B"].UpstreamAxiomDigests["Demo.A"] != "ax-a1" {
-		t.Fatalf("unexpected loaded baseline: %+v", pre["Demo.B"])
+	gotExpB, gotPrivB, okExpB := pre.ObservedExportHash("Demo.B", "Demo.A")
+	gotAxB, okAxB := pre.ObservedAxiomDigest("Demo.B", "Demo.A")
+	if !okExpB || gotExpB != "priv-a1" || !gotPrivB || !okAxB || gotAxB != "ax-a1" {
+		t.Fatalf("unexpected loaded baseline: exp=%q priv=%v ok=%v ax=%q ok=%v", gotExpB, gotPrivB, okExpB, gotAxB, okAxB)
 	}
 	stBefore, err := os.Stat(hashesPath)
 	if err != nil {
@@ -788,7 +789,9 @@ func TestBaselineStoreCacheNoopAndInvalidation(t *testing.T) {
 	}
 
 	// Single-field mutations must each trigger a rewrite without mutating earlier Load snapshot `pre`.
-	origB := pre["Demo.B"]
+	origB, _ := pre.Get("Demo.B")
+	origBExp, origBPriv, origBExpOK := pre.ObservedExportHash("Demo.B", "Demo.A")
+	origBAx, origBAxOK := pre.ObservedAxiomDigest("Demo.B", "Demo.A")
 	mutations := []struct {
 		name string
 		run  func()
@@ -840,8 +843,11 @@ func TestBaselineStoreCacheNoopAndInvalidation(t *testing.T) {
 			}
 		})
 	}
-	if !reflect.DeepEqual(pre["Demo.B"], origB) {
-		t.Fatalf("prior Load snapshot was mutated by later Update: got %+v, want %+v", pre["Demo.B"], origB)
+	curB, _ := pre.Get("Demo.B")
+	curBExp, curBPriv, curBExpOK := pre.ObservedExportHash("Demo.B", "Demo.A")
+	curBAx, curBAxOK := pre.ObservedAxiomDigest("Demo.B", "Demo.A")
+	if !reflect.DeepEqual(curB, origB) || curBExp != origBExp || curBPriv != origBPriv || curBExpOK != origBExpOK || curBAx != origBAx || curBAxOK != origBAxOK {
+		t.Fatalf("prior Load snapshot was mutated by later Update: got %+v exp=%q/%v/%v ax=%q/%v", curB, curBExp, curBPriv, curBExpOK, curBAx, curBAxOK)
 	}
 
 	// Restore baseline, then test external concurrent modification invalidates in-memory cache.
@@ -855,14 +861,18 @@ func TestBaselineStoreCacheNoopAndInvalidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	loadedExt := store.Load(layout)
-	if loadedExt["Demo.A"].OleanExportHash != "external-a" || loadedExt["Demo.Ext"].OleanExportHash != "ext-keep" {
-		t.Fatalf("expected Load to observe external rewrite, got %+v", loadedExt)
+	extA, _ := loadedExt.Get("Demo.A")
+	extKeep, _ := loadedExt.Get("Demo.Ext")
+	if extA.OleanExportHash != "external-a" || extKeep.OleanExportHash != "ext-keep" {
+		t.Fatalf("expected Load to observe external rewrite, got A=%+v Ext=%+v", extA, extKeep)
 	}
 	// Update for Demo.A must preserve Demo.Ext and overwrite Demo.A back to resolved value.
 	store.Update(layout, plan, map[string]bool{"Demo.A": true}, resolved)
 	afterMerge := store.Load(layout)
-	if afterMerge["Demo.A"].OleanExportHash != "pub-a1" || afterMerge["Demo.Ext"].OleanExportHash != "ext-keep" {
-		t.Fatalf("expected Update to merge with external file, got %+v", afterMerge)
+	mergedA, _ := afterMerge.Get("Demo.A")
+	mergedExt, _ := afterMerge.Get("Demo.Ext")
+	if mergedA.OleanExportHash != "pub-a1" || mergedExt.OleanExportHash != "ext-keep" {
+		t.Fatalf("expected Update to merge with external file, got A=%+v Ext=%+v", mergedA, mergedExt)
 	}
 
 	// Corrupt and JSON-null files must invalidate cache and be rewritten cleanly.
@@ -874,17 +884,17 @@ func TestBaselineStoreCacheNoopAndInvalidation(t *testing.T) {
 		if err := os.Chtimes(hashesPath, past, past); err != nil {
 			t.Fatal(err)
 		}
-		if got := store.Load(layout); len(got) != 0 {
-			t.Fatalf("expected empty Load on %q file, got %+v", bad, got)
+		if got := store.Load(layout); got.Len() != 0 {
+			t.Fatalf("expected empty Load on %q file, got len=%d", bad, got.Len())
 		}
 		store.Update(layout, plan, okAll, resolved)
 		raw, err := os.ReadFile(hashesPath)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var parsed map[string]ModuleBaseline
-		if err := json.Unmarshal(raw, &parsed); err != nil || parsed["Demo.A"].OleanExportHash != "pub-a1" {
-			t.Fatalf("expected Update to repair %q file, got raw=%q err=%v", bad, string(raw), err)
+		parsed, ok := decodeBaselineFile(raw)
+		if !ok || parsed.Version != baselineSchemaVersion || parsed.Modules["Demo.A"].OleanExportHash != "pub-a1" {
+			t.Fatalf("expected Update to repair %q file as v2, got raw=%q ok=%v", bad, string(raw), ok)
 		}
 	}
 
@@ -892,8 +902,8 @@ func TestBaselineStoreCacheNoopAndInvalidation(t *testing.T) {
 	if err := os.Remove(hashesPath); err != nil {
 		t.Fatal(err)
 	}
-	if got := store.Load(layout); len(got) != 0 {
-		t.Fatalf("expected empty Load after deleting last_hashes.json, got %+v", got)
+	if got := store.Load(layout); got.Len() != 0 {
+		t.Fatalf("expected empty Load after deleting last_hashes.json, got len=%d", got.Len())
 	}
 	store.Update(layout, plan, okAll, resolved)
 	if _, err := os.Stat(hashesPath); err != nil {
@@ -917,15 +927,19 @@ func TestBaselineStoreCacheNoopAndInvalidation(t *testing.T) {
 	}
 	// Pre-git local entries (GitHead == "") are not trusted once ProjectRoot is a git repository.
 	preGitMerged := store.Load(layout)
-	if preGitMerged["Demo.A"].OleanExportHash != "donor-a" || preGitMerged["Demo.Donor"].OleanExportHash != "donor-only" {
-		t.Fatalf("expected pre-git local entry to be ignored in favor of donor, got %+v", preGitMerged)
+	pgA, _ := preGitMerged.Get("Demo.A")
+	pgDonor, _ := preGitMerged.Get("Demo.Donor")
+	if pgA.OleanExportHash != "donor-a" || pgDonor.OleanExportHash != "donor-only" {
+		t.Fatalf("expected pre-git local entry to be ignored in favor of donor, got A=%+v Donor=%+v", pgA, pgDonor)
 	}
 	// Recording local Demo.A at the repo's current HEAD overrides donor Demo.A while keeping donor entries.
 	localOnlyLayout := &ProjectLayout{ProjectRoot: repoDir, OverlayRoot: layout.OverlayRoot}
 	store.Update(localOnlyLayout, plan, map[string]bool{"Demo.A": true}, resolved)
 	merged := store.Load(layout)
-	if merged["Demo.A"].OleanExportHash != "pub-a1" || merged["Demo.Donor"].OleanExportHash != "donor-only" {
-		t.Fatalf("unexpected donor+worktree merge: %+v", merged)
+	mA, _ := merged.Get("Demo.A")
+	mDonor, _ := merged.Get("Demo.Donor")
+	if mA.OleanExportHash != "pub-a1" || mDonor.OleanExportHash != "donor-only" {
+		t.Fatalf("unexpected donor+worktree merge: A=%+v Donor=%+v", mA, mDonor)
 	}
 	if err := fsutil.WriteJSONAtomic(donorHashesPath, map[string]ModuleBaseline{
 		"Demo.A":         {OleanExportHash: "donor-a", CleanGitHead: head},
@@ -935,8 +949,8 @@ func TestBaselineStoreCacheNoopAndInvalidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	mixed := store.Load(layout)
-	if _, ok := mixed["Demo.Donor"]; ok {
-		t.Fatalf("unexpectedly inherited partial donor baseline with stale head: %+v", mixed)
+	if mixed.Has("Demo.Donor") {
+		t.Fatalf("unexpectedly inherited partial donor baseline with stale head")
 	}
 	if err := fsutil.WriteJSONAtomic(donorHashesPath, map[string]ModuleBaseline{
 		"Demo.A":     {OleanExportHash: "donor-a", CleanGitHead: head},
@@ -946,8 +960,8 @@ func TestBaselineStoreCacheNoopAndInvalidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	dirty := store.Load(layout)
-	if _, ok := dirty["Demo.Donor"]; ok {
-		t.Fatalf("unexpectedly inherited partial donor baseline with dirty entry: %+v", dirty)
+	if dirty.Has("Demo.Donor") {
+		t.Fatalf("unexpectedly inherited partial donor baseline with dirty entry")
 	}
 }
 
@@ -974,6 +988,7 @@ func TestNextRippleTargetsLazyBuilder(t *testing.T) {
 		"Base": {OleanExportHash: "pub1", PrivateExportHash: "priv1", AxiomDigest: "ax1"},
 		"User": {OleanExportHash: "pubU", UpstreamExportHashes: map[string]string{"Base": "pub1"}},
 	}
+	preSnap := BaselineSnapshotFromMap(pre)
 
 	t.Run("skips_builder_and_ignores_builder_error_when_unchanged", func(t *testing.T) {
 		wave := map[string]ResolvedModuleArtifact{
@@ -981,7 +996,7 @@ func TestNextRippleTargetsLazyBuilder(t *testing.T) {
 		}
 		calls := 0
 		var revPtr *WorkspaceReverseDeps
-		files, mods, err := NextRippleTargets(plan, pre, wave, &revPtr, nil, func(*ProjectLayout) (*WorkspaceReverseDeps, error) {
+		files, mods, err := NextRippleTargets(plan, preSnap, wave, &revPtr, nil, func(*ProjectLayout) (*WorkspaceReverseDeps, error) {
 			calls++
 			return nil, errors.New("should not be called")
 		})
@@ -1006,7 +1021,7 @@ func TestNextRippleTargetsLazyBuilder(t *testing.T) {
 			}
 			return built, nil
 		}
-		gotFiles, gotMods, err := NextRippleTargets(plan, pre, wave, &revPtr, map[string]bool{}, builder)
+		gotFiles, gotMods, err := NextRippleTargets(plan, preSnap, wave, &revPtr, map[string]bool{}, builder)
 		if err != nil {
 			t.Fatalf("wave1 error: %v", err)
 		}
@@ -1017,7 +1032,7 @@ func TestNextRippleTargetsLazyBuilder(t *testing.T) {
 		if calls != 1 || revPtr != built {
 			t.Fatalf("expected 1 builder call caching built graph, got calls=%d revPtr=%v", calls, revPtr)
 		}
-		if _, _, err := NextRippleTargets(plan, pre, wave, &revPtr, map[string]bool{"User": true}, builder); err != nil {
+		if _, _, err := NextRippleTargets(plan, preSnap, wave, &revPtr, map[string]bool{"User": true}, builder); err != nil {
 			t.Fatalf("wave2 error: %v", err)
 		}
 		if calls != 1 {
@@ -1031,7 +1046,7 @@ func TestNextRippleTargetsLazyBuilder(t *testing.T) {
 			"Base": {Module: "Base", IsModule: true, OleanExportHash: "pub2", PrivateExportHash: "priv2", AxiomDigest: "ax1"},
 		}
 		var revPtr *WorkspaceReverseDeps
-		_, _, err := NextRippleTargets(plan, pre, wave, &revPtr, nil, func(*ProjectLayout) (*WorkspaceReverseDeps, error) {
+		_, _, err := NextRippleTargets(plan, preSnap, wave, &revPtr, nil, func(*ProjectLayout) (*WorkspaceReverseDeps, error) {
 			return nil, sentinel
 		})
 		if !errors.Is(err, sentinel) {
@@ -1105,12 +1120,13 @@ func TestBaselineStoreConcurrentUpdate(t *testing.T) {
 	wg.Wait()
 
 	loaded := NewBaselineStore().Load(layout)
-	if len(loaded) != initialCount {
-		t.Fatalf("saved %d baseline records out of %d", len(loaded), initialCount)
+	if loaded.Len() != initialCount {
+		t.Fatalf("saved %d baseline records out of %d", loaded.Len(), initialCount)
 	}
 	for i := range initialCount {
 		name := fmt.Sprintf("Mod.%02d", i)
-		if got, want := loaded[name].OleanExportHash, "v1-"+name; got != want {
+		mb, _ := loaded.Get(name)
+		if got, want := mb.OleanExportHash, "v1-"+name; got != want {
 			t.Fatalf("%s hash = %q, want %q", name, got, want)
 		}
 	}
@@ -1135,18 +1151,20 @@ func TestBaselineStoreConcurrentUpdate(t *testing.T) {
 	wg.Wait()
 
 	loaded2 := NewBaselineStore().Load(layout)
-	if len(loaded2) != 30 {
-		t.Fatalf("saved %d baseline records out of 30", len(loaded2))
+	if loaded2.Len() != 30 {
+		t.Fatalf("saved %d baseline records out of 30", loaded2.Len())
 	}
 	for i := range 15 {
 		name := fmt.Sprintf("Mod.%02d", i)
-		if got, want := loaded2[name].OleanExportHash, "v1-"+name; got != want {
+		mb, _ := loaded2.Get(name)
+		if got, want := mb.OleanExportHash, "v1-"+name; got != want {
 			t.Fatalf("%s hash = %q, want %q", name, got, want)
 		}
 	}
 	for i := 15; i < 30; i++ {
 		name := fmt.Sprintf("Mod.%02d", i)
-		if got, want := loaded2[name].OleanExportHash, "v2-"+name; got != want {
+		mb, _ := loaded2.Get(name)
+		if got, want := mb.OleanExportHash, "v2-"+name; got != want {
 			t.Fatalf("%s hash = %q, want %q", name, got, want)
 		}
 	}
@@ -1201,8 +1219,10 @@ func TestBaselineStoreUpdateLockContentionAndTimeout(t *testing.T) {
 		}
 
 		loaded := NewBaselineStore().Load(layout)
-		if loaded["Demo.A"].OleanExportHash != "pub-a" || loaded["Demo.B"].OleanExportHash != "pub-b" {
-			t.Fatalf("expected merged baseline with Demo.A and Demo.B, got %+v", loaded)
+		lA, _ := loaded.Get("Demo.A")
+		lB, _ := loaded.Get("Demo.B")
+		if lA.OleanExportHash != "pub-a" || lB.OleanExportHash != "pub-b" {
+			t.Fatalf("expected merged baseline with Demo.A and Demo.B, got A=%+v B=%+v", lA, lB)
 		}
 	})
 
@@ -1238,8 +1258,9 @@ func TestBaselineStoreUpdateLockContentionAndTimeout(t *testing.T) {
 		)
 
 		loaded := NewBaselineStore().Load(layout)
-		if len(loaded) != 1 || loaded["Demo.A"].OleanExportHash != "pub-a" {
-			t.Fatalf("timed-out Update must leave existing baseline intact, got %+v", loaded)
+		lA, _ := loaded.Get("Demo.A")
+		if loaded.Len() != 1 || lA.OleanExportHash != "pub-a" {
+			t.Fatalf("timed-out Update must leave existing baseline intact, got len=%d A=%+v", loaded.Len(), lA)
 		}
 	})
 }
@@ -1266,8 +1287,9 @@ func TestBaselineCleanCommitMatchesPlannedSources(t *testing.T) {
 		})
 		got := store.Load(layout)
 		for _, m := range []string{"A", "B"} {
-			if got[m].OleanExportHash == "" || got[m].CleanGitHead != want {
-				t.Errorf("%s clean commit = %q, want %q (local hash %q)", m, got[m].CleanGitHead, want, got[m].OleanExportHash)
+			mb, _ := got.Get(m)
+			if mb.OleanExportHash == "" || mb.CleanGitHead != want {
+				t.Errorf("%s clean commit = %q, want %q (local hash %q)", m, mb.CleanGitHead, want, mb.OleanExportHash)
 			}
 		}
 	}
@@ -1337,7 +1359,8 @@ func TestBaselineCleanCommitMatchesTrackedAssets(t *testing.T) {
 		store.Update(layout, plan, map[string]bool{mod: true}, map[string]ResolvedModuleArtifact{
 			mod: {OleanExportHash: "h"},
 		})
-		return store.Load(layout)[mod].CleanGitHead
+		mb, _ := store.Load(layout).Get(mod)
+		return mb.CleanGitHead
 	}
 
 	t.Run("clean_tracked_assets", func(t *testing.T) {
@@ -1417,8 +1440,8 @@ func TestBaselineStorePrintsProofsUsesResolvedSourceHash(t *testing.T) {
 	store := NewBaselineStore()
 	store.Update(layout, plan, okAll, resolved)
 	loaded := store.Load(layout)
-	if got := loaded["Demo.B"].UpstreamSourceHashes["Demo.A"]; got != "src-a1" {
-		t.Fatalf("UpstreamSourceHashes[Demo.A] = %q, want src-a1", got)
+	if got, ok := loaded.ObservedSourceHash("Demo.B", "Demo.A"); !ok || got != "src-a1" {
+		t.Fatalf("ObservedSourceHash(Demo.B, Demo.A) = %q (ok=%v), want src-a1", got, ok)
 	}
 
 	// No-op Update with identical resolved SourceHash must skip rewriting last_hashes.json.
@@ -1432,7 +1455,7 @@ func TestBaselineStorePrintsProofsUsesResolvedSourceHash(t *testing.T) {
 		t.Fatalf("no-op Update rewrote last_hashes.json (err=%v)", err)
 	}
 
-	// Changing resolved SourceHash must trigger a rewrite and update UpstreamSourceHashes.
+	// Changing resolved SourceHash must trigger a rewrite and update ObservedSourceHash.
 	resolved2 := mapsCloneResolved(resolved)
 	a := resolved2["Demo.A"]
 	a.SourceHash = "src-a2"
@@ -1441,8 +1464,8 @@ func TestBaselineStorePrintsProofsUsesResolvedSourceHash(t *testing.T) {
 	if st, err := os.Stat(hashesPath); err != nil || st.ModTime().Equal(past) {
 		t.Fatalf("SourceHash change did not rewrite last_hashes.json (err=%v)", err)
 	}
-	if got := store.Load(layout)["Demo.B"].UpstreamSourceHashes["Demo.A"]; got != "src-a2" {
-		t.Fatalf("updated UpstreamSourceHashes[Demo.A] = %q, want src-a2", got)
+	if got, ok := store.Load(layout).ObservedSourceHash("Demo.B", "Demo.A"); !ok || got != "src-a2" {
+		t.Fatalf("updated ObservedSourceHash(Demo.B, Demo.A) = %q (ok=%v), want src-a2", got, ok)
 	}
 }
 
@@ -1488,15 +1511,19 @@ func TestBaselineStoreCommitScopingAndDonorMaterialization(t *testing.T) {
 	store.Update(wtLayout, aPlan, map[string]bool{"A": true}, map[string]ResolvedModuleArtifact{
 		"A": {OleanExportHash: "a-c0-dirty"},
 	})
-	if got := store.Load(wtLayout); got["A"].OleanExportHash != "a-c0-dirty" || got["A"].GitHead != c0 || got["A"].CleanGitHead != "" {
-		t.Fatalf("expected dirty c0 local baseline on c0, got %+v", got)
+	gotC0 := store.Load(wtLayout)
+	gotA0, _ := gotC0.Get("A")
+	if gotA0.OleanExportHash != "a-c0-dirty" || gotA0.GitHead != c0 || gotA0.CleanGitHead != "" {
+		t.Fatalf("expected dirty c0 local baseline on c0, got %+v", gotA0)
 	}
 
 	// Switching wt to c1 discards local c0 records and inherits donor's clean c1 snapshot.
 	runGit(t, wt, "checkout", "--force", c1)
 	loadedC1 := store.Load(wtLayout)
-	if loadedC1["A"].OleanExportHash != "a-c1" || loadedC1["B"].UpstreamExportHashes["A"] != "a-c1" {
-		t.Fatalf("expected c0 local entry discarded and c1 donor inherited, got %+v", loadedC1)
+	c1A, _ := loadedC1.Get("A")
+	c1BExp, _, c1BExpOK := loadedC1.ObservedExportHash("B", "A")
+	if c1A.OleanExportHash != "a-c1" || !c1BExpOK || c1BExp != "a-c1" {
+		t.Fatalf("expected c0 local entry discarded and c1 donor inherited, got A=%+v B->A=%q/%v", c1A, c1BExp, c1BExpOK)
 	}
 
 	// Updating wt at c1 (dirty) materializes donor's B into wt/last_hashes.json with GitHead=c1, CleanGitHead="".
@@ -1511,19 +1538,23 @@ func TestBaselineStoreCommitScopingAndDonorMaterialization(t *testing.T) {
 		"A": {OleanExportHash: "a-donor-dirty"},
 	})
 	afterDonorDirty := store.Load(wtLayout)
-	if afterDonorDirty["A"].OleanExportHash != "a-c1" ||
-		afterDonorDirty["B"].UpstreamExportHashes["A"] != "a-c1" ||
-		afterDonorDirty["B"].UpstreamSourceHashes["A"] != "src-a-c1" ||
-		afterDonorDirty["B"].GitHead != c1 ||
-		afterDonorDirty["B"].CleanGitHead != "" {
-		t.Fatalf("expected materialized B to survive donor ineligibility with GitHead=%s CleanGitHead=\"\", got %+v", c1, afterDonorDirty)
+	adA, _ := afterDonorDirty.Get("A")
+	adB, _ := afterDonorDirty.Get("B")
+	adBExp, _, adBExpOK := afterDonorDirty.ObservedExportHash("B", "A")
+	adBSrc, adBSrcOK := afterDonorDirty.ObservedSourceHash("B", "A")
+	if adA.OleanExportHash != "a-c1" ||
+		!adBExpOK || adBExp != "a-c1" ||
+		!adBSrcOK || adBSrc != "src-a-c1" ||
+		adB.GitHead != c1 ||
+		adB.CleanGitHead != "" {
+		t.Fatalf("expected materialized B to survive donor ineligibility with GitHead=%s CleanGitHead=\"\", got A=%+v B=%+v exp=%q/%v src=%q/%v", c1, adA, adB, adBExp, adBExpOK, adBSrc, adBSrcOK)
 	}
 
 	// Moving wt to a new commit c2 discards all c1 local records (including materialized B).
 	runGit(t, wt, "add", ".")
 	runGit(t, wt, "commit", "-m", "c2")
-	if got := store.Load(wtLayout); len(got) != 0 {
-		t.Fatalf("expected empty baseline after moving to new commit c2, got %+v", got)
+	if got := store.Load(wtLayout); got.Len() != 0 {
+		t.Fatalf("expected empty baseline after moving to new commit c2, got len=%d", got.Len())
 	}
 
 	// Canceled context fails closed in Load and skips writes in Update.
@@ -1537,8 +1568,8 @@ func TestBaselineStoreCommitScopingAndDonorMaterialization(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(string(wt2Layout.OverlayRoot), "last_hashes.json")); !os.IsNotExist(err) {
 		t.Fatalf("expected canceled Update not to write last_hashes.json, got err=%v", err)
 	}
-	if got := canceledStore.Load(wtLayout); len(got) != 0 {
-		t.Fatalf("expected canceled Load to return empty baseline, got %+v", got)
+	if got := canceledStore.Load(wtLayout); got.Len() != 0 {
+		t.Fatalf("expected canceled Load to return empty baseline, got len=%d", got.Len())
 	}
 }
 
@@ -1573,14 +1604,14 @@ func TestBaselineStorePrunesStaleCommitAndKeepsLoadedDonorSnapshot(t *testing.T)
 		"A": {OleanExportHash: "a-c0", SourceHash: "src-a-c0"},
 		"B": {OleanExportHash: "b-c1", SourceHash: "src-b-c1"},
 	})
-	rawAtC1, ok := store.readPath(filepath.Join(string(repoLayout.OverlayRoot), "last_hashes.json"))
-	if !ok || len(rawAtC1) != 1 || rawAtC1["B"].GitHead != c1 {
-		t.Fatalf("expected Update at c1 to prune c0 entry A, got %+v", rawAtC1)
+	rawAtC1, ok := store.readFile(filepath.Join(string(repoLayout.OverlayRoot), "last_hashes.json"))
+	if !ok || rawAtC1.verifiedCount() != 1 || rawAtC1.Modules["B"].GitHead != c1 || !rawAtC1.Modules["A"].DepOnly {
+		t.Fatalf("expected Update at c1 to prune verified c0 entry A, got %+v", rawAtC1)
 	}
 
 	runGit(t, repo, "checkout", "--force", c0)
-	if got := store.Load(repoLayout); len(got) != 0 {
-		t.Fatalf("expected empty baseline after switching back to c0 (no torn A without B), got %+v", got)
+	if got := store.Load(repoLayout); got.Len() != 0 {
+		t.Fatalf("expected empty baseline after switching back to c0 (no torn A without B), got len=%d", got.Len())
 	}
 
 	runGit(t, repo, "checkout", "--force", c1)
@@ -1597,8 +1628,11 @@ func TestBaselineStorePrunesStaleCommitAndKeepsLoadedDonorSnapshot(t *testing.T)
 		DonorOverlayLib: OverlayLibDir(filepath.Join(string(repoLayout.OverlayRoot), "lib", "lean")),
 	}
 	wtStore := NewBaselineStore()
-	if loaded := wtStore.Load(wtLayout); loaded["A"].OleanExportHash != "a-c1" || loaded["B"].UpstreamSourceHashes["A"] != "src-a-c1" {
-		t.Fatalf("expected clean donor baseline at c1, got %+v", loaded)
+	loadedDonor := wtStore.Load(wtLayout)
+	ldA, _ := loadedDonor.Get("A")
+	ldBSrc, ldBSrcOK := loadedDonor.ObservedSourceHash("B", "A")
+	if ldA.OleanExportHash != "a-c1" || !ldBSrcOK || ldBSrc != "src-a-c1" {
+		t.Fatalf("expected clean donor baseline at c1, got A=%+v B->A src=%q/%v", ldA, ldBSrc, ldBSrcOK)
 	}
 
 	mustWriteFile(t, filepath.Join(repo, "Dirty.lean"), "def dirty := 1\n")
@@ -1611,7 +1645,521 @@ func TestBaselineStorePrunesStaleCommitAndKeepsLoadedDonorSnapshot(t *testing.T)
 		"A": {OleanExportHash: "a-c1", SourceHash: "src-a-c1"},
 	})
 	after := NewBaselineStore().Load(wtLayout)
-	if after["A"].OleanExportHash != "a-c1" || after["B"].UpstreamSourceHashes["A"] != "src-a-c1" || after["B"].GitHead != c1 {
-		t.Fatalf("expected Update to materialize B from loaded donor snapshot after mid-check donor dirtying, got %+v", after)
+	afA, _ := after.Get("A")
+	afB, _ := after.Get("B")
+	afBSrc, afBSrcOK := after.ObservedSourceHash("B", "A")
+	if afA.OleanExportHash != "a-c1" || !afBSrcOK || afBSrc != "src-a-c1" || afB.GitHead != c1 {
+		t.Fatalf("expected Update to materialize B from loaded donor snapshot after mid-check donor dirtying, got A=%+v B=%+v src=%q/%v", afA, afB, afBSrc, afBSrcOK)
 	}
+}
+
+func buildSyntheticLayeredPlan(layers, perLayer int) (*CheckPlan, map[string]bool, map[string]ResolvedModuleArtifact) {
+	total := layers * perLayer
+	nodes := make(map[string]*PlannedModule, total)
+	okMods := make(map[string]bool, total)
+	resolved := make(map[string]ResolvedModuleArtifact, total)
+	for lv := 0; lv < layers; lv++ {
+		for i := 0; i < perLayer; i++ {
+			mod := fmt.Sprintf("Demo.L%02d.M%03d", lv, i)
+			var imps []leanlex.ImportSpec
+			var localDeps []string
+			if lv > 0 {
+				d1 := fmt.Sprintf("Demo.L%02d.M%03d", lv-1, i)
+				imps = append(imps, leanlex.ImportSpec{Module: d1})
+				localDeps = append(localDeps, d1)
+				if perLayer > 1 {
+					d2 := fmt.Sprintf("Demo.L%02d.M%03d", lv-1, (i+1)%perLayer)
+					imps = append(imps, leanlex.ImportSpec{Module: d2})
+					localDeps = append(localDeps, d2)
+				}
+			}
+			nodes[mod] = &PlannedModule{
+				Module:      mod,
+				AbsFile:     "/ws/" + mod + ".lean",
+				HasAnalysis: true,
+				Header:      ParsedHeader{IsModule: false, Imports: imps},
+				LocalDeps:   localDeps,
+				IsTarget:    true,
+			}
+			okMods[mod] = true
+			h := fmt.Sprintf("%064x", lv*perLayer+i+1)
+			resolved[mod] = ResolvedModuleArtifact{
+				Module:            mod,
+				OleanExportHash:   h,
+				PrivateExportHash: h,
+				AxiomDigest:       h,
+				SourceHash:        h,
+			}
+		}
+	}
+	levelNames, err := levelModuleGraph(nodes)
+	if err != nil {
+		panic(err)
+	}
+	plan := &CheckPlan{All: true, Levels: make([][]PlannedModule, len(levelNames))}
+	for lv, names := range levelNames {
+		plan.Levels[lv] = make([]PlannedModule, 0, len(names))
+		for _, mod := range names {
+			plan.Levels[lv] = append(plan.Levels[lv], *nodes[mod])
+		}
+	}
+	return plan, okMods, resolved
+}
+
+func TestBaselineStoreCompactLinearScaling(t *testing.T) {
+	measure := func(layers, perLayer int) int64 {
+		t.Helper()
+		wtDir := t.TempDir()
+		layout := &ProjectLayout{OverlayRoot: OverlayDir(wtDir)}
+		plan, okMods, resolved := buildSyntheticLayeredPlan(layers, perLayer)
+		plan.Layout = layout
+		store := NewBaselineStore()
+		store.Update(layout, plan, okMods, resolved)
+		st, err := os.Stat(filepath.Join(wtDir, "last_hashes.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap := NewBaselineStore().Load(layout)
+		if snap.Len() != layers*perLayer {
+			t.Fatalf("loaded %d modules, want %d", snap.Len(), layers*perLayer)
+		}
+		topMod := fmt.Sprintf("Demo.L%02d.M000", layers-1)
+		baseMod := "Demo.L00.M000"
+		h, isPriv, ok := snap.ObservedExportHash(topMod, baseMod)
+		if !ok || !isPriv || h != resolved[baseMod].OleanExportHash {
+			t.Fatalf("ObservedExportHash(%s, %s) = (%q, %v, %v), want (%q, true, true)", topMod, baseMod, h, isPriv, ok, resolved[baseMod].OleanExportHash)
+		}
+		return st.Size()
+	}
+
+	chain100 := measure(100, 1)
+	chain400 := measure(400, 1)
+	if chain400 > chain100*5 {
+		t.Fatalf("last_hashes.json grew superlinearly: 100=%d bytes, 400=%d bytes (ratio %.2fx)", chain100, chain400, float64(chain400)/float64(chain100))
+	}
+	deep1000 := measure(25, 40)
+	if deep1000 > 1<<20 {
+		t.Fatalf("expected 1000-module Deep25x40 last_hashes.json under 1 MiB, got %d bytes", deep1000)
+	}
+}
+
+func TestBaselineStoreEpochHistoryDepsHistoryAndDepOnlyGC(t *testing.T) {
+	wtDir := t.TempDir()
+	layout := &ProjectLayout{OverlayRoot: OverlayDir(wtDir)}
+	hashesPath := filepath.Join(wtDir, "last_hashes.json")
+
+	makePlan := func(headers map[string]ParsedHeader, targets map[string]bool, inspects, prints map[string]bool) *CheckPlan {
+		nodes := make(map[string]*PlannedModule, len(headers))
+		for mod, hdr := range headers {
+			var local []string
+			for _, imp := range hdr.Imports {
+				local = append(local, imp.Module)
+			}
+			nodes[mod] = &PlannedModule{
+				Module:         mod,
+				AbsFile:        "/ws/" + mod + ".lean",
+				HasAnalysis:    true,
+				Header:         hdr,
+				LocalDeps:      local,
+				IsTarget:       targets[mod],
+				InspectsAxioms: inspects[mod],
+				PrintsProofs:   prints[mod],
+			}
+		}
+		lvls, err := levelModuleGraph(nodes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := &CheckPlan{Layout: layout, Levels: make([][]PlannedModule, len(lvls))}
+		for i, names := range lvls {
+			for _, m := range names {
+				plan.Levels[i] = append(plan.Levels[i], *nodes[m])
+			}
+		}
+		return plan
+	}
+
+	headers := map[string]ParsedHeader{
+		"A": {IsModule: false},
+		"B": {IsModule: false, Imports: []leanlex.ImportSpec{{Module: "A"}}},
+		"C": {IsModule: false, Imports: []leanlex.ImportSpec{{Module: "B"}}},
+	}
+	rd := buildTestRevDepsFromHeaders(headers, nil)
+	store := NewBaselineStore()
+
+	res1 := map[string]ResolvedModuleArtifact{
+		"A": {Module: "A", OleanExportHash: "a1", PrivateExportHash: "a1", AxiomDigest: "ax-a1", SourceHash: "s-a1"},
+		"B": {Module: "B", OleanExportHash: "b1", PrivateExportHash: "b1", AxiomDigest: "ax-b1", SourceHash: "s-b1"},
+		"C": {Module: "C", OleanExportHash: "c1", PrivateExportHash: "c1", AxiomDigest: "ax-c1", SourceHash: "s-c1"},
+	}
+	planAll := makePlan(headers, map[string]bool{"A": true, "B": true, "C": true}, nil, nil)
+	store.Update(layout, planAll, map[string]bool{"A": true, "B": true, "C": true}, res1)
+
+	// Gen 2: update only A to a2 while B and C remain at gen 1.
+	res2 := mapsCloneResolved(res1)
+	res2["A"] = ResolvedModuleArtifact{Module: "A", OleanExportHash: "a2", PrivateExportHash: "a2", AxiomDigest: "ax-a1", SourceHash: "s-a2"}
+	store.Update(layout, planAll, map[string]bool{"A": true}, res2)
+
+	snap2 := NewBaselineStore().Load(layout)
+	if h, isPriv, ok := snap2.ObservedExportHash("C", "A"); !ok || !isPriv || h != "a1" {
+		t.Fatalf("gen2 C->A = (%q, %v, %v), want (a1, true, true)", h, isPriv, ok)
+	}
+	// Checking A at a2 (unchanged vs preBaseline[A]) must detect stale B and C.
+	planA := makePlan(map[string]ParsedHeader{"A": headers["A"]}, map[string]bool{"A": true}, nil, nil)
+	_, mods, err := NextRippleTargets(planA, snap2, map[string]ResolvedModuleArtifact{"A": res2["A"]}, &rd, nil, nil)
+	if err != nil || !reflect.DeepEqual(mods, []string{"B", "C"}) {
+		t.Fatalf("gen2 stale ripple = %v (err=%v), want [B C]", mods, err)
+	}
+
+	// Revert A back to a1: B and C already observed a1, so NextRippleTargets must skip both.
+	_, modsRev, err := NextRippleTargets(planA, snap2, map[string]ResolvedModuleArtifact{"A": res1["A"]}, &rd, nil, nil)
+	if err != nil || len(modsRev) != 0 {
+		t.Fatalf("revert to a1 should skip current B/C, got %v (err=%v)", modsRev, err)
+	}
+
+	// Gen 3: update B against a2 while C remains at gen 1.
+	store.Update(layout, planAll, map[string]bool{"B": true}, res2)
+	snap3 := NewBaselineStore().Load(layout)
+	_, mods3, err := NextRippleTargets(planA, snap3, map[string]ResolvedModuleArtifact{"A": res2["A"]}, &rd, nil, nil)
+	if err != nil || !reflect.DeepEqual(mods3, []string{"C"}) {
+		t.Fatalf("gen3 stale ripple = %v (err=%v), want [C]", mods3, err)
+	}
+
+	// Gen 4: update C against a2; GC must clear obsolete HashHistory on A.
+	store.Update(layout, planAll, map[string]bool{"C": true}, res2)
+	rawFile, ok := store.readFile(hashesPath)
+	if !ok || len(rawFile.Modules["A"].HashHistory) != 0 {
+		t.Fatalf("expected GC to clear obsolete HashHistory after all consumers caught up, got %+v", rawFile.Modules["A"].HashHistory)
+	}
+
+	// DepsHistory: B adds import A after C was checked without it.
+	wtDeps := t.TempDir()
+	depsLayout := &ProjectLayout{OverlayRoot: OverlayDir(wtDeps)}
+	hNoEdge := map[string]ParsedHeader{
+		"A": {IsModule: false},
+		"B": {IsModule: false},
+		"C": {IsModule: false, Imports: []leanlex.ImportSpec{{Module: "B"}}},
+	}
+	store.Update(depsLayout, makePlan(hNoEdge, map[string]bool{"A": true, "B": true, "C": true}, nil, nil), map[string]bool{"A": true, "B": true, "C": true}, res1)
+	store.Update(depsLayout, makePlan(headers, map[string]bool{"B": true}, nil, nil), map[string]bool{"B": true}, res1)
+	snapDeps := NewBaselineStore().Load(depsLayout)
+	if h, _, ok := snapDeps.ObservedExportHash("C", "A"); ok || h != "" {
+		t.Fatalf("C checked before B imported A must not observe A, got (%q, %v)", h, ok)
+	}
+	if h, isPriv, ok := snapDeps.ObservedExportHash("B", "A"); !ok || !isPriv || h != "a1" {
+		t.Fatalf("B after adding import A must observe a1, got (%q, %v, %v)", h, isPriv, ok)
+	}
+
+	// DepOnly cold dependency tracking and GC when C drops B.
+	wtCold := t.TempDir()
+	coldLayout := &ProjectLayout{OverlayRoot: OverlayDir(wtCold)}
+	store.Update(coldLayout, planAll, map[string]bool{"C": true}, res1)
+	snapCold := NewBaselineStore().Load(coldLayout)
+	if snapCold.Has("A") || snapCold.Has("B") || !snapCold.Has("C") || snapCold.Len() != 1 {
+		t.Fatalf("expected only C verified (A/B dep_only), got len=%d hasA=%v hasB=%v hasC=%v", snapCold.Len(), snapCold.Has("A"), snapCold.Has("B"), snapCold.Has("C"))
+	}
+	if h, isPriv, ok := snapCold.ObservedExportHash("C", "A"); !ok || !isPriv || h != "a1" {
+		t.Fatalf("cold C->A = (%q, %v, %v), want (a1, true, true)", h, isPriv, ok)
+	}
+	_, coldRipple, err := NextRippleTargets(planA, snapCold, map[string]ResolvedModuleArtifact{"A": res1["A"]}, &rd, nil, nil)
+	if err != nil || !reflect.DeepEqual(coldRipple, []string{"B"}) {
+		t.Fatalf("cold A check with matching C must promote only B, got %v (err=%v)", coldRipple, err)
+	}
+	cSolo := makePlan(map[string]ParsedHeader{"C": {IsModule: false}}, map[string]bool{"C": true}, nil, nil)
+	store.Update(coldLayout, cSolo, map[string]bool{"C": true}, res1)
+	coldRaw, ok := store.readFile(filepath.Join(wtCold, "last_hashes.json"))
+	if !ok || len(coldRaw.Modules) != 1 || coldRaw.Modules["C"].DepOnly {
+		t.Fatalf("expected unreachable DepOnly A/B GC'd after C dropped imports, got %+v", coldRaw.Modules)
+	}
+}
+
+func TestBaselineStoreRandomizedOracleEquivalence(t *testing.T) {
+	rng := rand.New(rand.NewSource(99))
+
+	oracleUpdate := func(oracle map[string]ModuleBaseline, plan *CheckPlan, okMods map[string]bool, resolved map[string]ResolvedModuleArtifact) {
+		for _, lvl := range plan.Levels {
+			for _, pm := range lvl {
+				if !okMods[pm.Module] {
+					continue
+				}
+				res, ok := resolved[pm.Module]
+				if !ok {
+					continue
+				}
+				upExp := map[string]string{}
+				privDeps := map[string]bool{}
+				for _, d := range pm.LocalDeps {
+					if dr, ok := resolved[d]; ok {
+						if h := EffectiveUpstreamExportHash(&pm, d, dr); h != "" {
+							upExp[d] = h
+						}
+					}
+				}
+				for d, isPriv := range pm.PrivateExportDeps {
+					if isPriv {
+						privDeps[d] = true
+						if dr, ok := resolved[d]; ok {
+							if h := EffectiveUpstreamExportHash(&pm, d, dr); h != "" {
+								upExp[d] = h
+							}
+						}
+					}
+				}
+				var upAx, upSrc map[string]string
+				if pm.InspectsAxioms {
+					upAx = map[string]string{}
+					for _, td := range pm.TransitiveDeps {
+						if r, ok := resolved[td]; ok && r.AxiomDigest != "" {
+							upAx[td] = r.AxiomDigest
+						}
+					}
+				}
+				if pm.PrintsProofs {
+					upSrc = map[string]string{}
+					for _, td := range pm.TransitiveDeps {
+						if r, ok := resolved[td]; ok && r.SourceHash != "" {
+							upSrc[td] = r.SourceHash
+						}
+					}
+				}
+				oracle[pm.Module] = ModuleBaseline{
+					OleanExportHash:      res.OleanExportHash,
+					PrivateExportHash:    res.effectivePrivateExportHash(),
+					AxiomDigest:          res.AxiomDigest,
+					SourceHash:           effectiveSourceHash(&pm, res),
+					PrivateExportDeps:    privDeps,
+					UpstreamExportHashes: upExp,
+					UpstreamAxiomDigests: upAx,
+					UpstreamSourceHashes: upSrc,
+				}
+			}
+		}
+	}
+
+	for trial := 0; trial < 40; trial++ {
+		n := 4 + rng.Intn(8)
+		mods := make([]string, n)
+		for i := range n {
+			mods[i] = fmt.Sprintf("M%02d", i)
+		}
+		wtDir := t.TempDir()
+		layout := &ProjectLayout{OverlayRoot: OverlayDir(wtDir)}
+		store := NewBaselineStore()
+		oracle := map[string]ModuleBaseline{}
+
+		headers := make(map[string]ParsedHeader, n)
+		inspects := make(map[string]bool)
+		prints := make(map[string]bool)
+		resolved := make(map[string]ResolvedModuleArtifact, n)
+
+		rebuildGraph := func() {
+			for i, m := range mods {
+				isMod := rng.Float64() < 0.5
+				var imps []leanlex.ImportSpec
+				for j := 0; j < i; j++ {
+					if rng.Float64() < 0.35 {
+						imps = append(imps, leanlex.ImportSpec{
+							Module:     mods[j],
+							ImportAll:  rng.Float64() < 0.4,
+							IsExported: rng.Float64() < 0.5,
+						})
+					}
+				}
+				headers[m] = ParsedHeader{IsModule: isMod, Imports: imps}
+				inspects[m] = rng.Float64() < 0.2
+				prints[m] = rng.Float64() < 0.2
+			}
+		}
+		rebuildGraph()
+		for _, m := range mods {
+			resolved[m] = ResolvedModuleArtifact{
+				Module:            m,
+				IsModule:          headers[m].IsModule,
+				OleanExportHash:   "pub0-" + m,
+				PrivateExportHash: "priv0-" + m,
+				AxiomDigest:       "ax0-" + m,
+				SourceHash:        "src0-" + m,
+			}
+		}
+
+		for step := 0; step < 15; step++ {
+			if step > 0 && rng.Float64() < 0.25 {
+				// Mutate imports on one random node to exercise DepsHistory.
+				idx := 1 + rng.Intn(n-1)
+				m := mods[idx]
+				var imps []leanlex.ImportSpec
+				for j := 0; j < idx; j++ {
+					if rng.Float64() < 0.35 {
+						imps = append(imps, leanlex.ImportSpec{
+							Module:     mods[j],
+							ImportAll:  rng.Float64() < 0.4,
+							IsExported: rng.Float64() < 0.5,
+						})
+					}
+				}
+				headers[m] = ParsedHeader{IsModule: headers[m].IsModule, Imports: imps}
+			}
+			// Mutate hashes (including reverts to version 0/1/2).
+			for _, m := range mods {
+				if rng.Float64() < 0.3 {
+					r := resolved[m]
+					v := rng.Intn(3)
+					r.OleanExportHash = fmt.Sprintf("pub%d-%s", v, m)
+					if headers[m].IsModule {
+						r.PrivateExportHash = fmt.Sprintf("priv%d-%s", rng.Intn(3), m)
+					} else {
+						r.PrivateExportHash = r.OleanExportHash
+					}
+					r.AxiomDigest = fmt.Sprintf("ax%d-%s", rng.Intn(3), m)
+					r.SourceHash = fmt.Sprintf("src%d-%s", rng.Intn(3), m)
+					resolved[m] = r
+				}
+			}
+
+			nodes := make(map[string]*PlannedModule, n)
+			for _, m := range mods {
+				var local []string
+				for _, imp := range headers[m].Imports {
+					local = append(local, imp.Module)
+				}
+				nodes[m] = &PlannedModule{
+					Module:         m,
+					AbsFile:        "/ws/" + m + ".lean",
+					HasAnalysis:    true,
+					Header:         headers[m],
+					LocalDeps:      local,
+					InspectsAxioms: inspects[m],
+					PrintsProofs:   prints[m],
+					IsTarget:       rng.Float64() < 0.5,
+				}
+			}
+			lvls, err := levelModuleGraph(nodes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan := &CheckPlan{Layout: layout, Levels: make([][]PlannedModule, len(lvls))}
+			for li, names := range lvls {
+				for _, m := range names {
+					plan.Levels[li] = append(plan.Levels[li], *nodes[m])
+				}
+			}
+
+			okMods := make(map[string]bool)
+			waveResolved := make(map[string]ResolvedModuleArtifact)
+			for _, m := range mods {
+				if rng.Float64() < 0.5 {
+					okMods[m] = true
+				}
+				if rng.Float64() < 0.4 {
+					waveResolved[m] = resolved[m]
+				}
+			}
+			if len(okMods) == 0 {
+				okMods[mods[0]] = true
+			}
+
+			// Verify NextRippleTargets against brute-force oracle BEFORE Update.
+			rd := buildTestRevDepsFromHeaders(headers, inspects)
+			rd.PrintsProofs = prints
+			snap := NewBaselineStore().Load(layout)
+			already := map[string]bool{}
+			for _, m := range mods {
+				if rng.Float64() < 0.15 {
+					already[m] = true
+				}
+			}
+			gotFiles, gotMods, err := NextRippleTargets(plan, snap, waveResolved, &rd, already, nil)
+			if err != nil {
+				t.Fatalf("trial %d step %d: NextRippleTargets error: %v", trial, step, err)
+			}
+			wantFiles, wantMods := refNextRippleTargets(plan, oracle, waveResolved, rd, already)
+			if !reflect.DeepEqual(gotFiles, wantFiles) || !reflect.DeepEqual(gotMods, wantMods) {
+				t.Fatalf("trial %d step %d: NextRippleTargets mismatch:\ngot  %v / %v\nwant %v / %v", trial, step, gotMods, gotFiles, wantMods, wantFiles)
+			}
+
+			// Update both compact store and brute-force oracle, then verify every observed upstream hash.
+			store.Update(layout, plan, okMods, resolved)
+			oracleUpdate(oracle, plan, okMods, resolved)
+			after := NewBaselineStore().Load(layout)
+			if after.Len() != len(oracle) {
+				t.Fatalf("trial %d step %d: len=%d want %d", trial, step, after.Len(), len(oracle))
+			}
+			for c, omb := range oracle {
+				for _, d := range mods {
+					if d == c {
+						continue
+					}
+					wantExp := omb.UpstreamExportHashes[d]
+					wantPriv := omb.PrivateExportDeps[d]
+					gotExp, gotPriv, okExp := after.ObservedExportHash(c, d)
+					if (wantExp != "") != okExp || gotExp != wantExp || (wantExp != "" && gotPriv != wantPriv) {
+						t.Fatalf("trial %d step %d: ObservedExportHash(%s,%s)=(%q,%v,%v) want (%q,%v)", trial, step, c, d, gotExp, gotPriv, okExp, wantExp, wantPriv)
+					}
+					wantAx := omb.UpstreamAxiomDigests[d]
+					gotAx, okAx := after.ObservedAxiomDigest(c, d)
+					if (wantAx != "") != okAx || gotAx != wantAx {
+						t.Fatalf("trial %d step %d: ObservedAxiomDigest(%s,%s)=(%q,%v) want %q", trial, step, c, d, gotAx, okAx, wantAx)
+					}
+					wantSrc := omb.UpstreamSourceHashes[d]
+					gotSrc, okSrc := after.ObservedSourceHash(c, d)
+					if (wantSrc != "") != okSrc || gotSrc != wantSrc {
+						t.Fatalf("trial %d step %d: ObservedSourceHash(%s,%s)=(%q,%v) want %q", trial, step, c, d, gotSrc, okSrc, wantSrc)
+					}
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkBaselineStore1000Modules(b *testing.B) {
+	plan, okMods, resolved := buildSyntheticLayeredPlan(25, 40)
+	wtDir := b.TempDir()
+	layout := &ProjectLayout{OverlayRoot: OverlayDir(wtDir)}
+	plan.Layout = layout
+	store := NewBaselineStore()
+	store.Update(layout, plan, okMods, resolved)
+	st, err := os.Stat(filepath.Join(wtDir, "last_hashes.json"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	fileBytes := st.Size()
+
+	b.Run("LoadCold", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			snap := NewBaselineStore().Load(layout)
+			if snap.Len() != 1000 {
+				b.Fatalf("len=%d", snap.Len())
+			}
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(fileBytes), "baseline-bytes")
+	})
+
+	b.Run("UpdateNoopColdStore", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			NewBaselineStore().Update(layout, plan, okMods, resolved)
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(fileBytes), "baseline-bytes")
+	})
+
+	b.Run("UpdateSingleEdit", func(b *testing.B) {
+		editResolved := mapsCloneResolved(resolved)
+		editMod := "Demo.L24.M000"
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			h := fmt.Sprintf("%064x", i+100000)
+			r := editResolved[editMod]
+			r.OleanExportHash, r.PrivateExportHash, r.SourceHash = h, h, h
+			editResolved[editMod] = r
+			NewBaselineStore().Update(layout, plan, map[string]bool{editMod: true}, editResolved)
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(fileBytes), "baseline-bytes")
+	})
 }
