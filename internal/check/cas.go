@@ -276,43 +276,43 @@ type checkedModule struct {
 }
 
 func (c checkedModule) fastModuleMeta(
-	upstreamExp map[string]string,
 	resolved map[string]workspace.ResolvedModuleArtifact,
 ) workspace.FastModuleMeta {
 	pm, resp := c.pm, c.resp
-	var upstreamAxiomDigests map[string]string
+	upstreamExportsDigest, _ := workspace.ComputeUpstreamExportsDigest(pm, resolved)
+	var upstreamAxiomsDigest string
 	if pm.InspectsAxioms {
-		upstreamAxiomDigests = workspace.BuildUpstreamAxiomDigests(pm.TransitiveDeps, resolved)
+		upstreamAxiomsDigest, _ = workspace.ComputeUpstreamAxiomsDigest(pm.TransitiveDeps, resolved)
 	}
 	return workspace.FastModuleMeta{
-		SchemaVersion:        workspace.FastMetaSchemaVersion,
-		Module:               pm.Module,
-		IsModule:             pm.Header.IsModule,
-		HeaderPrelude:        pm.Header.Prelude,
-		DirectImports:        pm.Header.Imports,
-		HeaderRootStatus:     pm.HeaderRootStatus,
-		HeaderRootHash:       pm.HeaderRootHash,
-		WroteIR:              pm.NeedsRuntimeIR || pm.NeedsBackendCompile || len(resp.IRParts) > 0,
-		SourceHash:           pm.SourceHash.Hex(),
-		SemanticOptsHash:     pm.OptsHash.Hex(),
-		UpstreamExportHashes: upstreamExp,
-		OleanExportHash:      resp.OleanExportHash,
-		PrivateExportHash:    resp.PrivateExportHash,
-		ModuleAutomationHash: resp.ModuleAutomationHash,
-		AxiomDigest:          resp.AxiomDigest,
-		UpstreamAxiomDigests: upstreamAxiomDigests,
-		Unstubbed:            !c.hasStubbed,
-		BackendCompiled:      pm.NeedsBackendCompile,
-		HasStubbedTheorems:   c.hasStubbed,
-		TrackedAssets:        pm.TrackedAssets,
-		TrackedEnvVars:       pm.TrackedEnvVars,
-		TrackedInputsDigest:  pm.TrackedInputsDigest,
-		OleanParts:           append([]string(nil), resp.OleanParts...),
-		IRParts:              append([]string(nil), resp.IRParts...),
-		SorryCount:           resp.SorryCount,
-		SorryDecls:           append([]string(nil), resp.SorryDecls...),
-		WarningCount:         c.warnCount,
-		Diagnostics:          dehydrateDiagnostics(c.layout, c.canonProj, pm.AbsFile, c.diags),
+		SchemaVersion:         workspace.FastMetaSchemaVersion,
+		Module:                pm.Module,
+		IsModule:              pm.Header.IsModule,
+		HeaderPrelude:         pm.Header.Prelude,
+		DirectImports:         pm.Header.Imports,
+		HeaderRootStatus:      pm.HeaderRootStatus,
+		HeaderRootHash:        pm.HeaderRootHash,
+		WroteIR:               pm.NeedsRuntimeIR || pm.NeedsBackendCompile || len(resp.IRParts) > 0,
+		SourceHash:            pm.SourceHash.Hex(),
+		SemanticOptsHash:      pm.OptsHash.Hex(),
+		UpstreamExportsDigest: upstreamExportsDigest,
+		OleanExportHash:       resp.OleanExportHash,
+		PrivateExportHash:     resp.PrivateExportHash,
+		ModuleAutomationHash:  resp.ModuleAutomationHash,
+		AxiomDigest:           resp.AxiomDigest,
+		UpstreamAxiomsDigest:  upstreamAxiomsDigest,
+		Unstubbed:             !c.hasStubbed,
+		BackendCompiled:       pm.NeedsBackendCompile,
+		HasStubbedTheorems:    c.hasStubbed,
+		TrackedAssets:         pm.TrackedAssets,
+		TrackedEnvVars:        pm.TrackedEnvVars,
+		TrackedInputsDigest:   pm.TrackedInputsDigest,
+		OleanParts:            append([]string(nil), resp.OleanParts...),
+		IRParts:               append([]string(nil), resp.IRParts...),
+		SorryCount:            resp.SorryCount,
+		SorryDecls:            append([]string(nil), resp.SorryDecls...),
+		WarningCount:          c.warnCount,
+		Diagnostics:           dehydrateDiagnostics(c.layout, c.canonProj, pm.AbsFile, c.diags),
 	}
 }
 

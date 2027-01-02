@@ -15,7 +15,7 @@ import (
 )
 
 // FastMetaSchemaVersion is the current `.fastmeta` JSON schema version.
-const FastMetaSchemaVersion = 10
+const FastMetaSchemaVersion = 11
 
 // ModuleArtifactBase returns `<libDir>/<mod/path>.olean`.
 func ModuleArtifactBase(libDir, mod string) string {
@@ -42,14 +42,14 @@ type FastModuleMeta struct {
 	HeaderRootStatus     HeaderRootStatus             `json:"header_root_status"`
 	HeaderRootHash       string                       `json:"header_root_hash,omitempty"`
 	WroteIR              bool                         `json:"wrote_ir"`
-	SourceHash           string                       `json:"source_hash"`
-	SemanticOptsHash     string                       `json:"opts_hash"`
-	UpstreamExportHashes map[string]string            `json:"upstream_export_hashes,omitempty"`
-	OleanExportHash      string                       `json:"olean_export_hash"`
-	PrivateExportHash    string                       `json:"private_export_hash,omitempty"`
-	ModuleAutomationHash string                       `json:"module_automation_hash"`
-	AxiomDigest          string                       `json:"axiom_digest,omitempty"`
-	UpstreamAxiomDigests map[string]string            `json:"upstream_axiom_digests,omitempty"`
+	SourceHash            string                       `json:"source_hash"`
+	SemanticOptsHash      string                       `json:"opts_hash"`
+	UpstreamExportsDigest string                       `json:"upstream_exports_digest,omitempty"`
+	OleanExportHash       string                       `json:"olean_export_hash"`
+	PrivateExportHash     string                       `json:"private_export_hash,omitempty"`
+	ModuleAutomationHash  string                       `json:"module_automation_hash"`
+	AxiomDigest           string                       `json:"axiom_digest,omitempty"`
+	UpstreamAxiomsDigest  string                       `json:"upstream_axioms_digest,omitempty"`
 	Unstubbed            bool                         `json:"unstubbed,omitempty"`
 	BackendCompiled      bool                         `json:"backend_compiled,omitempty"`
 	TrackedAssets        map[string]TrackedAssetStamp `json:"tracked_assets,omitempty"`
@@ -206,19 +206,94 @@ func directImportsEqual(a, b []ImportSpec) bool {
 	return true
 }
 
-// ComputeModuleCASKeyForModule computes the content-addressed storage key for pm.
-func ComputeModuleCASKeyForModule(
+func computeUpstreamExportsDigestRaw(pm *PlannedModule, sortedDeps []string, resolved map[string]ResolvedModuleArtifact) (digest string, complete bool) {
+	if len(sortedDeps) == 0 {
+		return "", true
+	}
+	h := fsutil.AcquireFramedSHA256()
+	defer h.Release()
+	h.WriteFramedString("LFUPEXP1")
+	h.WriteFramedInt(len(sortedDeps))
+	complete = true
+	for _, td := range sortedDeps {
+		r, ok := resolved[td]
+		uh := EffectiveUpstreamExportHash(pm, td, r)
+		if !ok || uh == "" {
+			complete = false
+		}
+		h.WriteFramedString(td)
+		h.WriteFramedBool(pm != nil && pm.PrivateExportDeps[td])
+		h.WriteFramedString(uh)
+	}
+	return h.SumHex(), complete
+}
+
+func computeUpstreamAxiomsDigestRaw(sortedDeps []string, resolved map[string]ResolvedModuleArtifact) (digest string, complete bool) {
+	if len(sortedDeps) == 0 {
+		return "", true
+	}
+	h := fsutil.AcquireFramedSHA256()
+	defer h.Release()
+	h.WriteFramedString("LFUPAX1")
+	h.WriteFramedInt(len(sortedDeps))
+	complete = true
+	for _, td := range sortedDeps {
+		r, ok := resolved[td]
+		if !ok || r.AxiomDigest == "" {
+			complete = false
+		}
+		h.WriteFramedString(td)
+		h.WriteFramedString(r.AxiomDigest)
+	}
+	return h.SumHex(), complete
+}
+
+// ComputeUpstreamExportsDigest computes the canonical SHA-256 digest of pm's
+// transitive dependency export hashes, returning false if any dependency is missing.
+func ComputeUpstreamExportsDigest(pm PlannedModule, resolved map[string]ResolvedModuleArtifact) (string, bool) {
+	d, ok := computeUpstreamExportsDigestRaw(&pm, sortedStringsIfNeeded(pm.TransitiveDeps), resolved)
+	if !ok {
+		return "", false
+	}
+	return d, true
+}
+
+// ComputeUpstreamAxiomsDigest computes the canonical SHA-256 digest of transDeps'
+// axiom digests, returning false if any dependency is missing or empty.
+func ComputeUpstreamAxiomsDigest(transDeps []string, resolved map[string]ResolvedModuleArtifact) (string, bool) {
+	d, ok := computeUpstreamAxiomsDigestRaw(sortedStringsIfNeeded(transDeps), resolved)
+	if !ok {
+		return "", false
+	}
+	return d, true
+}
+
+type moduleCASKeyBase struct {
+	baseHex       string
+	upExpDigest   string
+	upExpComplete bool
+	upAxDigest    string
+	upAxComplete  bool
+}
+
+func computeModuleCASKeyBase(
 	tcDigest Hash256,
 	pkgName string,
 	pm PlannedModule,
 	resolved map[string]ResolvedModuleArtifact,
-) string {
-	sorted := sortedStringsIfNeeded(pm.TransitiveDeps)
+) moduleCASKeyBase {
+	sortedDeps := sortedStringsIfNeeded(pm.TransitiveDeps)
 	sortedImports := sortCanonicalImports(pm.Header.Imports)
+	upExpDigest, upExpComplete := computeUpstreamExportsDigestRaw(&pm, sortedDeps, resolved)
+	upAxDigest, upAxComplete := "", true
+	if pm.InspectsAxioms {
+		upAxDigest, upAxComplete = computeUpstreamAxiomsDigestRaw(sortedDeps, resolved)
+	}
+
 	h := fsutil.AcquireFramedSHA256()
 	defer h.Release()
 
-	h.WriteFramedString("LFMODCAS11")
+	h.WriteFramedString("LFMODCAS12")
 	h.WriteFramed(tcDigest[:])
 	h.WriteFramedString(pkgName)
 	h.WriteFramedString(pm.Module)
@@ -226,7 +301,6 @@ func ComputeModuleCASKeyForModule(
 	h.WriteFramedBool(pm.Header.Prelude)
 	h.WriteFramedByte(byte(pm.HeaderRootStatus))
 	h.WriteFramedString(pm.HeaderRootHash)
-	h.WriteFramedBool(pm.NeedsRuntimeIR)
 	h.WriteFramed(pm.SourceHash[:])
 	h.WriteFramed(pm.OptsHash[:])
 	h.WriteFramedInt(len(sortedImports))
@@ -236,22 +310,42 @@ func ComputeModuleCASKeyForModule(
 		h.WriteFramedBool(imp.IsExported)
 		h.WriteFramedBool(imp.IsMeta)
 	}
-	for _, td := range sorted {
-		h.WriteFramedString(td)
-		h.WriteFramedBool(pm.PrivateExportDeps[td])
-		h.WriteFramedString(EffectiveUpstreamExportHash(&pm, td, resolved[td]))
-	}
+	h.WriteFramedString(upExpDigest)
 	h.WriteFramedBool(pm.InspectsAxioms)
 	if pm.InspectsAxioms {
-		for _, td := range sorted {
-			h.WriteFramedString(td)
-			h.WriteFramedString(resolved[td].AxiomDigest)
-		}
+		h.WriteFramedString(upAxDigest)
 	}
-	h.WriteFramedBool(pm.NeedsBackendCompile)
-	h.WriteFramedBool(pm.RequireUnstubbed)
 	h.WriteFramedString(pm.TrackedInputsDigest)
+
+	return moduleCASKeyBase{
+		baseHex:       h.SumHex(),
+		upExpDigest:   upExpDigest,
+		upExpComplete: upExpComplete,
+		upAxDigest:    upAxDigest,
+		upAxComplete:  upAxComplete,
+	}
+}
+
+func (b moduleCASKeyBase) keyFor(needsRuntimeIR, needsBackendCompile, requireUnstubbed bool) string {
+	h := fsutil.AcquireFramedSHA256()
+	defer h.Release()
+	h.WriteFramedString("LFMODCAS12_FLAGS")
+	h.WriteFramedString(b.baseHex)
+	h.WriteFramedBool(needsRuntimeIR)
+	h.WriteFramedBool(needsBackendCompile)
+	h.WriteFramedBool(requireUnstubbed)
 	return h.SumHex()
+}
+
+// ComputeModuleCASKeyForModule computes the content-addressed storage key for pm.
+func ComputeModuleCASKeyForModule(
+	tcDigest Hash256,
+	pkgName string,
+	pm PlannedModule,
+	resolved map[string]ResolvedModuleArtifact,
+) string {
+	base := computeModuleCASKeyBase(tcDigest, pkgName, pm, resolved)
+	return base.keyFor(pm.NeedsRuntimeIR, pm.NeedsBackendCompile, pm.RequireUnstubbed)
 }
 
 // ModuleCASOverlayLib returns `<cacheRoot>/modules/<prefix>/<casKey>/lib/lean`.
@@ -275,7 +369,7 @@ var casStrengthOrder = [...]casStrengthFlags{
 	{needsRuntimeIR: true, needsBackendCompile: false, requireUnstubbed: false},
 }
 
-func forEachStrongerCASFlag(pm PlannedModule, fn func(PlannedModule) bool) {
+func forEachStrongerCASFlag(pm PlannedModule, fn func(casStrengthFlags) bool) {
 	for _, cand := range casStrengthOrder {
 		if pm.NeedsRuntimeIR && !cand.needsRuntimeIR {
 			continue
@@ -291,11 +385,7 @@ func forEachStrongerCASFlag(pm PlannedModule, fn func(PlannedModule) bool) {
 			cand.requireUnstubbed == pm.RequireUnstubbed {
 			continue
 		}
-		stronger := pm
-		stronger.NeedsRuntimeIR = cand.needsRuntimeIR
-		stronger.NeedsBackendCompile = cand.needsBackendCompile
-		stronger.RequireUnstubbed = cand.requireUnstubbed
-		if fn(stronger) {
+		if fn(cand) {
 			return
 		}
 	}
@@ -312,9 +402,10 @@ func IsCompatibleStrongerModuleCASKey(
 	if len(casKey) < 2 || pm.IsVolatile {
 		return false
 	}
+	base := computeModuleCASKeyBase(tcDigest, pkgName, pm, resolved)
 	matched := false
-	forEachStrongerCASFlag(pm, func(stronger PlannedModule) bool {
-		if ComputeModuleCASKeyForModule(tcDigest, pkgName, stronger, resolved) == casKey {
+	forEachStrongerCASFlag(pm, func(flags casStrengthFlags) bool {
+		if base.keyFor(flags.needsRuntimeIR, flags.needsBackendCompile, flags.requireUnstubbed) == casKey {
 			matched = true
 			return true
 		}
@@ -336,21 +427,22 @@ func MatchCASArtifact(
 	if cacheRoot == "" || pm.IsVolatile {
 		return ResolvedModuleArtifact{}, "", false
 	}
+	base := computeModuleCASKeyBase(tcDigest, pkgName, pm, resolved)
 	if exactKey == "" {
-		exactKey = ComputeModuleCASKeyForModule(tcDigest, pkgName, pm, resolved)
+		exactKey = base.keyFor(pm.NeedsRuntimeIR, pm.NeedsBackendCompile, pm.RequireUnstubbed)
 	}
 	if len(exactKey) < 2 {
 		return ResolvedModuleArtifact{}, "", false
 	}
-	if art, ok := MatchCASArtifactWithKey(cacheRoot, exactKey, pm, resolved); ok {
+	if art, ok := matchCASArtifactWithKeyAndDigests(cacheRoot, exactKey, pm, base.upExpDigest, base.upExpComplete, base.upAxDigest, base.upAxComplete); ok {
 		return art, exactKey, true
 	}
 	var matchedArt ResolvedModuleArtifact
 	var matchedKey string
 	var found bool
-	forEachStrongerCASFlag(pm, func(stronger PlannedModule) bool {
-		candKey := ComputeModuleCASKeyForModule(tcDigest, pkgName, stronger, resolved)
-		if art, ok := MatchCASArtifactWithKey(cacheRoot, candKey, pm, resolved); ok {
+	forEachStrongerCASFlag(pm, func(flags casStrengthFlags) bool {
+		candKey := base.keyFor(flags.needsRuntimeIR, flags.needsBackendCompile, flags.requireUnstubbed)
+		if art, ok := matchCASArtifactWithKeyAndDigests(cacheRoot, candKey, pm, base.upExpDigest, base.upExpComplete, base.upAxDigest, base.upAxComplete); ok {
 			matchedArt = art
 			matchedKey = candKey
 			found = true
@@ -371,12 +463,33 @@ func MatchCASArtifactWithKey(
 	if cacheRoot == "" || len(casKey) < 2 || pm.IsVolatile {
 		return ResolvedModuleArtifact{}, false
 	}
+	sortedDeps := sortedStringsIfNeeded(pm.TransitiveDeps)
+	upExpDigest, upExpComplete := computeUpstreamExportsDigestRaw(&pm, sortedDeps, resolved)
+	upAxDigest, upAxComplete := "", true
+	if pm.InspectsAxioms {
+		upAxDigest, upAxComplete = computeUpstreamAxiomsDigestRaw(sortedDeps, resolved)
+	}
+	return matchCASArtifactWithKeyAndDigests(cacheRoot, casKey, pm, upExpDigest, upExpComplete, upAxDigest, upAxComplete)
+}
+
+func matchCASArtifactWithKeyAndDigests(
+	cacheRoot string,
+	casKey string,
+	pm PlannedModule,
+	upExpDigest string,
+	upExpComplete bool,
+	upAxDigest string,
+	upAxComplete bool,
+) (ResolvedModuleArtifact, bool) {
+	if cacheRoot == "" || len(casKey) < 2 || pm.IsVolatile {
+		return ResolvedModuleArtifact{}, false
+	}
 	ovLib := ModuleCASOverlayLib(cacheRoot, casKey)
 	meta, err := loadFastModuleMeta(ovLib, pm.Module)
 	if err != nil {
 		return ResolvedModuleArtifact{}, false
 	}
-	if !metaMatchesModule(meta, &pm, resolved) {
+	if !metaMatchesModule(meta, &pm, upExpDigest, upExpComplete, upAxDigest, upAxComplete) {
 		return ResolvedModuleArtifact{}, false
 	}
 	if pm.NeedsRuntimeIR && !meta.WroteIR {
@@ -417,7 +530,14 @@ func MatchCASArtifactWithKey(
 	}, true
 }
 
-func metaMatchesModule(meta *FastModuleMeta, pm *PlannedModule, resolved map[string]ResolvedModuleArtifact) bool {
+func metaMatchesModule(
+	meta *FastModuleMeta,
+	pm *PlannedModule,
+	upExpDigest string,
+	upExpComplete bool,
+	upAxDigest string,
+	upAxComplete bool,
+) bool {
 	if meta.Module != pm.Module || meta.IsModule != pm.Header.IsModule ||
 		meta.HeaderPrelude != pm.Header.Prelude ||
 		meta.HeaderRootStatus != pm.HeaderRootStatus || meta.HeaderRootHash != pm.HeaderRootHash {
@@ -429,24 +549,12 @@ func metaMatchesModule(meta *FastModuleMeta, pm *PlannedModule, resolved map[str
 	if meta.SourceHash != pm.SourceHash.Hex() || meta.SemanticOptsHash != pm.OptsHash.Hex() {
 		return false
 	}
-	if len(meta.UpstreamExportHashes) != len(pm.TransitiveDeps) {
+	if !upExpComplete || meta.UpstreamExportsDigest != upExpDigest {
 		return false
 	}
-	for _, td := range pm.TransitiveDeps {
-		r, ok := resolved[td]
-		if !ok || meta.UpstreamExportHashes[td] != EffectiveUpstreamExportHash(pm, td, r) {
-			return false
-		}
-	}
 	if pm.InspectsAxioms {
-		if len(meta.UpstreamAxiomDigests) != len(pm.TransitiveDeps) {
+		if !upAxComplete || meta.UpstreamAxiomsDigest != upAxDigest {
 			return false
-		}
-		for _, td := range pm.TransitiveDeps {
-			r, ok := resolved[td]
-			if !ok || r.AxiomDigest == "" || meta.UpstreamAxiomDigests[td] != r.AxiomDigest {
-				return false
-			}
 		}
 	}
 	if pm.NeedsBackendCompile && !meta.BackendCompiled {

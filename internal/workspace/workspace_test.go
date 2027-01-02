@@ -750,22 +750,21 @@ root = "Helper"
 		for _, ext := range []string{"", ".server", ".private"} {
 			mustWriteFile(t, clientCASBase+ext, "overlay-olean"+ext)
 		}
+		upExpDigest, _ := ComputeUpstreamExportsDigest(clientPM, clientResolved)
 		err = SaveFastModuleMeta(clientCASLib, FastModuleMeta{
-			Module:           "Synth.Client",
-			IsModule:         true,
-			HeaderPrelude:    clientPM.Header.Prelude,
-			DirectImports:    clientPM.Header.Imports,
-			WroteIR:          false,
-			BackendCompiled:  true,
-			SourceHash:       clientPM.SourceHash.Hex(),
-			SemanticOptsHash: clientPM.OptsHash.Hex(),
-			UpstreamExportHashes: map[string]string{
-				"Synth.Base": baseNode.PreResolved.OleanExportHash,
-			},
-			OleanExportHash:      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-			ModuleAutomationHash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-			AxiomDigest:          "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-			OleanParts:           []string{clientCASBase, clientCASBase + ".server", clientCASBase + ".private"},
+			Module:                "Synth.Client",
+			IsModule:              true,
+			HeaderPrelude:         clientPM.Header.Prelude,
+			DirectImports:         clientPM.Header.Imports,
+			WroteIR:               false,
+			BackendCompiled:       true,
+			SourceHash:            clientPM.SourceHash.Hex(),
+			SemanticOptsHash:      clientPM.OptsHash.Hex(),
+			UpstreamExportsDigest: upExpDigest,
+			OleanExportHash:       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			ModuleAutomationHash:  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			AxiomDigest:           "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+			OleanParts:            []string{clientCASBase, clientCASBase + ".server", clientCASBase + ".private"},
 		})
 		if err != nil {
 			t.Fatalf("SaveFastModuleMeta: %v", err)
@@ -783,15 +782,15 @@ root = "Helper"
 		}
 
 		_ = SaveFastModuleMeta(clientCASLib, FastModuleMeta{
-			Module:               "Synth.Client",
-			IsModule:             true,
-			WroteIR:              false,
-			BackendCompiled:      true,
-			SourceHash:           clientPM.SourceHash.Hex(),
-			SemanticOptsHash:     clientPM.OptsHash.Hex(),
-			UpstreamExportHashes: map[string]string{"Synth.Base": "stale-upstream-hash"},
-			OleanExportHash:      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-			ModuleAutomationHash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			Module:                "Synth.Client",
+			IsModule:              true,
+			WroteIR:               false,
+			BackendCompiled:       true,
+			SourceHash:            clientPM.SourceHash.Hex(),
+			SemanticOptsHash:      clientPM.OptsHash.Hex(),
+			UpstreamExportsDigest: "stale-upstream-digest",
+			OleanExportHash:       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			ModuleAutomationHash:  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 		})
 		invalidatedPlan, err := PlanCheck(ctx, cacheRoot, CheckPlanInput{
 			WorktreeDir: wt,
@@ -801,7 +800,7 @@ root = "Helper"
 			t.Fatal(err)
 		}
 		if invalidatedPlan.Levels[1][0].InitialPlan != PlanElaborate {
-			t.Fatalf("stale UpstreamExportHashes failed to invalidate overlay: %s", invalidatedPlan.Levels[1][0].InitialPlan)
+			t.Fatalf("stale UpstreamExportsDigest failed to invalidate overlay: %s", invalidatedPlan.Levels[1][0].InitialPlan)
 		}
 	})
 

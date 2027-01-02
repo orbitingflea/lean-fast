@@ -336,23 +336,20 @@ func TestExecutePlan_MidDAGDivergenceFailedDepAndAxiomUnstubbed(t *testing.T) {
 			if err := os.WriteFile(oleanPath, []byte("cas-olean"), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			upExp := make(map[string]string, len(transDeps))
-			for _, td := range transDeps {
-				upExp[td] = resolved[td].OleanExportHash
-			}
+			upExpDigest, _ := workspace.ComputeUpstreamExportsDigest(pm, resolved)
 			casExp := fmt.Sprintf("cas-exp-%d", i)
 			meta := workspace.FastModuleMeta{
-				SchemaVersion:        workspace.FastMetaSchemaVersion,
-				Module:               mod,
-				DirectImports:        imports,
-				SourceHash:           srcHash.Hex(),
-				SemanticOptsHash:     optsHash.Hex(),
-				UpstreamExportHashes: upExp,
-				OleanExportHash:      casExp,
-				AxiomDigest:          fmt.Sprintf("ax-%d", i),
-				Unstubbed:            true,
-				BackendCompiled:      true,
-				OleanParts:           []string{oleanPath},
+				SchemaVersion:         workspace.FastMetaSchemaVersion,
+				Module:                mod,
+				DirectImports:         imports,
+				SourceHash:            srcHash.Hex(),
+				SemanticOptsHash:      optsHash.Hex(),
+				UpstreamExportsDigest: upExpDigest,
+				OleanExportHash:       casExp,
+				AxiomDigest:           fmt.Sprintf("ax-%d", i),
+				Unstubbed:             true,
+				BackendCompiled:       true,
+				OleanParts:            []string{oleanPath},
 			}
 			if err := workspace.SaveFastModuleMeta(ovLib, meta); err != nil {
 				t.Fatal(err)
@@ -544,24 +541,22 @@ func TestExecutePlan_MidDAGDivergenceFailedDepAndAxiomUnstubbed(t *testing.T) {
 			if err := os.WriteFile(ol, []byte("cas"), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			upExp := make(map[string]string, len(pm.TransitiveDeps))
-			for _, td := range pm.TransitiveDeps {
-				upExp[td] = res[td].OleanExportHash
-			}
+			upExpDigest, _ := workspace.ComputeUpstreamExportsDigest(*pm, res)
+			upAxDigest, _ := workspace.ComputeUpstreamAxiomsDigest(pm.TransitiveDeps, res)
 			exp := "cas-" + pm.Module
 			meta := workspace.FastModuleMeta{
-				SchemaVersion:        workspace.FastMetaSchemaVersion,
-				Module:               pm.Module,
-				DirectImports:        pm.Header.Imports,
-				SourceHash:           pm.SourceHash.Hex(),
-				SemanticOptsHash:     pm.OptsHash.Hex(),
-				UpstreamExportHashes: upExp,
-				UpstreamAxiomDigests: workspace.BuildUpstreamAxiomDigests(pm.TransitiveDeps, res),
-				OleanExportHash:      exp,
-				AxiomDigest:          "ax-" + pm.Module,
-				Unstubbed:            true,
-				BackendCompiled:      true,
-				OleanParts:           []string{ol},
+				SchemaVersion:         workspace.FastMetaSchemaVersion,
+				Module:                pm.Module,
+				DirectImports:         pm.Header.Imports,
+				SourceHash:            pm.SourceHash.Hex(),
+				SemanticOptsHash:      pm.OptsHash.Hex(),
+				UpstreamExportsDigest: upExpDigest,
+				UpstreamAxiomsDigest:  upAxDigest,
+				OleanExportHash:       exp,
+				AxiomDigest:           "ax-" + pm.Module,
+				Unstubbed:             true,
+				BackendCompiled:       true,
+				OleanParts:            []string{ol},
 			}
 			if err := workspace.SaveFastModuleMeta(ovLib, meta); err != nil {
 				t.Fatal(err)
