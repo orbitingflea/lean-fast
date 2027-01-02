@@ -488,12 +488,14 @@ func (s *BaselineSnapshot) ensureRevGraph() {
 		}
 	}
 	for mod, rec := range s.file.Modules {
-		seenAll := make(map[string]struct{}, len(rec.LocalDeps))
+		seenAll := make(map[string]struct{}, len(rec.LocalDeps)+len(rec.ImportAllDeps))
 		seenPriv := make(map[string]struct{}, len(rec.ImportAllDeps))
 		addEdges(s.revAll, seenAll, mod, rec.LocalDeps)
+		addEdges(s.revAll, seenAll, mod, rec.ImportAllDeps)
 		addEdges(s.revImportAll, seenPriv, mod, rec.ImportAllDeps)
 		for _, sp := range rec.DepsHistory {
 			addEdges(s.revAll, seenAll, mod, sp.LocalDeps)
+			addEdges(s.revAll, seenAll, mod, sp.ImportAllDeps)
 			addEdges(s.revImportAll, seenPriv, mod, sp.ImportAllDeps)
 		}
 	}
@@ -689,36 +691,25 @@ func recordHashesEqual(a, b baselineRecord) bool {
 		a.SourceHash == b.SourceHash
 }
 
-func hashSpanEqual(a, b baselineHashSpan) bool {
-	return a.OleanExportHash == b.OleanExportHash &&
-		a.effectivePrivateExportHash() == b.effectivePrivateExportHash() &&
-		a.AxiomDigest == b.AxiomDigest &&
-		a.SourceHash == b.SourceHash
-}
-
-func hashSpanEqualsRecord(sp baselineHashSpan, rec baselineRecord) bool {
-	return sp.OleanExportHash == rec.OleanExportHash &&
-		sp.effectivePrivateExportHash() == rec.effectivePrivateExportHash() &&
-		sp.AxiomDigest == rec.AxiomDigest &&
-		sp.SourceHash == rec.SourceHash
-}
-
 func recordDepsEqual(a, b baselineRecord) bool {
 	return a.AllDepsPrivate == b.AllDepsPrivate &&
 		slices.Equal(a.LocalDeps, b.LocalDeps) &&
 		slices.Equal(a.ImportAllDeps, b.ImportAllDeps)
 }
 
-func depsSpanEqual(a, b baselineDepsSpan) bool {
-	return a.AllDepsPrivate == b.AllDepsPrivate &&
-		slices.Equal(a.LocalDeps, b.LocalDeps) &&
-		slices.Equal(a.ImportAllDeps, b.ImportAllDeps)
-}
-
-func depsSpanEqualsRecord(sp baselineDepsSpan, rec baselineRecord) bool {
-	return sp.AllDepsPrivate == rec.AllDepsPrivate &&
-		slices.Equal(sp.LocalDeps, rec.LocalDeps) &&
-		slices.Equal(sp.ImportAllDeps, rec.ImportAllDeps)
+func depsHistoryEqual(a, b []baselineDepsSpan) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].UntilGen != b[i].UntilGen ||
+			a[i].AllDepsPrivate != b[i].AllDepsPrivate ||
+			!slices.Equal(a[i].LocalDeps, b[i].LocalDeps) ||
+			!slices.Equal(a[i].ImportAllDeps, b[i].ImportAllDeps) {
+			return false
+		}
+	}
+	return true
 }
 
 func appendHashSpan(hist []baselineHashSpan, sp baselineHashSpan) []baselineHashSpan {
@@ -949,6 +940,264 @@ func hasAnyBit(bits []uint64) bool {
 	return false
 }
 
+const (
+	histMaskPub uint8 = 1 << iota
+	histMaskPriv
+	histMaskAx
+	histMaskSrc
+)
+
+const (
+	depsMaskLocal uint8 = 1 << iota
+	depsMaskImpAll
+)
+
+type maskedHashSpan struct {
+	until uint64
+	mask  uint8
+	pub   string
+	priv  string
+	ax    string
+	src   string
+}
+
+type maskedDepsSpan struct {
+	until         uint64
+	mask          uint8
+	localDeps     []string
+	importAllDeps []string
+}
+
+func mergeMaskedHashSpans(a, b maskedHashSpan) (maskedHashSpan, bool) {
+	overlap := a.mask & b.mask
+	if overlap&histMaskPub != 0 && a.pub != b.pub {
+		return maskedHashSpan{}, false
+	}
+	if overlap&histMaskPriv != 0 && a.priv != b.priv {
+		return maskedHashSpan{}, false
+	}
+	if overlap&histMaskAx != 0 && a.ax != b.ax {
+		return maskedHashSpan{}, false
+	}
+	if overlap&histMaskSrc != 0 && a.src != b.src {
+		return maskedHashSpan{}, false
+	}
+	out := maskedHashSpan{
+		until: b.until,
+		mask:  a.mask | b.mask,
+		pub:   a.pub,
+		priv:  a.priv,
+		ax:    a.ax,
+		src:   a.src,
+	}
+	if a.mask&histMaskPub == 0 {
+		out.pub = b.pub
+	}
+	if a.mask&histMaskPriv == 0 {
+		out.priv = b.priv
+	}
+	if a.mask&histMaskAx == 0 {
+		out.ax = b.ax
+	}
+	if a.mask&histMaskSrc == 0 {
+		out.src = b.src
+	}
+	if out.mask&(histMaskPub|histMaskPriv) == (histMaskPub|histMaskPriv) && out.pub != "" && out.priv == "" {
+		return maskedHashSpan{}, false
+	}
+	return out, true
+}
+
+func maskedHashSpanMatchesRecord(sp maskedHashSpan, rec baselineRecord, curPriv string) bool {
+	if sp.mask&histMaskPub != 0 && sp.pub != rec.OleanExportHash {
+		return false
+	}
+	if sp.mask&histMaskPriv != 0 && sp.priv != curPriv {
+		return false
+	}
+	if sp.mask&histMaskAx != 0 && sp.ax != rec.AxiomDigest {
+		return false
+	}
+	if sp.mask&histMaskSrc != 0 && sp.src != rec.SourceHash {
+		return false
+	}
+	return true
+}
+
+func mergeMaskedDepsSpans(a, b maskedDepsSpan) (maskedDepsSpan, bool) {
+	overlap := a.mask & b.mask
+	if overlap&depsMaskLocal != 0 && !slices.Equal(a.localDeps, b.localDeps) {
+		return maskedDepsSpan{}, false
+	}
+	if overlap&depsMaskImpAll != 0 && !slices.Equal(a.importAllDeps, b.importAllDeps) {
+		return maskedDepsSpan{}, false
+	}
+	out := maskedDepsSpan{
+		until:         b.until,
+		mask:          a.mask | b.mask,
+		localDeps:     a.localDeps,
+		importAllDeps: a.importAllDeps,
+	}
+	if a.mask&depsMaskLocal == 0 {
+		out.localDeps = b.localDeps
+	}
+	if a.mask&depsMaskImpAll == 0 {
+		out.importAllDeps = b.importAllDeps
+	}
+	return out, true
+}
+
+func maskedDepsSpanMatchesRecord(sp maskedDepsSpan, rec baselineRecord) bool {
+	if sp.mask&depsMaskLocal != 0 && !slices.Equal(sp.localDeps, rec.LocalDeps) {
+		return false
+	}
+	if sp.mask&depsMaskImpAll != 0 && !slices.Equal(sp.importAllDeps, rec.ImportAllDeps) {
+		return false
+	}
+	return true
+}
+
+func hasModBitInRange(slab []uint64, modID, words, lo, hi int) bool {
+	if len(slab) == 0 || lo >= hi {
+		return false
+	}
+	return hasBitInRange(slab[modID*words:(modID+1)*words], lo, hi)
+}
+
+func hasModAnyBit(slab []uint64, modID, words int) bool {
+	if len(slab) == 0 {
+		return false
+	}
+	return hasAnyBit(slab[modID*words:(modID+1)*words])
+}
+
+func propagateGenBits(
+	f *baselineFile,
+	idToMod []string,
+	modToID map[string]int,
+	gens []uint64,
+	genIdx map[uint64]int,
+	words int,
+	useImportAll bool,
+	seedFn func(rec baselineRecord) ([]string, bool),
+) []uint64 {
+	nMods := len(idToMod)
+	var seenSlab, pendSlab []uint64
+	var inQueue []bool
+	var queue []int
+
+	for _, rec := range f.Modules {
+		if rec.DepOnly || rec.CheckedGen == 0 {
+			continue
+		}
+		deps, ok := seedFn(rec)
+		if !ok || len(deps) == 0 {
+			continue
+		}
+		bit := genIdx[rec.CheckedGen]
+		w := bit / 64
+		m := uint64(1) << (bit % 64)
+		for _, d := range deps {
+			dID, ok := modToID[d]
+			if !ok {
+				continue
+			}
+			if seenSlab == nil {
+				seenSlab = make([]uint64, nMods*words)
+				pendSlab = make([]uint64, nMods*words)
+				inQueue = make([]bool, nMods)
+				queue = make([]int, 0, nMods)
+			}
+			idx := dID*words + w
+			if seenSlab[idx]&m == 0 {
+				seenSlab[idx] |= m
+				pendSlab[idx] |= m
+				if !inQueue[dID] {
+					inQueue[dID] = true
+					queue = append(queue, dID)
+				}
+			}
+		}
+	}
+	if seenSlab == nil {
+		return nil
+	}
+
+	delta := make([]uint64, words)
+	propagateRange := func(deps []string, lo, hi int) {
+		if lo >= hi || len(deps) == 0 {
+			return
+		}
+		wLo := lo / 64
+		wHi := (hi - 1) / 64
+		any := false
+		for w := wLo; w <= wHi; w++ {
+			if delta[w]&wordRangeMask(w, lo, hi) != 0 {
+				any = true
+				break
+			}
+		}
+		if !any {
+			return
+		}
+		for _, d := range deps {
+			dID, ok := modToID[d]
+			if !ok {
+				continue
+			}
+			added := false
+			base := dID * words
+			for w := wLo; w <= wHi; w++ {
+				add := (delta[w] & wordRangeMask(w, lo, hi)) &^ seenSlab[base+w]
+				if add != 0 {
+					seenSlab[base+w] |= add
+					pendSlab[base+w] |= add
+					added = true
+				}
+			}
+			if added && !inQueue[dID] {
+				inQueue[dID] = true
+				queue = append(queue, dID)
+			}
+		}
+	}
+
+	for head := 0; head < len(queue); head++ {
+		u := queue[head]
+		inQueue[u] = false
+		base := u * words
+		copy(delta, pendSlab[base:base+words])
+		clear(pendSlab[base : base+words])
+		rec := f.Modules[idToMod[u]]
+		if len(rec.DepsHistory) == 0 {
+			deps := rec.LocalDeps
+			if useImportAll {
+				deps = rec.ImportAllDeps
+			}
+			propagateRange(deps, 0, len(gens))
+			continue
+		}
+		var prevUntil uint64
+		for _, sp := range rec.DepsHistory {
+			lo, _ := slices.BinarySearch(gens, prevUntil)
+			hi, _ := slices.BinarySearch(gens, sp.UntilGen)
+			deps := sp.LocalDeps
+			if useImportAll {
+				deps = sp.ImportAllDeps
+			}
+			propagateRange(deps, lo, hi)
+			prevUntil = sp.UntilGen
+		}
+		lo, _ := slices.BinarySearch(gens, prevUntil)
+		deps := rec.LocalDeps
+		if useImportAll {
+			deps = rec.ImportAllDeps
+		}
+		propagateRange(deps, lo, len(gens))
+	}
+	return seenSlab
+}
+
 func gcBaselineFile(f *baselineFile) {
 	if f == nil || len(f.Modules) == 0 {
 		if f != nil {
@@ -1004,164 +1253,172 @@ func gcBaselineFile(f *baselineFile) {
 			}
 
 			words := (len(gens) + 63) / 64
-			seenSlab := make([]uint64, nMods*words)
-			pendSlab := make([]uint64, nMods*words)
-			inQueue := make([]bool, nMods)
-			queue := make([]int, 0, nMods)
-
-			pushBit := func(dstID, bit int) {
-				w := bit / 64
-				m := uint64(1) << (bit % 64)
-				idx := dstID*words + w
-				if seenSlab[idx]&m == 0 {
-					seenSlab[idx] |= m
-					pendSlab[idx] |= m
-					if !inQueue[dstID] {
-						inQueue[dstID] = true
-						queue = append(queue, dstID)
-					}
-				}
-			}
-
+			var obsPub []uint64
 			for _, rec := range f.Modules {
-				if rec.DepOnly || rec.CheckedGen == 0 {
+				if rec.DepOnly || rec.CheckedGen == 0 || rec.AllDepsPrivate || len(rec.LocalDeps) == 0 {
 					continue
 				}
 				bit := genIdx[rec.CheckedGen]
+				w := bit / 64
+				m := uint64(1) << (bit % 64)
 				for _, d := range rec.LocalDeps {
-					if dID, ok := modToID[d]; ok {
-						pushBit(dID, bit)
+					if rec.UpstreamExportHashes[d] != "" || (len(rec.ImportAllDeps) > 0 && slices.Contains(rec.ImportAllDeps, d)) {
+						continue
 					}
-				}
-				for _, d := range rec.ImportAllDeps {
-					if dID, ok := modToID[d]; ok {
-						pushBit(dID, bit)
-					}
-				}
-			}
-
-			delta := make([]uint64, words)
-			propagateRange := func(deps []string, lo, hi int) {
-				if lo >= hi || len(deps) == 0 {
-					return
-				}
-				wLo := lo / 64
-				wHi := (hi - 1) / 64
-				any := false
-				for w := wLo; w <= wHi; w++ {
-					if delta[w]&wordRangeMask(w, lo, hi) != 0 {
-						any = true
-						break
-					}
-				}
-				if !any {
-					return
-				}
-				for _, d := range deps {
 					dID, ok := modToID[d]
 					if !ok {
 						continue
 					}
-					added := false
-					base := dID * words
-					for w := wLo; w <= wHi; w++ {
-						add := (delta[w] & wordRangeMask(w, lo, hi)) &^ seenSlab[base+w]
-						if add != 0 {
-							seenSlab[base+w] |= add
-							pendSlab[base+w] |= add
-							added = true
-						}
+					if obsPub == nil {
+						obsPub = make([]uint64, nMods*words)
 					}
-					if added && !inQueue[dID] {
-						inQueue[dID] = true
-						queue = append(queue, dID)
-					}
+					obsPub[dID*words+w] |= m
 				}
 			}
 
-			for head := 0; head < len(queue); head++ {
-				u := queue[head]
-				inQueue[u] = false
-				base := u * words
-				copy(delta, pendSlab[base:base+words])
-				clear(pendSlab[base : base+words])
-				rec := f.Modules[idToMod[u]]
-				if len(rec.DepsHistory) == 0 {
-					propagateRange(rec.LocalDeps, 0, len(gens))
-					propagateRange(rec.ImportAllDeps, 0, len(gens))
-					continue
-				}
-				var prevUntil uint64
-				for _, sp := range rec.DepsHistory {
-					lo, _ := slices.BinarySearch(gens, prevUntil)
-					hi, _ := slices.BinarySearch(gens, sp.UntilGen)
-					propagateRange(sp.LocalDeps, lo, hi)
-					propagateRange(sp.ImportAllDeps, lo, hi)
-					prevUntil = sp.UntilGen
-				}
-				lo, _ := slices.BinarySearch(gens, prevUntil)
-				propagateRange(rec.LocalDeps, lo, len(gens))
-				propagateRange(rec.ImportAllDeps, lo, len(gens))
-			}
+			obsLocalPriv := propagateGenBits(f, idToMod, modToID, gens, genIdx, words, false, func(rec baselineRecord) ([]string, bool) {
+				return rec.LocalDeps, rec.AllDepsPrivate
+			})
+			obsImpAll := propagateGenBits(f, idToMod, modToID, gens, genIdx, words, true, func(rec baselineRecord) ([]string, bool) {
+				return rec.ImportAllDeps, !rec.AllDepsPrivate && len(rec.ImportAllDeps) > 0
+			})
+			obsAx := propagateGenBits(f, idToMod, modToID, gens, genIdx, words, false, func(rec baselineRecord) ([]string, bool) {
+				return rec.LocalDeps, rec.InspectsAxioms
+			})
+			obsSrc := propagateGenBits(f, idToMod, modToID, gens, genIdx, words, false, func(rec baselineRecord) ([]string, bool) {
+				return rec.LocalDeps, rec.PrintsProofs
+			})
 
 			for id, mod := range idToMod {
 				rec := f.Modules[mod]
-				bits := seenSlab[id*words : (id+1)*words]
 				changed := false
 				if len(rec.HashHistory) > 0 {
-					kept := make([]baselineHashSpan, 0, len(rec.HashHistory))
+					kept := make([]maskedHashSpan, 0, len(rec.HashHistory))
 					var prevUntil uint64
 					for _, sp := range rec.HashHistory {
 						lo, _ := slices.BinarySearch(gens, prevUntil)
 						hi, _ := slices.BinarySearch(gens, sp.UntilGen)
 						prevUntil = sp.UntilGen
-						if !hasBitInRange(bits, lo, hi) {
-							changed = true
+						var mask uint8
+						if hasModBitInRange(obsPub, id, words, lo, hi) {
+							mask |= histMaskPub
+						}
+						if hasModBitInRange(obsLocalPriv, id, words, lo, hi) || hasModBitInRange(obsImpAll, id, words, lo, hi) {
+							mask |= histMaskPriv
+						}
+						if hasModBitInRange(obsAx, id, words, lo, hi) {
+							mask |= histMaskAx
+						}
+						if hasModBitInRange(obsSrc, id, words, lo, hi) {
+							mask |= histMaskSrc
+						}
+						if mask == 0 {
 							continue
 						}
-						if n := len(kept); n > 0 && hashSpanEqual(kept[n-1], sp) {
-							kept[n-1] = sp
-							changed = true
-							continue
+						cur := maskedHashSpan{until: sp.UntilGen, mask: mask}
+						if mask&histMaskPub != 0 {
+							cur.pub = sp.OleanExportHash
 						}
-						kept = append(kept, sp)
+						if mask&histMaskPriv != 0 {
+							cur.priv = sp.effectivePrivateExportHash()
+						}
+						if mask&histMaskAx != 0 {
+							cur.ax = sp.AxiomDigest
+						}
+						if mask&histMaskSrc != 0 {
+							cur.src = sp.SourceHash
+						}
+						if n := len(kept); n > 0 {
+							if merged, ok := mergeMaskedHashSpans(kept[n-1], cur); ok {
+								kept[n-1] = merged
+								continue
+							}
+						}
+						kept = append(kept, cur)
 					}
-					for len(kept) > 0 && hashSpanEqualsRecord(kept[len(kept)-1], rec) {
+					curPriv := rec.effectivePrivateExportHash()
+					for len(kept) > 0 && maskedHashSpanMatchesRecord(kept[len(kept)-1], rec, curPriv) {
 						kept = kept[:len(kept)-1]
-						changed = true
 					}
-					if len(kept) == 0 {
-						rec.HashHistory = nil
-					} else if changed {
-						rec.HashHistory = kept
+					var nextHash []baselineHashSpan
+					if len(kept) > 0 {
+						nextHash = make([]baselineHashSpan, len(kept))
+						for i, k := range kept {
+							sp := baselineHashSpan{UntilGen: k.until}
+							if k.mask&histMaskPub != 0 {
+								sp.OleanExportHash = k.pub
+							}
+							if k.mask&histMaskPriv != 0 && (k.mask&histMaskPub == 0 || k.priv != k.pub) {
+								sp.PrivateExportHash = k.priv
+							}
+							if k.mask&histMaskAx != 0 {
+								sp.AxiomDigest = k.ax
+							}
+							if k.mask&histMaskSrc != 0 {
+								sp.SourceHash = k.src
+							}
+							nextHash[i] = sp
+						}
+					}
+					if !slices.Equal(rec.HashHistory, nextHash) {
+						rec.HashHistory = nextHash
+						changed = true
 					}
 				}
 				if len(rec.DepsHistory) > 0 {
-					kept := make([]baselineDepsSpan, 0, len(rec.DepsHistory))
+					kept := make([]maskedDepsSpan, 0, len(rec.DepsHistory))
 					var prevUntil uint64
 					for _, sp := range rec.DepsHistory {
 						lo, _ := slices.BinarySearch(gens, prevUntil)
 						hi, _ := slices.BinarySearch(gens, sp.UntilGen)
 						prevUntil = sp.UntilGen
-						if !hasBitInRange(bits, lo, hi) {
-							changed = true
+						var mask uint8
+						if hasModBitInRange(obsLocalPriv, id, words, lo, hi) ||
+							hasModBitInRange(obsAx, id, words, lo, hi) ||
+							hasModBitInRange(obsSrc, id, words, lo, hi) {
+							mask |= depsMaskLocal
+						}
+						if hasModBitInRange(obsImpAll, id, words, lo, hi) {
+							mask |= depsMaskImpAll
+						}
+						if mask == 0 {
 							continue
 						}
-						if n := len(kept); n > 0 && depsSpanEqual(kept[n-1], sp) {
-							kept[n-1] = sp
-							changed = true
-							continue
+						cur := maskedDepsSpan{until: sp.UntilGen, mask: mask}
+						if mask&depsMaskLocal != 0 {
+							cur.localDeps = sp.LocalDeps
 						}
-						kept = append(kept, sp)
+						if mask&depsMaskImpAll != 0 {
+							cur.importAllDeps = sp.ImportAllDeps
+						}
+						if n := len(kept); n > 0 {
+							if merged, ok := mergeMaskedDepsSpans(kept[n-1], cur); ok {
+								kept[n-1] = merged
+								continue
+							}
+						}
+						kept = append(kept, cur)
 					}
-					for len(kept) > 0 && depsSpanEqualsRecord(kept[len(kept)-1], rec) {
+					for len(kept) > 0 && maskedDepsSpanMatchesRecord(kept[len(kept)-1], rec) {
 						kept = kept[:len(kept)-1]
-						changed = true
 					}
-					if len(kept) == 0 {
-						rec.DepsHistory = nil
-					} else if changed {
-						rec.DepsHistory = kept
+					var nextDeps []baselineDepsSpan
+					if len(kept) > 0 {
+						nextDeps = make([]baselineDepsSpan, len(kept))
+						for i, k := range kept {
+							sp := baselineDepsSpan{UntilGen: k.until}
+							if k.mask&depsMaskLocal != 0 {
+								sp.LocalDeps = k.localDeps
+							}
+							if k.mask&depsMaskImpAll != 0 {
+								sp.ImportAllDeps = k.importAllDeps
+							}
+							nextDeps[i] = sp
+						}
+					}
+					if !depsHistoryEqual(rec.DepsHistory, nextDeps) {
+						rec.DepsHistory = nextDeps
+						changed = true
 					}
 				}
 				if changed {
@@ -1171,7 +1428,14 @@ func gcBaselineFile(f *baselineFile) {
 
 			if hasDepOnly {
 				for id, mod := range idToMod {
-					if f.Modules[mod].DepOnly && !hasAnyBit(seenSlab[id*words:(id+1)*words]) {
+					if !f.Modules[mod].DepOnly {
+						continue
+					}
+					if !hasModAnyBit(obsPub, id, words) &&
+						!hasModAnyBit(obsLocalPriv, id, words) &&
+						!hasModAnyBit(obsImpAll, id, words) &&
+						!hasModAnyBit(obsAx, id, words) &&
+						!hasModAnyBit(obsSrc, id, words) {
 						delete(f.Modules, mod)
 					}
 				}
