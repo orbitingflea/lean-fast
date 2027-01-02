@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"fmt"
+	"maps"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -162,13 +163,7 @@ func makeTestExternalToolchain(t *testing.T, extMods map[string][]string) (Toolc
 	pkgDir := t.TempDir()
 	baseTime := time.Now().Add(-time.Hour).Truncate(time.Second)
 	i := 0
-	for _, mod := range slices.Sorted(func(yield func(string) bool) {
-		for k := range extMods {
-			if !yield(k) {
-				return
-			}
-		}
-	}) {
+	for _, mod := range slices.Sorted(maps.Keys(extMods)) {
 		i++
 		p := ModuleArtifactBase(pkgDir, mod)
 		writeSyntheticOlean(t, p, extMods[mod])
@@ -514,6 +509,55 @@ func TestComputeModuleKeysLocalExternalCollisionAndFallbacks(t *testing.T) {
 		}
 		if _, err := computeModuleKeys(layout, unshadowed, uLevels, newExternalImportCache(tc, pkgDirs, nil, nil, false)); err == nil {
 			t.Fatalf("expected unshadowed consumer to return external import error")
+		}
+	})
+
+	t.Run("nul_byte_module_name_does_not_collide_in_seed_interner", func(t *testing.T) {
+		tc, pkgDirs, _ := makeTestExternalToolchain(t, map[string][]string{
+			"Init": nil,
+			"A":    nil,
+			"B":    nil,
+		})
+		layout := &ProjectLayout{Toolchain: tc, PackageSearchDirs: pkgDirs}
+		nodes := map[string]*PlannedModule{
+			"SingleNul": {
+				Module:  "SingleNul",
+				AbsFile: "SingleNul.lean",
+				Header: ParsedHeader{
+					Prelude: true,
+					Imports: []leanlex.ImportSpec{{Module: "A\x00B"}},
+				},
+			},
+			"PairAB": {
+				Module:  "PairAB",
+				AbsFile: "PairAB.lean",
+				Header: ParsedHeader{
+					Prelude: true,
+					Imports: []leanlex.ImportSpec{{Module: "A"}, {Module: "B"}},
+				},
+			},
+		}
+		levelNames, err := levelModuleGraph(nodes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotNodes := cloneInductiveNodes(nodes)
+		refNodes := cloneInductiveNodes(nodes)
+		if _, err := computeModuleKeys(layout, gotNodes, levelNames, newExternalImportCache(tc, pkgDirs, nil, nil, false)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := referenceComputeModuleKeys(layout, refNodes, levelNames, newExternalImportCache(tc, pkgDirs, nil, nil, false)); err != nil {
+			t.Fatal(err)
+		}
+		for mod := range nodes {
+			if gotNodes[mod].ExternalEnvDigest != refNodes[mod].ExternalEnvDigest || gotNodes[mod].OptsHash != refNodes[mod].OptsHash {
+				t.Fatalf("%s mismatch: got (%x, %x) want (%x, %x)", mod,
+					gotNodes[mod].ExternalEnvDigest, gotNodes[mod].OptsHash,
+					refNodes[mod].ExternalEnvDigest, refNodes[mod].OptsHash)
+			}
+		}
+		if gotNodes["SingleNul"].ExternalEnvDigest == gotNodes["PairAB"].ExternalEnvDigest {
+			t.Fatalf("expected A\\x00B and {A, B} to produce distinct ExternalEnvDigests")
 		}
 	})
 }

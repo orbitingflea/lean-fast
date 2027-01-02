@@ -669,6 +669,7 @@ type externalImportCache struct {
 	noCache       bool
 	skipPartMTime bool
 	mods          map[string]*externalModuleNode
+	byID          []*externalModuleNode
 	ordered       []*externalModuleNode
 	orderedSorted int
 	visitBits     []uint64
@@ -1399,6 +1400,7 @@ func (c *externalImportCache) computeDigestUncached(
 				fallbackFull: pm.fallbackFull,
 			}
 			c.mods[pm.mod] = n
+			c.byID = append(c.byID, n)
 			c.ordered = append(c.ordered, n)
 			visited[id>>6] |= uint64(1) << (uint(id) & 63)
 			visitedNodes = append(visitedNodes, n)
@@ -1549,7 +1551,9 @@ type seedSetInterner struct {
 	digestDone  []bool
 	digestVal   []Hash256
 	digestMTime []time.Time
-	byKey       map[string]int
+	bySingle    map[string]int
+	byMulti     map[string]int
+	keyBuf      []byte
 }
 
 func newSeedSetInterner() *seedSetInterner {
@@ -1559,7 +1563,7 @@ func newSeedSetInterner() *seedSetInterner {
 		digestDone:  []bool{false},
 		digestVal:   []Hash256{{}},
 		digestMTime: []time.Time{{}},
-		byKey:       make(map[string]int, 8),
+		bySingle:    make(map[string]int, 8),
 	}
 }
 
@@ -1567,14 +1571,20 @@ func (si *seedSetInterner) internSorted(sorted []string, nodes map[string]*Plann
 	if len(sorted) == 0 {
 		return 0
 	}
-	var key string
 	if len(sorted) == 1 {
-		key = sorted[0]
+		if id, ok := si.bySingle[sorted[0]]; ok {
+			return id
+		}
 	} else {
-		key = strings.Join(sorted, "\x00")
-	}
-	if id, ok := si.byKey[key]; ok {
-		return id
+		si.keyBuf = si.keyBuf[:0]
+		for _, s := range sorted {
+			si.keyBuf = strconv.AppendInt(si.keyBuf, int64(len(s)), 10)
+			si.keyBuf = append(si.keyBuf, ':')
+			si.keyBuf = append(si.keyBuf, s...)
+		}
+		if id, ok := si.byMulti[string(si.keyBuf)]; ok {
+			return id
+		}
 	}
 	cp := make([]string, len(sorted))
 	copy(cp, sorted)
@@ -1591,7 +1601,14 @@ func (si *seedSetInterner) internSorted(sorted []string, nodes map[string]*Plann
 	si.digestDone = append(si.digestDone, false)
 	si.digestVal = append(si.digestVal, Hash256{})
 	si.digestMTime = append(si.digestMTime, time.Time{})
-	si.byKey[key] = id
+	if len(cp) == 1 {
+		si.bySingle[cp[0]] = id
+	} else {
+		if si.byMulti == nil {
+			si.byMulti = make(map[string]int, 8)
+		}
+		si.byMulti[string(si.keyBuf)] = id
+	}
 	return id
 }
 
@@ -1718,25 +1735,12 @@ func (c *externalImportCache) computePlanExternalDigests(
 		if nodesCollided {
 			return true
 		}
-		if len(c.mods) == checkedModCount {
-			return false
-		}
-		if len(c.mods) <= len(nodes) {
-			for m := range c.mods {
-				if _, ok := nodes[m]; ok {
-					nodesCollided = true
-					break
-				}
-			}
-		} else {
-			for m := range nodes {
-				if _, ok := c.mods[m]; ok {
-					nodesCollided = true
-					break
-				}
+		for ; checkedModCount < len(c.byID); checkedModCount++ {
+			if _, ok := nodes[c.byID[checkedModCount].name]; ok {
+				nodesCollided = true
+				break
 			}
 		}
-		checkedModCount = len(c.mods)
 		return nodesCollided
 	}
 
