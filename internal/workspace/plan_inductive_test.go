@@ -517,6 +517,7 @@ func TestComputeModuleKeysLocalExternalCollisionAndFallbacks(t *testing.T) {
 			"Init": nil,
 			"A":    nil,
 			"B":    nil,
+			"C":    nil,
 		})
 		layout := &ProjectLayout{Toolchain: tc, PackageSearchDirs: pkgDirs}
 		nodes := map[string]*PlannedModule{
@@ -534,6 +535,30 @@ func TestComputeModuleKeysLocalExternalCollisionAndFallbacks(t *testing.T) {
 				Header: ParsedHeader{
 					Prelude: true,
 					Imports: []leanlex.ImportSpec{{Module: "A"}, {Module: "B"}},
+				},
+			},
+			"MultiLeft": {
+				Module:  "MultiLeft",
+				AbsFile: "MultiLeft.lean",
+				Header: ParsedHeader{
+					Prelude: true,
+					Imports: []leanlex.ImportSpec{{Module: "A\x00B"}, {Module: "C"}},
+				},
+			},
+			"MultiRight": {
+				Module:  "MultiRight",
+				AbsFile: "MultiRight.lean",
+				Header: ParsedHeader{
+					Prelude: true,
+					Imports: []leanlex.ImportSpec{{Module: "A"}, {Module: "B\x00C"}},
+				},
+			},
+			"TripleABC": {
+				Module:  "TripleABC",
+				AbsFile: "TripleABC.lean",
+				Header: ParsedHeader{
+					Prelude: true,
+					Imports: []leanlex.ImportSpec{{Module: "A"}, {Module: "B"}, {Module: "C"}},
 				},
 			},
 		}
@@ -558,6 +583,52 @@ func TestComputeModuleKeysLocalExternalCollisionAndFallbacks(t *testing.T) {
 		}
 		if gotNodes["SingleNul"].ExternalEnvDigest == gotNodes["PairAB"].ExternalEnvDigest {
 			t.Fatalf("expected A\\x00B and {A, B} to produce distinct ExternalEnvDigests")
+		}
+		if gotNodes["MultiLeft"].ExternalEnvDigest == gotNodes["MultiRight"].ExternalEnvDigest {
+			t.Fatalf("expected {A\\x00B, C} and {A, B\\x00C} to produce distinct ExternalEnvDigests")
+		}
+		if gotNodes["MultiLeft"].ExternalEnvDigest == gotNodes["TripleABC"].ExternalEnvDigest {
+			t.Fatalf("expected {A\\x00B, C} and {A, B, C} to produce distinct ExternalEnvDigests")
+		}
+		if gotNodes["MultiRight"].ExternalEnvDigest == gotNodes["TripleABC"].ExternalEnvDigest {
+			t.Fatalf("expected {A, B\\x00C} and {A, B, C} to produce distinct ExternalEnvDigests")
+		}
+	})
+
+	t.Run("error_order_matches_header_order_across_unreadable_imports", func(t *testing.T) {
+		tc, pkgDirs, pkgDir := makeTestExternalToolchain(t, map[string][]string{
+			"Init": nil,
+		})
+		if err := os.WriteFile(filepath.Join(pkgDir, "Z"), []byte("not-a-dir"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pkgDir, "A"), []byte("not-a-dir"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		layout := &ProjectLayout{Toolchain: tc, PackageSearchDirs: pkgDirs}
+		nodes := map[string]*PlannedModule{
+			"M": {
+				Module:  "M",
+				AbsFile: "M.lean",
+				Header: ParsedHeader{
+					Prelude: true,
+					Imports: []leanlex.ImportSpec{{Module: "Z.Bad"}, {Module: "A.Bad"}},
+				},
+			},
+		}
+		levelNames, err := levelModuleGraph(nodes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotNodes := cloneInductiveNodes(nodes)
+		refNodes := cloneInductiveNodes(nodes)
+		_, gotErr := computeModuleKeys(layout, gotNodes, levelNames, newExternalImportCache(tc, pkgDirs, nil, nil, false))
+		_, refErr := referenceComputeModuleKeys(layout, refNodes, levelNames, newExternalImportCache(tc, pkgDirs, nil, nil, false))
+		if gotErr == nil || refErr == nil {
+			t.Fatalf("expected both implementations to fail: gotErr=%v refErr=%v", gotErr, refErr)
+		}
+		if gotErr.Error() != refErr.Error() {
+			t.Fatalf("error order mismatch:\ngot:  %v\nwant: %v", gotErr, refErr)
 		}
 	})
 }
