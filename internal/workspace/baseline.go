@@ -602,11 +602,6 @@ func collectReachableDeps(info plannedBaselineInfo, infos map[string]plannedBase
 			for _, d := range dInfo.localDeps {
 				add(d)
 			}
-			if dInfo.pm != nil {
-				for _, d := range dInfo.pm.TransitiveDeps {
-					add(d)
-				}
-			}
 		}
 	}
 	return out
@@ -1214,12 +1209,7 @@ func (b *BaselineStore) Update(
 				slices.Equal(dRec.LocalDeps, dInfo.localDeps) &&
 				slices.Equal(dRec.ImportAllDeps, dInfo.importAllDeps)
 		}
-		for _, d := range info.localDeps {
-			if !checkDep(d) {
-				return false
-			}
-		}
-		for _, d := range info.pm.TransitiveDeps {
+		for _, d := range collectReachableDeps(info, infos) {
 			if !checkDep(d) {
 				return false
 			}

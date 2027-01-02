@@ -2536,6 +2536,102 @@ func TestBaselineStoreGCHashHistoryExcludesExplicitOverrides(t *testing.T) {
 			t.Fatalf("public dep observed (%q, %v, %v), want (pub1-1, false, true)", h, isPriv, ok)
 		}
 	})
+
+	t.Run("overridden_dep_only_leaf_survives_gc_for_donor_merge", func(t *testing.T) {
+		local := &baselineFile{
+			Version: baselineSchemaVersion,
+			Gen:     2,
+			Modules: map[string]baselineRecord{
+				"B": {
+					OleanExportHash:   "pub-b2",
+					PrivateExportHash: "priv-b2",
+					DepOnly:           true,
+					HashHistory: []baselineHashSpan{
+						{UntilGen: 2, OleanExportHash: "pub-b1", PrivateExportHash: "priv-b1"},
+					},
+				},
+				"C": {
+					OleanExportHash: "pub-c1",
+					CheckedGen:      1,
+					AllDepsPrivate:  true,
+					LocalDeps:       []string{"B"},
+					UpstreamExportHashes: map[string]string{
+						"B": "ov-b",
+					},
+					PrivateExportDeps: map[string]bool{"B": true},
+				},
+			},
+		}
+		gcBaselineFile(local)
+		if _, ok := local.Modules["B"]; !ok {
+			t.Fatal("expected overridden DepOnly leaf B to remain so empty LocalDeps shadows donor")
+		}
+		if len(local.Modules["B"].HashHistory) != 0 {
+			t.Fatalf("expected B HashHistory pruned, got %+v", local.Modules["B"].HashHistory)
+		}
+
+		donor := &baselineFile{
+			Version: baselineSchemaVersion,
+			Gen:     1,
+			Modules: map[string]baselineRecord{
+				"X": {OleanExportHash: "pub-x", PrivateExportHash: "priv-x", CheckedGen: 1},
+				"B": {OleanExportHash: "pub-b-donor", PrivateExportHash: "priv-b-donor", CheckedGen: 1, LocalDeps: []string{"X"}, AllDepsPrivate: true},
+			},
+		}
+		merged := mergeBaselineFiles(donor, local, "", "", false, "")
+		snap := newBaselineSnapshot(merged)
+		if h, _, ok := snap.ObservedExportHash("C", "X"); ok || h != "" {
+			t.Fatalf("C observed donor dep X through shadowed DepOnly leaf B: (%q, %v), want empty", h, ok)
+		}
+		if h, isPriv, ok := snap.ObservedExportHash("C", "B"); !ok || !isPriv || h != "ov-b" {
+			t.Fatalf("C->B = (%q, %v, %v), want (ov-b, true, true)", h, isPriv, ok)
+		}
+	})
+
+	t.Run("local_deps_only_divergent_indirect_dep_does_not_rewrite_on_noop", func(t *testing.T) {
+		wtDir := t.TempDir()
+		layout := &ProjectLayout{OverlayRoot: OverlayDir(wtDir)}
+		hashesPath := filepath.Join(wtDir, "last_hashes.json")
+		store := NewBaselineStore()
+
+		initPlan := &CheckPlan{
+			Layout: layout,
+			Levels: [][]PlannedModule{
+				{{Module: "Demo.X", AbsFile: "/ws/Demo/X.lean", HasAnalysis: true}},
+				{{Module: "Demo.A", AbsFile: "/ws/Demo/A.lean", HasAnalysis: true}},
+				{{Module: "Demo.B", AbsFile: "/ws/Demo/B.lean", HasAnalysis: true, LocalDeps: []string{"Demo.A"}, PrivateExportDeps: map[string]bool{"Demo.A": true}}},
+				{{Module: "Demo.C", AbsFile: "/ws/Demo/C.lean", HasAnalysis: true, LocalDeps: []string{"Demo.B"}, PrivateExportDeps: map[string]bool{"Demo.B": true}}},
+			},
+		}
+		res := map[string]ResolvedModuleArtifact{
+			"Demo.X": {Module: "Demo.X", OleanExportHash: "pub-x", PrivateExportHash: "priv-x"},
+			"Demo.A": {Module: "Demo.A", OleanExportHash: "pub-a", PrivateExportHash: "priv-a"},
+			"Demo.B": {Module: "Demo.B", OleanExportHash: "pub-b", PrivateExportHash: "priv-b"},
+			"Demo.C": {Module: "Demo.C", OleanExportHash: "pub-c", PrivateExportHash: "priv-c"},
+		}
+		store.Update(layout, initPlan, map[string]bool{"Demo.X": true, "Demo.A": true, "Demo.B": true, "Demo.C": true}, res)
+
+		divPlan := &CheckPlan{
+			Layout: layout,
+			Levels: [][]PlannedModule{
+				{{Module: "Demo.X", AbsFile: "/ws/Demo/X.lean", HasAnalysis: true}},
+				{{Module: "Demo.A", AbsFile: "/ws/Demo/A.lean", HasAnalysis: true, LocalDeps: []string{"Demo.X"}, PrivateExportDeps: map[string]bool{"Demo.X": true}}},
+				{{Module: "Demo.B", AbsFile: "/ws/Demo/B.lean", HasAnalysis: true, LocalDeps: []string{"Demo.A"}, PrivateExportDeps: map[string]bool{"Demo.A": true}}},
+				{{Module: "Demo.C", AbsFile: "/ws/Demo/C.lean", HasAnalysis: true, LocalDeps: []string{"Demo.B"}, PrivateExportDeps: map[string]bool{"Demo.B": true}}},
+			},
+		}
+		store.Update(layout, divPlan, map[string]bool{"Demo.C": true}, res)
+
+		past := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+		if err := os.Chtimes(hashesPath, past, past); err != nil {
+			t.Fatal(err)
+		}
+		_ = store.Load(layout)
+		store.Update(layout, divPlan, map[string]bool{"Demo.C": true}, res)
+		if st, err := os.Stat(hashesPath); err != nil || !st.ModTime().Equal(past) {
+			t.Fatalf("no-op Update with indirect divergent graph rewrote last_hashes.json (err=%v)", err)
+		}
+	})
 }
 
 func TestBaselineStoreCommitScopingAndDonorMaterialization(t *testing.T) {

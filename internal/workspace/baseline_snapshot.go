@@ -1617,25 +1617,16 @@ func gcBaselineFile(f *baselineFile) {
 
 			if hasDepOnly {
 				for id, mod := range idToMod {
-					rec := f.Modules[mod]
-					if !rec.DepOnly {
+					if !f.Modules[mod].DepOnly {
 						continue
 					}
-					if hasModAnyBit(obsPub, id, words) ||
-						hasModAnyBit(obsLocalPrivHash, id, words) ||
-						hasModAnyBit(obsImpAllHash, id, words) ||
-						hasModAnyBit(obsAxHash, id, words) ||
-						hasModAnyBit(obsSrcHash, id, words) {
-						continue
+					if !hasModAnyBit(obsPub, id, words) &&
+						!hasModAnyBit(obsLocalPrivDeps, id, words) &&
+						!hasModAnyBit(obsImpAllDeps, id, words) &&
+						!hasModAnyBit(obsAxDeps, id, words) &&
+						!hasModAnyBit(obsSrcDeps, id, words) {
+						delete(f.Modules, mod)
 					}
-					hasEdges := len(rec.LocalDeps) > 0 || len(rec.ImportAllDeps) > 0 || len(rec.DepsHistory) > 0
-					if hasEdges && (hasModAnyBit(obsLocalPrivDeps, id, words) ||
-						hasModAnyBit(obsImpAllDeps, id, words) ||
-						hasModAnyBit(obsAxDeps, id, words) ||
-						hasModAnyBit(obsSrcDeps, id, words)) {
-						continue
-					}
-					delete(f.Modules, mod)
 				}
 				return
 			}
