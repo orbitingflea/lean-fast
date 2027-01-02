@@ -22,10 +22,11 @@ import (
 )
 
 const (
-	gracefulExitWait = 300 * time.Millisecond
-	controlWriteWait = 100 * time.Millisecond
-	pipeDrainWait    = 100 * time.Millisecond
-	stderrTailLimit  = 16 * 1024
+	gracefulExitWait          = 300 * time.Millisecond
+	controlWriteWait          = 100 * time.Millisecond
+	pipeDrainWait             = 100 * time.Millisecond
+	stderrTailLimit           = 16 * 1024
+	defaultWorkerBuildTimeout = 5 * time.Minute
 )
 
 type workerRunSpec struct {
@@ -64,6 +65,7 @@ type workerRunSpec struct {
 	// to start it in a scope; the wrapper execs the worker in place.
 	WrapCommand    func(bin string, args, env []string) (string, []string, []string)
 	Timeout        time.Duration
+	BuildTimeout   time.Duration
 	TimeoutCtxFn   func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	SampleInterval time.Duration
 	MemSampleFn    func(pid, pgid int) int64
@@ -76,6 +78,8 @@ type workerRunOutcome struct {
 	PeakAnonBytes int64
 	KilledByRAM   bool
 	TimedOut      bool
+	BuildTimedOut bool
+	BuildTimeout  time.Duration
 	Canceled      bool
 	StoredProofs  int
 	Elapsed       time.Duration
@@ -87,6 +91,13 @@ type workerRunOutcome struct {
 // check_resp -> shutdown), monitors its process-tree RssAnon against
 // LimitAnonBytes, and synchronously shuts down, kills, and reaps the child
 // process group before returning so zero idle or orphan processes remain.
+func effectiveWorkerBuildTimeout(spec workerRunSpec) time.Duration {
+	if spec.BuildTimeout > 0 {
+		return spec.BuildTimeout
+	}
+	return max(defaultWorkerBuildTimeout, spec.Timeout)
+}
+
 func runOneShotWorker(ctx context.Context, spec workerRunSpec) workerRunOutcome {
 	start := time.Now()
 	if err := ctx.Err(); err != nil {
@@ -95,11 +106,24 @@ func runOneShotWorker(ctx context.Context, spec workerRunSpec) workerRunOutcome 
 
 	binPath := spec.WorkerBinOverride
 	if binPath == "" {
+		buildTimeout := effectiveWorkerBuildTimeout(spec)
+		buildCtx, cancelBuild := context.WithTimeout(ctx, buildTimeout)
 		var err error
-		binPath, err = worker.EnsureWorkerBinary(ctx, spec.CacheDir, spec.Toolchain)
+		binPath, err = worker.EnsureWorkerBinary(buildCtx, spec.CacheDir, spec.Toolchain)
+		buildErr := buildCtx.Err()
+		cancelBuild()
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErrOutcome(ctxErr, 0, time.Since(start))
+			}
+			if errors.Is(buildErr, context.DeadlineExceeded) {
+				return workerRunOutcome{
+					TimedOut:      true,
+					BuildTimedOut: true,
+					BuildTimeout:  buildTimeout,
+					Elapsed:       time.Since(start),
+					Err:           fmt.Errorf("worker binary build timed out after %s: %w", buildTimeout, err),
+				}
 			}
 			return workerRunOutcome{
 				Elapsed: time.Since(start),
