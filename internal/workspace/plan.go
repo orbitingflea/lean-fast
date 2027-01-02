@@ -101,6 +101,7 @@ type CheckPlan struct {
 	Layout  *ProjectLayout
 	Levels  [][]PlannedModule
 	NoCache bool
+	All     bool
 }
 
 type discoveredTarget struct {
@@ -127,6 +128,7 @@ func PlanCheck(ctx context.Context, cacheRoot string, in CheckPlanInput) (*Check
 	plan := &CheckPlan{
 		Layout:  layout,
 		NoCache: in.NoCache,
+		All:     in.All,
 	}
 	if len(targets) == 0 {
 		return plan, nil

@@ -595,7 +595,7 @@ func (r *checkRun) runWave(ctx context.Context, wave int, rip *rippleState, prog
 		syncPlanFileStamps(ctx, r.store, plan, &r.metrics)
 	}
 
-	waveResolved, waveFail := r.executeWave(ctx, wave, plan, rip, prog)
+	waveResolved, waveFail := r.executeWave(ctx, wave, plan, shouldRipple, preBaseline, rip, prog)
 	if waveFail != nil {
 		prog.fail(waveFail)
 		return false
@@ -685,10 +685,45 @@ func (r *checkRun) adoptFirstPlan(ctx context.Context, plan *workspace.CheckPlan
 	return nil
 }
 
+// verifiedRippleBaselineMods filters okMods during partial checks to modules whose
+// reverse dependencies are covered by this wave (explicit targets or modules already
+// present in preBaseline). Cold non-target dependencies are omitted so checking C
+// cannot record A's baseline without ever checking A's other importers.
+func verifiedRippleBaselineMods(
+	plan *workspace.CheckPlan,
+	preBaseline map[string]workspace.ModuleBaseline,
+	okMods map[string]bool,
+) map[string]bool {
+	out := make(map[string]bool, len(okMods))
+	for _, lvl := range plan.Levels {
+		for _, pm := range lvl {
+			if !okMods[pm.Module] {
+				continue
+			}
+			if pm.IsTarget {
+				out[pm.Module] = true
+				continue
+			}
+			if _, hasPrev := preBaseline[pm.Module]; hasPrev {
+				out[pm.Module] = true
+			}
+		}
+	}
+	return out
+}
+
 // executeWave runs the plan's modules and folds the results into prog and the
 // ripple baselines. It returns the wave's resolved artifacts and any failure
 // that aborts the run.
-func (r *checkRun) executeWave(ctx context.Context, wave int, plan *workspace.CheckPlan, rip *rippleState, prog *checkProgress) (map[string]workspace.ResolvedModuleArtifact, *abstract.Failure) {
+func (r *checkRun) executeWave(
+	ctx context.Context,
+	wave int,
+	plan *workspace.CheckPlan,
+	shouldRipple bool,
+	preBaseline map[string]workspace.ModuleBaseline,
+	rip *rippleState,
+	prog *checkProgress,
+) (map[string]workspace.ResolvedModuleArtifact, *abstract.Failure) {
 	if !r.hasDispRoot || r.dispRoot.root != projectDisplayRoot(plan.Layout, r.vin.canonProj) {
 		r.dispRoot = resolveDisplayRoot(plan.Layout, r.vin.canonProj)
 		r.hasDispRoot = true
@@ -714,7 +749,11 @@ func (r *checkRun) executeWave(ctx context.Context, wave int, plan *workspace.Ch
 		prog.wroteCache = true
 	}
 	if !r.vin.isStdin && !r.req.SkipReverseDeps && len(waveResolved) > 0 && len(okMods) > 0 {
-		rip.stageBaseline(plan, okMods, waveResolved)
+		stageMods := okMods
+		if shouldRipple {
+			stageMods = verifiedRippleBaselineMods(plan, preBaseline, okMods)
+		}
+		rip.stageBaseline(plan, stageMods, waveResolved)
 	}
 	if r.vin.exportOleanDir != "" {
 		if prog.exportDeps == nil {

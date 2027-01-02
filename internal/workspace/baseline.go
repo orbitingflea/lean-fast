@@ -35,7 +35,23 @@ type ModuleBaseline struct {
 	UpstreamExportHashes map[string]string `json:"upstream_export_hashes,omitempty"`
 	UpstreamAxiomDigests map[string]string `json:"upstream_axiom_digests,omitempty"`
 	UpstreamSourceHashes map[string]string `json:"upstream_source_hashes,omitempty"`
+	GitHead              string            `json:"git_head,omitempty"`
 	CleanGitHead         string            `json:"clean_git_head,omitempty"`
+}
+
+func (b ModuleBaseline) effectiveGitHead() string {
+	if b.GitHead != "" {
+		return b.GitHead
+	}
+	return b.CleanGitHead
+}
+
+func cloneModuleBaseline(mb ModuleBaseline) ModuleBaseline {
+	mb.PrivateExportDeps = maps.Clone(mb.PrivateExportDeps)
+	mb.UpstreamExportHashes = maps.Clone(mb.UpstreamExportHashes)
+	mb.UpstreamAxiomDigests = maps.Clone(mb.UpstreamAxiomDigests)
+	mb.UpstreamSourceHashes = maps.Clone(mb.UpstreamSourceHashes)
+	return mb
 }
 
 func hasGitMarker(dir string) bool {
@@ -105,6 +121,13 @@ func gitHeadCommit(ctx context.Context, dir string) string {
 
 func gitCleanHeadCommit(ctx context.Context, dir string, plan *CheckPlan) string {
 	head := gitHeadCommit(ctx, dir)
+	if head == "" {
+		return ""
+	}
+	return gitCleanHeadCommitForHead(ctx, dir, head, plan)
+}
+
+func gitCleanHeadCommitForHead(ctx context.Context, dir, head string, plan *CheckPlan) string {
 	if head == "" {
 		return ""
 	}
@@ -278,8 +301,11 @@ type cachedBaselineFile struct {
 // serially); Update serializes concurrent writers to the same baseline file
 // across stores and processes via an advisory file lock.
 type BaselineStore struct {
-	ctx   context.Context
-	files map[string]cachedBaselineFile
+	ctx             context.Context
+	files           map[string]cachedBaselineFile
+	loadedDonorRoot string
+	loadedDonorHead string
+	loadedDonor     map[string]ModuleBaseline
 }
 
 var (
@@ -365,24 +391,62 @@ func (b *BaselineStore) donorBaseline(root, head string) map[string]ModuleBaseli
 	return data
 }
 
+func localBaselineMatchesHead(mb ModuleBaseline, projectRoot, head string) bool {
+	if head != "" {
+		return mb.effectiveGitHead() == head
+	}
+	return projectRoot == "" || mb.effectiveGitHead() == ""
+}
+
 // Load merges the donor worktree baseline (if compatible) with the current worktree's baseline.
+// In git repositories, local worktree records are scoped to the current HEAD commit so entries
+// written on another commit cannot suppress ripples after switching branches or commits.
 func (b *BaselineStore) Load(layout *ProjectLayout) map[string]ModuleBaseline {
 	if layout == nil {
 		return make(map[string]ModuleBaseline)
 	}
+	if b.ctx != nil && b.ctx.Err() != nil {
+		return make(map[string]ModuleBaseline)
+	}
 	wtRootDir := string(layout.OverlayRoot)
-	var donor, wt map[string]ModuleBaseline
+	var donorRoot string
 	if layout.DonorOverlayLib != "" {
 		if root := filepath.Dir(filepath.Dir(string(layout.DonorOverlayLib))); root != wtRootDir {
-			donor = b.donorBaseline(root, gitHeadCommit(b.ctx, layout.ProjectRoot))
+			donorRoot = root
 		}
 	}
+	var wt map[string]ModuleBaseline
 	if wtRootDir != "" {
 		wt, _ = b.readPath(filepath.Join(wtRootDir, "last_hashes.json"))
 	}
+	head := ""
+	if layout.ProjectRoot != "" && (donorRoot != "" || len(wt) > 0) {
+		head = gitHeadCommit(b.ctx, layout.ProjectRoot)
+		if b.ctx != nil && b.ctx.Err() != nil {
+			return make(map[string]ModuleBaseline)
+		}
+	}
+	var donor map[string]ModuleBaseline
+	if donorRoot != "" {
+		donor = b.donorBaseline(donorRoot, head)
+		if len(donor) > 0 {
+			b.loadedDonorRoot = donorRoot
+			b.loadedDonorHead = head
+			b.loadedDonor = donor
+		} else if b.loadedDonorRoot != donorRoot || b.loadedDonorHead != head {
+			b.loadedDonorRoot = ""
+			b.loadedDonorHead = ""
+			b.loadedDonor = nil
+		}
+	}
 	out := make(map[string]ModuleBaseline, max(len(donor), len(wt)))
 	maps.Copy(out, donor)
-	maps.Copy(out, wt)
+	for mod, mb := range wt {
+		if !localBaselineMatchesHead(mb, layout.ProjectRoot, head) {
+			continue
+		}
+		out[mod] = mb
+	}
 	return out
 }
 
@@ -401,6 +465,7 @@ func moduleBaselineEqual(a, b ModuleBaseline) bool {
 		a.PrivateExportHash == b.PrivateExportHash &&
 		a.AxiomDigest == b.AxiomDigest &&
 		a.SourceHash == b.SourceHash &&
+		a.GitHead == b.GitHead &&
 		a.CleanGitHead == b.CleanGitHead &&
 		maps.Equal(a.PrivateExportDeps, b.PrivateExportDeps) &&
 		maps.Equal(a.UpstreamExportHashes, b.UpstreamExportHashes) &&
@@ -408,8 +473,8 @@ func moduleBaselineEqual(a, b ModuleBaseline) bool {
 		maps.Equal(a.UpstreamSourceHashes, b.UpstreamSourceHashes)
 }
 
-func baselineMatches(prev ModuleBaseline, pm *PlannedModule, res ResolvedModuleArtifact, resolved map[string]ResolvedModuleArtifact, inspectsAxioms, printsProofs bool, cleanHead string) bool {
-	if prev.OleanExportHash != res.OleanExportHash || prev.PrivateExportHash != res.effectivePrivateExportHash() || prev.AxiomDigest != res.AxiomDigest || prev.SourceHash != effectiveSourceHash(pm, res) || prev.CleanGitHead != cleanHead {
+func baselineMatches(prev ModuleBaseline, pm *PlannedModule, res ResolvedModuleArtifact, resolved map[string]ResolvedModuleArtifact, inspectsAxioms, printsProofs bool, gitHead, cleanHead string) bool {
+	if prev.OleanExportHash != res.OleanExportHash || prev.PrivateExportHash != res.effectivePrivateExportHash() || prev.AxiomDigest != res.AxiomDigest || prev.SourceHash != effectiveSourceHash(pm, res) || prev.GitHead != gitHead || prev.CleanGitHead != cleanHead {
 		return false
 	}
 	privCount, expCount := 0, 0
@@ -512,7 +577,14 @@ func (b *BaselineStore) Update(
 	if !hasCandidate {
 		return
 	}
-	cleanHead := gitCleanHeadCommit(b.ctx, layout.ProjectRoot, plan)
+	head := gitHeadCommit(b.ctx, layout.ProjectRoot)
+	cleanHead := ""
+	if head != "" {
+		cleanHead = gitCleanHeadCommitForHead(b.ctx, layout.ProjectRoot, head, plan)
+	}
+	if b.ctx != nil && b.ctx.Err() != nil {
+		return
+	}
 	p := filepath.Join(wtRootDir, "last_hashes.json")
 	unlock, ok := lockBaselinePath(b.ctx, p)
 	if !ok {
@@ -520,11 +592,25 @@ func (b *BaselineStore) Update(
 	}
 	defer unlock()
 
-	existing, existed := b.readPath(p)
-	if !existed {
-		existing = make(map[string]ModuleBaseline)
-	}
+	rawExisting, existed := b.readPath(p)
+	existing := make(map[string]ModuleBaseline, len(rawExisting)+len(okMods))
 	dirty := false
+	pruned := false
+	for mod, mb := range rawExisting {
+		if !localBaselineMatchesHead(mb, layout.ProjectRoot, head) {
+			dirty = true
+			pruned = true
+			continue
+		}
+		existing[mod] = mb
+	}
+	if pruned && !plan.All {
+		cleanHead = ""
+	}
+	if dirty {
+		delete(b.files, p)
+	}
+	var updated map[string]bool
 	for _, lvl := range plan.Levels {
 		for _, pm := range lvl {
 			if !okMods[pm.Module] {
@@ -546,7 +632,7 @@ func (b *BaselineStore) Update(
 			inspectsAxioms := pm.InspectsAxioms || (!pm.HasAnalysis && getFallbackAn().InspectsAxioms)
 			printsProofs := pm.PrintsProofs || (!pm.HasAnalysis && getFallbackAn().PrintsProofs)
 			prev, hasPrev := existing[pm.Module]
-			if existed && hasPrev && baselineMatches(prev, &pm, res, resolved, inspectsAxioms, printsProofs, cleanHead) {
+			if existed && hasPrev && baselineMatches(prev, &pm, res, resolved, inspectsAxioms, printsProofs, head, cleanHead) {
 				continue
 			}
 			var upExp map[string]string
@@ -592,6 +678,7 @@ func (b *BaselineStore) Update(
 				UpstreamExportHashes: upExp,
 				UpstreamAxiomDigests: upAx,
 				UpstreamSourceHashes: upSrc,
+				GitHead:              head,
 				CleanGitHead:         cleanHead,
 			}
 			if existed && hasPrev && moduleBaselineEqual(prev, next) {
@@ -601,11 +688,41 @@ func (b *BaselineStore) Update(
 				delete(b.files, p)
 				dirty = true
 			}
+			if updated == nil {
+				updated = make(map[string]bool, len(okMods))
+			}
+			updated[pm.Module] = true
 			existing[pm.Module] = next
 		}
 	}
 	if !dirty {
 		return
+	}
+	if head != "" && layout.DonorOverlayLib != "" {
+		if donorRoot := filepath.Dir(filepath.Dir(string(layout.DonorOverlayLib))); donorRoot != wtRootDir {
+			donor := b.donorBaseline(donorRoot, head)
+			if len(donor) == 0 && b.loadedDonorRoot == donorRoot && b.loadedDonorHead == head {
+				donor = b.loadedDonor
+			}
+			if len(donor) > 0 {
+				materializedCleanHead := ""
+				if cleanHead == head {
+					materializedCleanHead = head
+				}
+				for mod, dmb := range donor {
+					if updated[mod] {
+						continue
+					}
+					if _, hasPrev := existing[mod]; hasPrev {
+						continue
+					}
+					cloned := cloneModuleBaseline(dmb)
+					cloned.GitHead = head
+					cloned.CleanGitHead = materializedCleanHead
+					existing[mod] = cloned
+				}
+			}
+		}
 	}
 	if err := fsutil.WriteJSONAtomic(p, existing); err != nil {
 		return

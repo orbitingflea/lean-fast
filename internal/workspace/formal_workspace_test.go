@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/orbitingflea/lean-fast/internal/fsutil"
 	"github.com/orbitingflea/lean-fast/internal/leanlex"
 )
 
@@ -184,39 +185,54 @@ func TestFormalWorkspaceBaseline(t *testing.T) {
 	donor := t.TempDir()
 	runGit(t, donor, "init")
 	runGit(t, donor, "commit", "--allow-empty", "-m", "old")
+	oldHead := runGit(t, donor, "rev-parse", "HEAD")
+	runGit(t, donor, "commit", "--allow-empty", "-m", "current")
+	curHead := runGit(t, donor, "rev-parse", "HEAD")
 	store := NewBaselineStore()
 	update := func(layout *ProjectLayout, name, hash string) {
 		plan := &CheckPlan{Levels: [][]PlannedModule{{{Module: name, HasAnalysis: true}}}}
 		store.Update(layout, plan, map[string]bool{name: true}, map[string]ResolvedModuleArtifact{name: {OleanExportHash: hash}})
 	}
-	// Each base-three digit selects a check at the current, prior or dirty revision.
 	var layouts [27]*ProjectLayout
 	for state := range layouts {
 		layouts[state] = &ProjectLayout{ProjectRoot: donor, OverlayRoot: OverlayDir(t.TempDir())}
-	}
-	writePhase := func(phase int) {
-		for state, layout := range layouts {
-			for _, name := range []string{"A", "B", "C"} {
-				if state%3 == phase {
-					update(layout, name, "donor-"+name)
-				}
-				state /= 3
+		rec := make(map[string]ModuleBaseline, 3)
+		s := state
+		for _, name := range []string{"A", "B", "C"} {
+			mb := ModuleBaseline{OleanExportHash: "donor-" + name}
+			switch s % 3 {
+			case 0:
+				mb.GitHead, mb.CleanGitHead = curHead, curHead
+			case 1:
+				mb.GitHead, mb.CleanGitHead = oldHead, oldHead
+			case 2:
+				mb.GitHead = curHead
 			}
+			rec[name] = mb
+			s /= 3
+		}
+		if err := fsutil.WriteJSONAtomic(filepath.Join(string(layouts[state].OverlayRoot), "last_hashes.json"), rec); err != nil {
+			t.Fatal(err)
 		}
 	}
-	writePhase(1)
-	runGit(t, donor, "commit", "--allow-empty", "-m", "current")
-	writePhase(0)
 	wt := filepath.Join(t.TempDir(), "wt")
 	runGit(t, donor, "worktree", "add", "--detach", wt)
 	child := &ProjectLayout{ProjectRoot: wt, OverlayRoot: OverlayDir(t.TempDir())}
 	update(child, "B", "local")
-	mustWriteFile(t, filepath.Join(donor, "Dirty.lean"), "def x := 1\n")
-	writePhase(2)
 	for state, layout := range layouts {
 		phases := [3]int{state % 3, state / 3 % 3, state / 9}
-		if len(store.Load(layout)) != 3 {
-			t.Fatalf("I10 checks=%v: incomplete donor baseline", phases)
+		wantLocal := map[string]string{}
+		for i, name := range []string{"A", "B", "C"} {
+			if phases[i] != 1 {
+				wantLocal[name] = "donor-" + name
+			}
+		}
+		gotLocal := map[string]string{}
+		for name, b := range store.Load(layout) {
+			gotLocal[name] = b.OleanExportHash
+		}
+		if !maps.Equal(gotLocal, wantLocal) {
+			t.Fatalf("I10 checks=%v: local Load %v want %v", phases, gotLocal, wantLocal)
 		}
 		child.DonorOverlayLib = OverlayLibDir(filepath.Join(string(layout.OverlayRoot), "lib", "lean"))
 		want := map[string]string{"B": "local"}
@@ -230,6 +246,49 @@ func TestFormalWorkspaceBaseline(t *testing.T) {
 		if !maps.Equal(got, want) {
 			t.Fatalf("I10 checks=%v: inherited %v want %v", phases, got, want)
 		}
+	}
+
+	// Updating at curHead prunes stale oldHead entries so returning to oldHead never loads a torn baseline.
+	pruneLayout := &ProjectLayout{ProjectRoot: wt, OverlayRoot: OverlayDir(t.TempDir())}
+	runGit(t, wt, "checkout", "--force", oldHead)
+	update(pruneLayout, "A", "old-A")
+	update(pruneLayout, "B", "old-B")
+	runGit(t, wt, "checkout", "--force", curHead)
+	update(pruneLayout, "B", "cur-B")
+	runGit(t, wt, "checkout", "--force", oldHead)
+	if gotOld := store.Load(pruneLayout); len(gotOld) != 0 {
+		t.Fatalf("I10 prune after branch switch back = %v, want empty", gotOld)
+	}
+	runGit(t, wt, "checkout", "--force", curHead)
+
+	// Updating child against the eligible clean donor (state == 0) materializes donor records locally
+	// even if the donor becomes dirty between Load and Update, while moving child to a new commit discards them.
+	matStore := NewBaselineStore()
+	matChild := &ProjectLayout{
+		ProjectRoot:     wt,
+		OverlayRoot:     OverlayDir(t.TempDir()),
+		DonorOverlayLib: OverlayLibDir(filepath.Join(string(layouts[0].OverlayRoot), "lib", "lean")),
+	}
+	if loaded := matStore.Load(matChild); len(loaded) != 3 {
+		t.Fatalf("I10 matChild initial Load = %v, want 3 entries", loaded)
+	}
+	if err := fsutil.WriteJSONAtomic(filepath.Join(string(layouts[0].OverlayRoot), "last_hashes.json"), map[string]ModuleBaseline{
+		"A": {OleanExportHash: "donor-A", GitHead: curHead},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	planB := &CheckPlan{Levels: [][]PlannedModule{{{Module: "B", HasAnalysis: true}}}}
+	matStore.Update(matChild, planB, map[string]bool{"B": true}, map[string]ResolvedModuleArtifact{"B": {OleanExportHash: "local"}})
+	gotMat := map[string]string{}
+	for name, b := range NewBaselineStore().Load(matChild) {
+		gotMat[name] = b.OleanExportHash
+	}
+	if !maps.Equal(gotMat, map[string]string{"A": "donor-A", "B": "local", "C": "donor-C"}) {
+		t.Fatalf("I10 materialized child after donor invalidation = %v, want A/B/C", gotMat)
+	}
+	runGit(t, wt, "commit", "--allow-empty", "-m", "next")
+	if gotNext := NewBaselineStore().Load(matChild); len(gotNext) != 0 {
+		t.Fatalf("I10 child after commit advance = %v, want empty", gotNext)
 	}
 }
 
