@@ -346,6 +346,18 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 			"abbrev K := Bool\nstructure S where\n  a : Nat\n@[ext] structure Box (α : Type) where\n  val : α\naxiom my_ext (x y : Box K) : x = y\nattribute [ext (iff := false)] S my_ext\n",
 			"abbrev K := Nat\nstructure S where\n  a : Nat\n@[ext] structure Box (α : Type) where\n  val : α\naxiom my_ext (x y : Box K) : x = y\nattribute [ext (iff := false)] S my_ext\n",
 			"theorem useExt (x y : Box Nat) (h : x.val = y.val) : x = y := by\n  ext\n  exact h\n"},
+		{"macro_multi_target_attribute_ext",
+			"abbrev K := Bool\nstructure S where\n  a : Nat\n@[ext] structure Box (α : Type) where\n  val : α\naxiom my_ext (x y : Box K) : x = y\nmacro \"mark_ext\" s:ident t:ident : command => `(attribute [ext (iff := false)] $s $t)\nmark_ext S my_ext\n",
+			"abbrev K := Nat\nstructure S where\n  a : Nat\n@[ext] structure Box (α : Type) where\n  val : α\naxiom my_ext (x y : Box K) : x = y\nmacro \"mark_ext\" s:ident t:ident : command => `(attribute [ext (iff := false)] $s $t)\nmark_ext S my_ext\n",
+			"theorem useExt (x y : Box Nat) (h : x.val = y.val) : x = y := by\n  ext\n  exact h\n"},
+		{"zero_arg_macro_attribute_ext",
+			"abbrev K := Bool\nstructure S where\n  a : Nat\n@[ext] structure Box (α : Type) where\n  val : α\naxiom my_ext (x y : Box K) : x = y\nmacro \"mark_my_ext\" : command => `(attribute [ext (iff := false)] S my_ext)\nmark_my_ext\n",
+			"abbrev K := Nat\nstructure S where\n  a : Nat\n@[ext] structure Box (α : Type) where\n  val : α\naxiom my_ext (x y : Box K) : x = y\nmacro \"mark_my_ext\" : command => `(attribute [ext (iff := false)] S my_ext)\nmark_my_ext\n",
+			"theorem useExt (x y : Box Nat) (h : x.val = y.val) : x = y := by\n  ext\n  exact h\n"},
+		{"mutual_underscore_named_simp_theorem",
+			"abbrev K := Bool\nopaque wrap (α : Type) (x : α) : α := x\naxiom wrap_eq (α : Type) (x : α) : wrap α x = x\nmutual\n  theorem t : True := trivial\n  @[simp] theorem t._rule (x : K) : wrap K x = x := wrap_eq K x\nend\n",
+			"abbrev K := Nat\nopaque wrap (α : Type) (x : α) : α := x\naxiom wrap_eq (α : Type) (x : α) : wrap α x = x\nmutual\n  theorem t : True := trivial\n  @[simp] theorem t._rule (x : K) : wrap K x = x := wrap_eq K x\nend\n",
+			"theorem useSimp (h : wrap Nat 0 = 1) : wrap Nat (0 + 0) = 1 := by\n  simp\n  exact h\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			proofs := make(map[string]string)
@@ -483,9 +495,64 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 		}
 	})
 
-	t.Run("attribute_irreducible_after_hashed_def_invalidates_downstream", func(t *testing.T) {
+	t.Run("named_section_does_not_alias_global_def", func(t *testing.T) {
 		proofs := make(map[string]string)
-		mkSrc := func(attrLine string) string {
+		mkSrc := func(val string) string {
+			return strings.Join([]string{
+				"def secName : Nat := " + val,
+				"section secName",
+				"  theorem insideSec : 1 + 1 = 2 := rfl",
+				"end secName",
+				"theorem afterSec : 2 + 2 = 4 := rfl",
+				"",
+			}, "\n")
+		}
+		r1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("1"))
+		if !r1.OK || r1.TheoremsTotal != 2 || len(proofs) < 2 {
+			t.Fatalf("v1 should pass and store 2 proofs, ok=%v total=%d stored=%d diags=%+v", r1.OK, r1.TheoremsTotal, len(proofs), r1.Diags)
+		}
+		r2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("2"))
+		if !r2.OK || r2.TheoremHits != 2 {
+			t.Fatalf("editing unrelated def sharing a section name must preserve both hits, ok=%v hits=%d diags=%+v", r2.OK, r2.TheoremHits, r2.Diags)
+		}
+	})
+
+	t.Run("attribute_irreducible_after_hashed_def_invalidates_downstream", func(t *testing.T) {
+		mkReducibleSrc := func(warmProof string) string {
+			return strings.Join([]string{
+				"def base : Nat := 1",
+				"class RedTag (n : Nat) : Prop where ok : True",
+				"instance : RedTag 1 := ⟨trivial⟩",
+				"theorem warm : True := " + warmProof,
+				"attribute [reducible] base",
+				"theorem useBase : RedTag base := inferInstance",
+				"",
+			}, "\n")
+		}
+		coldWarm := mkReducibleSrc("trivial")
+		touchBaseWarm := mkReducibleSrc("by\n  have : base = 1 := rfl\n  trivial")
+
+		phase1Proofs := make(map[string]string)
+		if r := runWorkerCheckWithProofCache(t, ctx, binPath, tc, phase1Proofs, nil, coldWarm); !r.OK || r.TheoremsTotal != 2 || len(phase1Proofs) < 2 {
+			t.Fatalf("phase1 seed failed: ok=%v total=%d stored=%d diags=%+v", r.OK, r.TheoremsTotal, len(phase1Proofs), r.Diags)
+		}
+		if r := runWorkerCheckWithProofCache(t, ctx, binPath, tc, phase1Proofs, nil, touchBaseWarm); !r.OK || r.TheoremHits != 1 {
+			t.Fatalf("phase1 warm populate expected 1 hit (useBase), ok=%v hits=%d diags=%+v", r.OK, r.TheoremHits, r.Diags)
+		}
+		if r := runWorkerCheckWithProofCache(t, ctx, binPath, tc, phase1Proofs, nil, touchBaseWarm); !r.OK || r.TheoremHits != 2 {
+			t.Fatalf("phase1 replay after attribute [reducible] must reset loop memo so both theorems hit, ok=%v hits=%d diags=%+v", r.OK, r.TheoremHits, r.Diags)
+		}
+
+		phase2Proofs := make(map[string]string)
+		if r := runWorkerCheckWithProofCache(t, ctx, binPath, tc, phase2Proofs, nil, touchBaseWarm); !r.OK || r.TheoremsTotal != 2 || len(phase2Proofs) < 2 {
+			t.Fatalf("phase2 seed failed: ok=%v total=%d stored=%d diags=%+v", r.OK, r.TheoremsTotal, len(phase2Proofs), r.Diags)
+		}
+		if r := runWorkerCheckWithProofCache(t, ctx, binPath, tc, phase2Proofs, nil, coldWarm); !r.OK || r.TheoremHits != 1 {
+			t.Fatalf("phase2 store after attribute [reducible] must reset phase2 memo so useBase hits, ok=%v hits=%d diags=%+v", r.OK, r.TheoremHits, r.Diags)
+		}
+
+		irredProofs := make(map[string]string)
+		mkIrredSrc := func(attrLine string) string {
 			return strings.Join([]string{
 				"def base : Nat := 1",
 				"theorem warmBase : base = 1 := rfl",
@@ -494,11 +561,11 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 				"",
 			}, "\n")
 		}
-		r1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("def pad : Nat := 0"))
-		if !r1.OK || r1.TheoremsTotal != 2 || len(proofs) < 2 {
-			t.Fatalf("initial run should pass and store both proofs, ok=%v total=%d stored=%d diags=%+v", r1.OK, r1.TheoremsTotal, len(proofs), r1.Diags)
+		r1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, irredProofs, nil, mkIrredSrc("def pad : Nat := 0"))
+		if !r1.OK || r1.TheoremsTotal != 2 || len(irredProofs) < 2 {
+			t.Fatalf("initial run should pass and store both proofs, ok=%v total=%d stored=%d diags=%+v", r1.OK, r1.TheoremsTotal, len(irredProofs), r1.Diags)
 		}
-		r2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("attribute [irreducible] base"))
+		r2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, irredProofs, nil, mkIrredSrc("attribute [irreducible] base"))
 		if r2.OK || r2.TheoremHits != 1 {
 			t.Fatalf("attribute [irreducible] must invalidate useBase while reusing warmBase, got ok=%v hits=%d diags=%+v", r2.OK, r2.TheoremHits, r2.Diags)
 		}
