@@ -9,7 +9,7 @@
 - **Reuse verified theorem proofs.** We use a theorem-level cache instead of only a file-level cache like `lake`, so unchanged theorems in an edited file are reused across runs instead of re-checking the whole file.
 - **Share dependencies.** Multiple git worktrees of the same repository share dependencies in the main checkout instead of copying them.
 - **Fine-grained dependency fetching.** When you only use a small module from Mathlib, `lean-fast` fetches only that module and what it imports instead of the whole Mathlib, saving disk space.
-- **Machine-wide concurrency and memory limits.** Checkers across the machine share one centralized concurrency control (`host.json` or `LEAN_FAST_*` environment variables), keeping total claimed RAM reservations across active checkers under the configured host limit. Each project (`.proof-memory.json`) or `check` run (`--max-ram-mb`) can declare its own per-file memory limit so concurrency control adapts per workload (runtime private RAM termination runs on Linux; on macOS and FreeBSD this limits reservation budgeting only).
+- **Machine-wide concurrency and memory limits.** Checkers across the machine share one centralized concurrency control (`host.json` or `LEAN_FAST_*` environment variables), keeping total claimed RAM reservations across active checkers under the configured host limit. Each project (`.proof-memory.json`) or `check` run (`--max-ram-mb`) can declare its own per-file memory limit so concurrency control adapts per workload, backed by runtime private RAM termination on Linux.
 
 ## Getting started
 

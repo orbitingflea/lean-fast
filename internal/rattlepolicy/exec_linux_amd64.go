@@ -13,7 +13,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -45,12 +44,11 @@ const (
 )
 
 var (
-	binMu       sync.Mutex
-	memfdFD     int = -1
-	binExecPath string
-	usingMemfd  bool
-	workerSem   = make(chan struct{}, poolCapacity)
-	workerPool  = make(chan *worker, poolCapacity)
+	memfdMu    sync.Mutex
+	memfdFD    int = -1
+	memfdPath  string
+	workerSem  = make(chan struct{}, poolCapacity)
+	workerPool = make(chan *worker, poolCapacity)
 )
 
 type worker struct {
@@ -62,149 +60,89 @@ type worker struct {
 	closeOnce sync.Once
 }
 
-func materializeTempBinary() (string, error) {
-	sum := sha256.Sum256(policyBinary)
-	hexSum := hex.EncodeToString(sum[:])
-	dst := filepath.Join(os.TempDir(), fmt.Sprintf("lean-fast-policy-%d-%s", os.Geteuid(), hexSum[:16]))
-	if data, err := os.ReadFile(dst); err == nil {
-		if sha256.Sum256(data) == sum {
-			_ = os.Chmod(dst, 0o700)
-			return dst, nil
-		}
+func binaryPath() (string, error) {
+	memfdMu.Lock()
+	defer memfdMu.Unlock()
+	if memfdPath != "" {
+		return memfdPath, nil
 	}
-	tmp, err := os.CreateTemp(os.TempDir(), "lean-fast-policy-*.tmp")
-	if err != nil {
-		return "", fmt.Errorf("rattlepolicy: create temp binary: %w", err)
-	}
-	tmpPath := tmp.Name()
-	if _, err := tmp.Write(policyBinary); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return "", fmt.Errorf("rattlepolicy: write temp binary: %w", err)
-	}
-	if err := tmp.Chmod(0o700); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return "", fmt.Errorf("rattlepolicy: chmod temp binary: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", fmt.Errorf("rattlepolicy: close temp binary: %w", err)
-	}
-	if err := os.Rename(tmpPath, dst); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", fmt.Errorf("rattlepolicy: rename temp binary: %w", err)
-	}
-	return dst, nil
-}
-
-func binaryPath(forceTemp bool) (string, bool, error) {
-	binMu.Lock()
-	defer binMu.Unlock()
-	if binExecPath != "" && (!forceTemp || !usingMemfd) {
-		return binExecPath, usingMemfd, nil
-	}
-	if !forceTemp {
-		name := append([]byte("lean_fast_policy"), 0)
-		// Request MFD_EXEC on Linux 6.3+ so hosts with vm.memfd_noexec=1 allow
-		// executing the sealed memfd; fall back on older kernels returning EINVAL.
-		fd, _, errno := syscall.Syscall(
+	name := append([]byte("lean_fast_policy"), 0)
+	// Request MFD_EXEC on Linux 6.3+ so hosts with vm.memfd_noexec=1 allow
+	// executing the sealed memfd without writing to disk; fall back on older
+	// kernels returning EINVAL.
+	fd, _, errno := syscall.Syscall(
+		sysMemfdCreate,
+		uintptr(unsafe.Pointer(&name[0])),
+		uintptr(mfdCloexec|mfdAllowSealing|mfdExec),
+		0,
+	)
+	if errno == syscall.EINVAL {
+		fd, _, errno = syscall.Syscall(
 			sysMemfdCreate,
 			uintptr(unsafe.Pointer(&name[0])),
-			uintptr(mfdCloexec|mfdAllowSealing|mfdExec),
+			uintptr(mfdCloexec|mfdAllowSealing),
 			0,
 		)
-		if errno == syscall.EINVAL {
-			fd, _, errno = syscall.Syscall(
-				sysMemfdCreate,
-				uintptr(unsafe.Pointer(&name[0])),
-				uintptr(mfdCloexec|mfdAllowSealing),
-				0,
-			)
-		}
-		if errno == 0 {
-			ifd := int(fd)
-			written := 0
-			for written < len(policyBinary) {
-				n, err := syscall.Write(ifd, policyBinary[written:])
-				if err == syscall.EINTR {
-					continue
-				}
-				if err != nil {
-					_ = syscall.Close(ifd)
-					return "", false, fmt.Errorf("rattlepolicy: write memfd: %w", err)
-				}
-				written += n
-			}
-			_, _, sealErr := syscall.Syscall(syscall.SYS_FCNTL, fd, uintptr(fAddSeals), uintptr(fSealAll))
-			if sealErr != 0 {
-				_ = syscall.Close(ifd)
-				return "", false, fmt.Errorf("rattlepolicy: seal memfd: %w", sealErr)
-			}
-			memfdFD = ifd
-			binExecPath = "/proc/self/fd/" + strconv.Itoa(ifd)
-			usingMemfd = true
-			return binExecPath, true, nil
-		}
-		if errno != syscall.EPERM && errno != syscall.EACCES {
-			return "", false, fmt.Errorf("rattlepolicy: memfd_create: %w", errno)
-		}
 	}
-	if memfdFD >= 0 {
-		_ = syscall.Close(memfdFD)
-		memfdFD = -1
+	if errno != 0 {
+		return "", fmt.Errorf("rattlepolicy: memfd_create: %w", errno)
 	}
-	p, err := materializeTempBinary()
-	if err != nil {
-		return "", false, err
+	ifd := int(fd)
+	written := 0
+	for written < len(policyBinary) {
+		n, err := syscall.Write(ifd, policyBinary[written:])
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			_ = syscall.Close(ifd)
+			return "", fmt.Errorf("rattlepolicy: write memfd: %w", err)
+		}
+		written += n
 	}
-	binExecPath = p
-	usingMemfd = false
-	return binExecPath, false, nil
+	_, _, sealErr := syscall.Syscall(syscall.SYS_FCNTL, fd, uintptr(fAddSeals), uintptr(fSealAll))
+	if sealErr != 0 {
+		_ = syscall.Close(ifd)
+		return "", fmt.Errorf("rattlepolicy: seal memfd: %w", sealErr)
+	}
+	memfdFD = ifd
+	memfdPath = "/proc/self/fd/" + strconv.Itoa(ifd)
+	return memfdPath, nil
 }
 
 func startWorker() (*worker, error) {
-	forceTemp := false
-	for range 2 {
-		bin, isMemfd, err := binaryPath(forceTemp)
-		if err != nil {
-			return nil, err
-		}
-		inR, inW, err := os.Pipe()
-		if err != nil {
-			return nil, err
-		}
-		outR, outW, err := os.Pipe()
-		if err != nil {
-			_ = inR.Close()
-			_ = inW.Close()
-			return nil, err
-		}
-		cmd := exec.Command(bin)
-		cmd.Stdin = inR
-		cmd.Stdout = outW
-		if err := cmd.Start(); err != nil {
-			_ = inR.Close()
-			_ = inW.Close()
-			_ = outR.Close()
-			_ = outW.Close()
-			// Fall back from memfd when vm.memfd_noexec=2 blocks execve.
-			if isMemfd && !forceTemp && (errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM)) {
-				forceTemp = true
-				continue
-			}
-			return nil, err
-		}
-		_ = inR.Close()
-		_ = outW.Close()
-		return &worker{
-			cmd:    cmd,
-			stdin:  inW,
-			stdout: outR,
-			reader: bufio.NewReaderSize(outR, 8192),
-		}, nil
+	bin, err := binaryPath()
+	if err != nil {
+		return nil, err
 	}
-	return nil, errors.New("rattlepolicy: failed to start policy worker")
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		_ = inR.Close()
+		_ = inW.Close()
+		return nil, err
+	}
+	cmd := exec.Command(bin)
+	cmd.Stdin = inR
+	cmd.Stdout = outW
+	if err := cmd.Start(); err != nil {
+		_ = inR.Close()
+		_ = inW.Close()
+		_ = outR.Close()
+		_ = outW.Close()
+		return nil, err
+	}
+	_ = inR.Close()
+	_ = outW.Close()
+	return &worker{
+		cmd:    cmd,
+		stdin:  inW,
+		stdout: outR,
+		reader: bufio.NewReaderSize(outR, 8192),
+	}, nil
 }
 
 func (w *worker) roundTrip(req string) (string, error) {
