@@ -488,12 +488,14 @@ func (s *BaselineSnapshot) ensureRevGraph() {
 		}
 	}
 	for mod, rec := range s.file.Modules {
-		seenAll := make(map[string]struct{}, len(rec.LocalDeps))
+		seenAll := make(map[string]struct{}, len(rec.LocalDeps)+len(rec.ImportAllDeps))
 		seenPriv := make(map[string]struct{}, len(rec.ImportAllDeps))
 		addEdges(s.revAll, seenAll, mod, rec.LocalDeps)
+		addEdges(s.revAll, seenAll, mod, rec.ImportAllDeps)
 		addEdges(s.revImportAll, seenPriv, mod, rec.ImportAllDeps)
 		for _, sp := range rec.DepsHistory {
 			addEdges(s.revAll, seenAll, mod, sp.LocalDeps)
+			addEdges(s.revAll, seenAll, mod, sp.ImportAllDeps)
 			addEdges(s.revImportAll, seenPriv, mod, sp.ImportAllDeps)
 		}
 	}
@@ -1260,7 +1262,7 @@ func gcBaselineFile(f *baselineFile) {
 				w := bit / 64
 				m := uint64(1) << (bit % 64)
 				for _, d := range rec.LocalDeps {
-					if len(rec.ImportAllDeps) > 0 && slices.Contains(rec.ImportAllDeps, d) {
+					if rec.UpstreamExportHashes[d] != "" || (len(rec.ImportAllDeps) > 0 && slices.Contains(rec.ImportAllDeps, d)) {
 						continue
 					}
 					dID, ok := modToID[d]

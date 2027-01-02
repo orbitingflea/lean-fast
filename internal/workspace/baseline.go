@@ -564,6 +564,10 @@ func classifyBaselinePrivateDeps(pm *PlannedModule, canonLocalDeps []string) (al
 	return false, importAllDeps, true
 }
 
+func isPrivateExportDep(pm *PlannedModule, depMod string) bool {
+	return pm != nil && (!pm.Header.IsModule || pm.PrivateExportDeps[depMod])
+}
+
 func snapshotMatchesModule(
 	snap *BaselineSnapshot,
 	prev baselineRecord,
@@ -583,7 +587,7 @@ func snapshotMatchesModule(
 	}
 	expDeps := make(map[string]bool, len(info.localDeps)+len(pm.PrivateExportDeps))
 	for _, d := range info.localDeps {
-		expDeps[d] = pm.PrivateExportDeps[d]
+		expDeps[d] = isPrivateExportDep(pm, d)
 	}
 	for d, isPriv := range pm.PrivateExportDeps {
 		if isPriv {
@@ -779,8 +783,15 @@ func snapshotMatchesModule(
 	}
 	if prev.CheckedGen == 0 {
 		privCount := 0
-		for _, v := range pm.PrivateExportDeps {
-			if v {
+		for d, isPriv := range expDeps {
+			if !isPriv {
+				continue
+			}
+			if pm.PrivateExportDeps[d] {
+				privCount++
+				continue
+			}
+			if dr, ok := resolved[d]; ok && EffectiveUpstreamExportHash(pm, d, dr) != "" {
 				privCount++
 			}
 		}
@@ -984,7 +995,7 @@ func (b *BaselineStore) Update(
 	completePlan := make(map[string]bool, totalPlanned)
 	for _, mod := range orderedMods {
 		info := infos[mod]
-		ok := !(len(info.localDeps) == 0 && len(info.pm.TransitiveDeps) > 0)
+		ok := info.hasRes && !(len(info.localDeps) == 0 && len(info.pm.TransitiveDeps) > 0)
 		if ok {
 			for _, d := range info.localDeps {
 				if !completePlan[d] {
@@ -1312,10 +1323,6 @@ func (b *BaselineStore) Update(
 		for dep := range neededDeps {
 			resD, hasResD := resolved[dep]
 			if !hasResD {
-				if prev, exists := nextFile.Modules[dep]; exists &&
-					(prev.OleanExportHash != "" || prev.PrivateExportHash != "" || prev.AxiomDigest != "" || prev.SourceHash != "") {
-					divergentVerifiedDepGraph[dep] = true
-				}
 				continue
 			}
 			dInfo, hasPlan := infos[dep]
@@ -1440,7 +1447,7 @@ func (b *BaselineStore) Update(
 								nextRec.UpstreamExportHashes = make(map[string]string)
 							}
 							nextRec.UpstreamExportHashes[d] = h
-							if pm.PrivateExportDeps[d] {
+							if isPrivateExportDep(pm, d) {
 								if nextRec.PrivateExportDeps == nil {
 									nextRec.PrivateExportDeps = make(map[string]bool)
 								}
