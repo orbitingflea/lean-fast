@@ -15,7 +15,7 @@ import (
 )
 
 // FastMetaSchemaVersion is the current `.fastmeta` JSON schema version.
-const FastMetaSchemaVersion = 11
+const FastMetaSchemaVersion = 12
 
 // ModuleArtifactBase returns `<libDir>/<mod/path>.olean`.
 func ModuleArtifactBase(libDir, mod string) string {
@@ -293,7 +293,7 @@ func computeModuleCASKeyBase(
 	h := fsutil.AcquireFramedSHA256()
 	defer h.Release()
 
-	h.WriteFramedString("LFMODCAS12")
+	h.WriteFramedString("LFMODCAS13")
 	h.WriteFramed(tcDigest[:])
 	h.WriteFramedString(pkgName)
 	h.WriteFramedString(pm.Module)
@@ -329,7 +329,7 @@ func computeModuleCASKeyBase(
 func (b moduleCASKeyBase) keyFor(needsRuntimeIR, needsBackendCompile, requireUnstubbed bool) string {
 	h := fsutil.AcquireFramedSHA256()
 	defer h.Release()
-	h.WriteFramedString("LFMODCAS12_FLAGS")
+	h.WriteFramedString("LFMODCAS13_FLAGS")
 	h.WriteFramedString(b.baseHex)
 	h.WriteFramedBool(needsRuntimeIR)
 	h.WriteFramedBool(needsBackendCompile)

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -19,14 +20,15 @@ import (
 )
 
 type workerCheckResp struct {
-	Op            string   `json:"op"`
-	ReqID         int      `json:"req_id"`
-	OK            bool     `json:"ok"`
-	Cancelled     bool     `json:"cancelled"`
-	TheoremsTotal int      `json:"theorems_total"`
-	TheoremHits   int      `json:"theorem_hits"`
-	AxiomDigest   string   `json:"axiom_digest"`
-	OleanParts    []string `json:"olean_parts"`
+	Op                   string   `json:"op"`
+	ReqID                int      `json:"req_id"`
+	OK                   bool     `json:"ok"`
+	Cancelled            bool     `json:"cancelled"`
+	TheoremsTotal        int      `json:"theorems_total"`
+	TheoremHits          int      `json:"theorem_hits"`
+	ModuleAutomationHash string   `json:"module_automation_hash"`
+	AxiomDigest          string   `json:"axiom_digest"`
+	OleanParts           []string `json:"olean_parts"`
 	StoredProofs  []struct {
 		Key     string `json:"key"`
 		Payload string `json:"payload"`
@@ -328,6 +330,22 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 			"structure Box where\n  val : Nat\ndef helper : Nat := 1\ninstance : HAdd Box Nat Box := ⟨fun b n => ⟨b.val + n + helper⟩⟩\n",
 			"structure Box where\n  val : Nat\ndef helper : Nat := 2\ninstance : HAdd Box Nat Box := ⟨fun b n => ⟨b.val + n + helper⟩⟩\n",
 			"theorem useGuard : True := by\n  guard_expr (Box.mk 0 + 0).val =~ 1\n  trivial\n"},
+		{"abbrev_instance_override",
+			"abbrev Key := Bool\nclass Foo (α : Type) where x : Nat\ninstance instBase : Foo Nat := ⟨0⟩\ninstance instOverride : Foo Key := ⟨1⟩\n",
+			"abbrev Key := Nat\nclass Foo (α : Type) where x : Nat\ninstance instBase : Foo Nat := ⟨0⟩\ninstance instOverride : Foo Key := ⟨1⟩\n",
+			"theorem useInst : (0 : Nat) = 0 := by\n  have h : Foo.x Nat = 0 := rfl\n  exact h\n"},
+		{"abbrev_simp_theorem",
+			"abbrev K := Bool\nopaque wrap (α : Type) (x : α) : α := x\naxiom wrap_eq (α : Type) (x : α) : wrap α x = x\n@[simp] theorem simp_wrap (x : K) : wrap K x = x := wrap_eq K x\n",
+			"abbrev K := Nat\nopaque wrap (α : Type) (x : α) : α := x\naxiom wrap_eq (α : Type) (x : α) : wrap α x = x\n@[simp] theorem simp_wrap (x : K) : wrap K x = x := wrap_eq K x\n",
+			"theorem useSimp (h : wrap Nat 0 = 1) : wrap Nat (0 + 0) = 1 := by\n  simp\n  exact h\n"},
+		{"abbrev_attribute_simp",
+			"abbrev K := Bool\nopaque wrap (α : Type) (x : α) : α := x\naxiom wrap_eq (α : Type) (x : α) : wrap α x = x\ntheorem simp_wrap (x : K) : wrap K x = x := wrap_eq K x\nattribute [simp] simp_wrap\n",
+			"abbrev K := Nat\nopaque wrap (α : Type) (x : α) : α := x\naxiom wrap_eq (α : Type) (x : α) : wrap α x = x\ntheorem simp_wrap (x : K) : wrap K x = x := wrap_eq K x\nattribute [simp] simp_wrap\n",
+			"theorem useAttrSimp (h : wrap Nat 0 = 1) : wrap Nat (0 + 0) = 1 := by\n  simp\n  exact h\n"},
+		{"multi_target_attribute_ext",
+			"abbrev K := Bool\nstructure S where\n  a : Nat\n@[ext] structure Box (α : Type) where\n  val : α\naxiom my_ext (x y : Box K) : x = y\nattribute [ext (iff := false)] S my_ext\n",
+			"abbrev K := Nat\nstructure S where\n  a : Nat\n@[ext] structure Box (α : Type) where\n  val : α\naxiom my_ext (x y : Box K) : x = y\nattribute [ext (iff := false)] S my_ext\n",
+			"theorem useExt (x y : Box Nat) (h : x.val = y.val) : x = y := by\n  ext\n  exact h\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			proofs := make(map[string]string)
@@ -337,14 +355,266 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 			if r := check(test.before); !r.OK || len(proofs) == 0 {
 				t.Fatalf("expected a stored proof, got %+v", r.Diags)
 			}
-			if r := check(test.before + "def Other.plusOne (n : Nat) := n + 3\n"); !r.OK || r.TheoremHits != 1 {
-				t.Fatalf("expected a cache hit after unrelated edit, got hits=%d diags=%+v", r.TheoremHits, r.Diags)
+			if r := check(test.before + "def Other.plusOne (n : Nat) := n + 3\n"); !r.OK || r.TheoremHits != r.TheoremsTotal {
+				t.Fatalf("expected all %d theorem(s) to hit cache after unrelated edit, got hits=%d diags=%+v", r.TheoremsTotal, r.TheoremHits, r.Diags)
 			}
 			if r := check(test.after); r.OK || r.TheoremHits != 0 {
 				t.Fatalf("expected proof to fail, got ok=%v hits=%d", r.OK, r.TheoremHits)
 			}
 		})
 	}
+
+	t.Run("abbrev_simp_proof_only_edit_preserves_downstream_hit", func(t *testing.T) {
+		proofs := make(map[string]string)
+		mkSrc := func(proofBody string) string {
+			return strings.Join([]string{
+				"abbrev K := Bool",
+				"opaque wrap (α : Type) (x : α) : α := x",
+				"axiom wrap_eq (α : Type) (x : α) : wrap α x = x",
+				"@[simp] theorem simp_wrap (x : K) : wrap K x = x := " + proofBody,
+				"theorem useSimp (h : wrap Nat 0 = 1) : wrap Nat (0 + 0) = 1 := by",
+				"  simp",
+				"  exact h",
+				"",
+			}, "\n")
+		}
+		r1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("wrap_eq K x"))
+		if !r1.OK || r1.TheoremsTotal != 2 || len(proofs) < 2 {
+			t.Fatalf("v1 should pass and store 2 proofs, ok=%v total=%d stored=%d diags=%+v", r1.OK, r1.TheoremsTotal, len(proofs), r1.Diags)
+		}
+		r2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("by exact wrap_eq K x"))
+		if !r2.OK || r2.TheoremHits != 1 {
+			t.Fatalf("proof-only edit of @[simp] theorem should preserve downstream hit, ok=%v hits=%d diags=%+v", r2.OK, r2.TheoremHits, r2.Diags)
+		}
+	})
+
+	t.Run("plain_theorem_def_edit_preserves_unrelated_downstream_hits", func(t *testing.T) {
+		proofs := make(map[string]string)
+		mkSrc := func(body string) string {
+			return strings.Join([]string{
+				"def helper (n : Nat) : Nat := " + body,
+				"theorem t1 : helper 0 = 1 := by",
+				"  unfold helper",
+				"  rfl",
+				"theorem t2 : 2 + 2 = 4 := by rfl",
+				"theorem t3 : 3 + 3 = 6 := by rfl",
+				"theorem t4 : 4 + 4 = 8 := by rfl",
+				"",
+			}, "\n")
+		}
+		r1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("n + 1"))
+		if !r1.OK || r1.TheoremsTotal != 4 || len(proofs) < 4 {
+			t.Fatalf("v1 should pass and store 4 proofs, ok=%v total=%d stored=%d diags=%+v", r1.OK, r1.TheoremsTotal, len(proofs), r1.Diags)
+		}
+		r2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("1 + n"))
+		if !r2.OK || r2.TheoremHits != 3 {
+			t.Fatalf("editing def used only in plain non-rfl theorem should preserve 3 downstream hits, ok=%v hits=%d diags=%+v", r2.OK, r2.TheoremHits, r2.Diags)
+		}
+		if r1.ModuleAutomationHash != r2.ModuleAutomationHash {
+			t.Fatalf("plain non-rfl theorem edit should not change module_automation_hash (%s != %s)", r1.ModuleAutomationHash, r2.ModuleAutomationHash)
+		}
+	})
+
+	t.Run("structure_local_binder_does_not_alias_global_def", func(t *testing.T) {
+		proofs := make(map[string]string)
+		mkSrc := func(val string) string {
+			return strings.Join([]string{
+				"def n : Nat := " + val,
+				"structure S (n : Nat) where",
+				"  v : Fin n",
+				"theorem unrelated : 1 + 1 = 2 := rfl",
+				"",
+			}, "\n")
+		}
+		r1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("1"))
+		if !r1.OK || r1.TheoremsTotal != 1 || len(proofs) == 0 {
+			t.Fatalf("v1 should pass and store proof, ok=%v total=%d stored=%d diags=%+v", r1.OK, r1.TheoremsTotal, len(proofs), r1.Diags)
+		}
+		r2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("2"))
+		if !r2.OK || r2.TheoremHits != 1 {
+			t.Fatalf("editing unrelated global def shadowed by structure binder must preserve hit, ok=%v hits=%d diags=%+v", r2.OK, r2.TheoremHits, r2.Diags)
+		}
+	})
+
+	t.Run("dense_mutual_clique_does_not_stall_worker", func(t *testing.T) {
+		proofs := make(map[string]string)
+		src := strings.Join([]string{
+			"mutual",
+			"  unsafe def c0 : Nat → Nat | 0 => 0 | n + 1 => c1 n + c2 n + c3 n + c4 n + c5 n + c6 n + c7 n + c8 n + c9 n + c10 n",
+			"  unsafe def c1 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c2 n + c3 n + c4 n + c5 n + c6 n + c7 n + c8 n + c9 n + c10 n",
+			"  unsafe def c2 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c3 n + c4 n + c5 n + c6 n + c7 n + c8 n + c9 n + c10 n",
+			"  unsafe def c3 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c2 n + c4 n + c5 n + c6 n + c7 n + c8 n + c9 n + c10 n",
+			"  unsafe def c4 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c2 n + c3 n + c5 n + c6 n + c7 n + c8 n + c9 n + c10 n",
+			"  unsafe def c5 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c2 n + c3 n + c4 n + c6 n + c7 n + c8 n + c9 n + c10 n",
+			"  unsafe def c6 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c2 n + c3 n + c4 n + c5 n + c7 n + c8 n + c9 n + c10 n",
+			"  unsafe def c7 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c2 n + c3 n + c4 n + c5 n + c6 n + c8 n + c9 n + c10 n",
+			"  unsafe def c8 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c2 n + c3 n + c4 n + c5 n + c6 n + c7 n + c9 n + c10 n",
+			"  unsafe def c9 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c2 n + c3 n + c4 n + c5 n + c6 n + c7 n + c8 n + c10 n",
+			"  unsafe def c10 : Nat → Nat | 0 => 0 | n + 1 => c0 n + c1 n + c2 n + c3 n + c4 n + c5 n + c6 n + c7 n + c8 n + c9 n",
+			"end",
+			"theorem afterClique : 1 + 1 = 2 := rfl",
+			"",
+		}, "\n")
+		cliqueCtx, cliqueCancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cliqueCancel()
+		r1 := runWorkerCheckWithProofCache(t, cliqueCtx, binPath, tc, proofs, nil, src)
+		if !r1.OK || r1.TheoremsTotal != 1 {
+			t.Fatalf("dense mutual clique should complete cleanly, ok=%v total=%d diags=%+v", r1.OK, r1.TheoremsTotal, r1.Diags)
+		}
+	})
+
+	t.Run("instance_chain_reuses_merkle_memo_without_quadratic_blowup", func(t *testing.T) {
+		proofs := make(map[string]string)
+		var b strings.Builder
+		b.WriteString("class Tag (n : Nat) where val : Nat\n")
+		b.WriteString("def d0 : Nat := 1\n")
+		for i := 1; i <= 80; i++ {
+			fmt.Fprintf(&b, "def d%d : Nat := d%d + 1\n", i, i-1)
+		}
+		for i := 1; i <= 80; i++ {
+			fmt.Fprintf(&b, "instance inst%d : Tag %d := ⟨d80⟩\n", i, i)
+		}
+		b.WriteString("theorem useChain : (Tag.val 80) = d80 := rfl\n")
+		chainCtx, chainCancel := context.WithTimeout(ctx, 20*time.Second)
+		defer chainCancel()
+		r1 := runWorkerCheckWithProofCache(t, chainCtx, binPath, tc, proofs, nil, b.String())
+		if !r1.OK || r1.TheoremsTotal != 1 {
+			t.Fatalf("instance chain should complete cleanly, ok=%v total=%d diags=%+v", r1.OK, r1.TheoremsTotal, r1.Diags)
+		}
+	})
+
+	t.Run("attribute_irreducible_after_hashed_def_invalidates_downstream", func(t *testing.T) {
+		proofs := make(map[string]string)
+		mkSrc := func(attrLine string) string {
+			return strings.Join([]string{
+				"def base : Nat := 1",
+				"theorem warmBase : base = 1 := rfl",
+				attrLine,
+				"theorem useBase : base = 1 := rfl",
+				"",
+			}, "\n")
+		}
+		r1 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("def pad : Nat := 0"))
+		if !r1.OK || r1.TheoremsTotal != 2 || len(proofs) < 2 {
+			t.Fatalf("initial run should pass and store both proofs, ok=%v total=%d stored=%d diags=%+v", r1.OK, r1.TheoremsTotal, len(proofs), r1.Diags)
+		}
+		r2 := runWorkerCheckWithProofCache(t, ctx, binPath, tc, proofs, nil, mkSrc("attribute [irreducible] base"))
+		if r2.OK || r2.TheoremHits != 1 {
+			t.Fatalf("attribute [irreducible] must invalidate useBase while reusing warmBase, got ok=%v hits=%d diags=%+v", r2.OK, r2.TheoremHits, r2.Diags)
+		}
+	})
+
+	t.Run("cross_module_abbrev_instance_invalidates_downstream", func(t *testing.T) {
+		for _, tcCase := range []struct {
+			name   string
+			modA   func(keyType string) string
+			modB   string
+			expectAModAutoChange bool
+		}{
+			{
+				name: "instance_in_upstream_module",
+				modA: func(keyType string) string {
+					return strings.Join([]string{
+						"abbrev Key := " + keyType,
+						"class Foo (α : Type) where x : Nat",
+						"instance instBase : Foo Nat := ⟨0⟩",
+						"instance instOverride : Foo Key := ⟨1⟩",
+						"",
+					}, "\n")
+				},
+				modB: strings.Join([]string{
+					"import UpMod",
+					"def dummy := 0",
+					"theorem useUp : (0 : Nat) = 0 := by",
+					"  have h : Foo.x Nat = 0 := rfl",
+					"  exact h",
+					"",
+				}, "\n"),
+				expectAModAutoChange: true,
+			},
+			{
+				name: "abbrev_in_upstream_instance_in_downstream",
+				modA: func(keyType string) string {
+					return "abbrev Key := " + keyType + "\n"
+				},
+				modB: strings.Join([]string{
+					"import UpMod",
+					"class Foo (α : Type) where x : Nat",
+					"instance instBase : Foo Nat := ⟨0⟩",
+					"instance instOverride : Foo Key := ⟨1⟩",
+					"theorem useDown : (0 : Nat) = 0 := by",
+					"  have h : Foo.x Nat = 0 := rfl",
+					"  exact h",
+					"",
+				}, "\n"),
+				expectAModAutoChange: false,
+			},
+		} {
+			t.Run(tcCase.name, func(t *testing.T) {
+				proofs := make(map[string]string)
+				checkPair := func(keyType string) (workerCheckResp, workerCheckResp) {
+					outDir := t.TempDir()
+					upOlean := filepath.Join(outDir, "UpMod.olean")
+					initA := map[string]any{
+						"op":                  "init",
+						"toolchain_digest":    tc.Digest.Hex(),
+						"external_env_digest": "test-ext",
+						"is_module":           false,
+						"prelude":             false,
+						"imports":             []any{},
+						"local_arts":          []any{},
+						"semantic_opts":       []any{},
+					}
+					checkA := map[string]any{
+						"op":              "check",
+						"req_id":          1,
+						"module":          "UpMod",
+						"file_name":       "UpMod.lean",
+						"content":         tcCase.modA(keyType),
+						"local_modules":   []string{},
+						"emit_olean_base": upOlean,
+					}
+					rA := runWorkerCheckFrames(t, ctx, binPath, tc, proofs, initA, checkA)
+					if !rA.OK || len(rA.OleanParts) == 0 {
+						t.Fatalf("UpMod(%s) failed: ok=%v diags=%+v", keyType, rA.OK, rA.Diags)
+					}
+					initB := map[string]any{
+						"op":                  "init",
+						"toolchain_digest":    tc.Digest.Hex(),
+						"external_env_digest": "test-ext",
+						"is_module":           false,
+						"prelude":             false,
+						"imports":             []any{map[string]any{"module": "UpMod"}},
+						"local_arts":          []any{map[string]any{"module": "UpMod", "olean_parts": rA.OleanParts, "ir_parts": []string{}}},
+						"semantic_opts":       []any{},
+					}
+					checkB := map[string]any{
+						"op":                       "check",
+						"req_id":                   2,
+						"module":                   "DownMod",
+						"file_name":                "DownMod.lean",
+						"content":                  tcCase.modB,
+						"local_modules":            []string{"UpMod"},
+						"local_module_auto_digest": rA.ModuleAutomationHash,
+					}
+					rB := runWorkerCheckFrames(t, ctx, binPath, tc, proofs, initB, checkB)
+					return rA, rB
+				}
+
+				rA1, rB1 := checkPair("Bool")
+				if !rB1.OK || rB1.TheoremsTotal != 1 || len(proofs) == 0 {
+					t.Fatalf("Bool pair should pass and store proof, ok=%v total=%d stored=%d diags=%+v", rB1.OK, rB1.TheoremsTotal, len(proofs), rB1.Diags)
+				}
+				rA2, rB2 := checkPair("Nat")
+				if tcCase.expectAModAutoChange && rA1.ModuleAutomationHash == rA2.ModuleAutomationHash {
+					t.Fatalf("expected UpMod module_automation_hash to change when abbrev Key changed (stayed %s)", rA1.ModuleAutomationHash)
+				}
+				if rB2.OK || rB2.TheoremHits != 0 {
+					t.Fatalf("DownMod must fail without stale cache hit after UpMod Key edit, got ok=%v hits=%d", rB2.OK, rB2.TheoremHits)
+				}
+			})
+		}
+	})
 
 	t.Run("decl_namespace_shadowing_invalidates_cached_theorem", func(t *testing.T) {
 		proofs := make(map[string]string)
@@ -572,12 +842,15 @@ func TestWorkerProofCacheSoundnessWithLean(t *testing.T) {
 			"  let some _ ← computeMerkleConstSig envPriv envPub localMods sharedMemo `mA | throw <| IO.userError \"missing mA\"",
 			"  let stAfterA ← sharedMemo.get",
 			"  if !stAfterA.memo.contains `acyc then throw <| IO.userError \"expected acyc memoized\"",
-			"  if stAfterA.memo.contains `mA || stAfterA.memo.contains `mB then",
-			"    throw <| IO.userError \"cycle-truncated mutual constant was memoized\"",
+			"  if !stAfterA.memo.contains `mA || !stAfterA.memo.contains `mB then",
+			"    throw <| IO.userError \"expected complete mutual SCC constants memoized\"",
 			"  let some dBShared ← computeMerkleConstSig envPriv envPub localMods sharedMemo `mB | throw <| IO.userError \"missing mB shared\"",
 			"  let some dBFresh ← computeMerkleConstSig envPriv envPub localMods freshMemo `mB | throw <| IO.userError \"missing mB fresh\"",
 			"  if dBShared != dBFresh then",
 			"    throw <| IO.userError s!\"shared memo diverged from fresh: {bytesToHex dBShared} != {bytesToHex dBFresh}\"",
+			"  let merkleClique ← IO.mkRef ({} : MerkleState)",
+			"  for cn in #[`c0, `c1, `c2, `c3, `c4, `c5, `c6, `c7, `c8, `c9, `c10] do",
+			"    let some _ ← computeMerkleConstSig envPriv envPub localMods merkleClique cn | throw <| IO.userError s!\"missing clique sig for {cn}\"",
 			"  -- Verify AxiomCollectorState does not memoize cycle-truncated mutual recursion.",
 			"  Lean.enableInitializersExecution",
 			"  let some localEnv ← Elab.runFrontend (← IO.FS.readFile (System.FilePath.mk searchDir / \"CycleFixture.lean\")) {} \"CycleFixture.lean\" `LocalCycle | throw <| IO.userError \"runFrontend failed\"",
