@@ -1,0 +1,313 @@
+#![targets("x86_64-linux")]
+#![total]
+
+pub const NS_PER_SEC: u64 = 1_000_000_000;
+pub const UNDER_24H_SECS: i64 = 86_400;
+pub const EVICTION_FLUSH_BATCH_LIMIT: u64 = 4096;
+pub const MAX_I64: i64 = 9_223_372_036_854_775_807;
+pub const MIN_I64: i64 = -9_223_372_036_854_775_807 - 1;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum FastPathDecision {
+    SkipWalk { est_bytes: u64 },
+    NeedWalk { record_walk: bool },
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum BudgetPhase {
+    AfterExactMeasure,
+    AfterInitialReclaim,
+    AfterUpgradeReclaim,
+    AfterOrphanSweep,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum BudgetAction {
+    DoneNoop,
+    DoneUnderBudget { record_walk: bool },
+    StopWalBusy,
+    ReclaimSlack,
+    PrepareModuleUpgrade,
+    SweepOrphans,
+    StartEvictionLoop,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct BatchBounds {
+    pub target_free: u64,
+    pub freelist_stop: i64,
+}
+
+fn elapsed_ge_i64(now_unix: i64, base_unix: i64, delta: u64) -> bool
+    requires { base_unix ≤ℤ now_unix × delta ≤ specs.MAX_I64 }
+    ensures { result ≡ true ↔ base_unix +ℤ pos delta ≤ℤ now_unix }
+{
+    let d = delta as i64;
+    if base_unix <= MAX_I64 - d {
+        base_unix + d <= now_unix
+    } else {
+        false
+    }
+}
+
+pub fn exact_walk_due(now_unix: i64, last_walk_unix: i64, interval_ns: i64) -> bool
+    ensures { result ≡ specs.exact_walk_due now_unix last_walk_unix interval_ns }
+{
+    if interval_ns <= 0 {
+        return true;
+    }
+    if now_unix < last_walk_unix {
+        return true;
+    }
+    let ns = interval_ns as u64;
+    let mut threshold = ns / NS_PER_SEC;
+    if ns % NS_PER_SEC != 0 {
+        threshold += 1;
+    }
+    elapsed_ge_i64(now_unix, last_walk_unix, threshold)
+}
+
+pub fn eval_fast_path(
+    max_disk_bytes: i64,
+    interval_ns: i64,
+    has_last_walk: bool,
+    last_walk_unix: i64,
+    now_unix: i64,
+    db_bytes: i64,
+    sql_mod_bytes: i64,
+) -> FastPathDecision
+    ensures exact {
+        result ≡ specs.eval_fast_path max_disk_bytes interval_ns has_last_walk last_walk_unix now_unix db_bytes sql_mod_bytes
+    }
+    ensures bounded {
+        (est : ℕ) → result ≡ types.SkipWalk est →
+            pos 0 <ℤ max_disk_bytes
+            × pos 0 ≤ℤ db_bytes
+            × pos 0 ≤ℤ sql_mod_bytes
+            × specs.exact_walk_due now_unix last_walk_unix interval_ns ≡ false
+            × pos est ≡ db_bytes +ℤ sql_mod_bytes
+            × pos est ≤ℤ max_disk_bytes
+    }
+{
+    if interval_ns <= 0 || max_disk_bytes <= 0 {
+        return FastPathDecision::NeedWalk { record_walk: false };
+    }
+    if !has_last_walk || exact_walk_due(now_unix, last_walk_unix, interval_ns) {
+        return FastPathDecision::NeedWalk { record_walk: true };
+    }
+    if db_bytes < 0 || db_bytes > max_disk_bytes {
+        return FastPathDecision::NeedWalk { record_walk: false };
+    }
+    if sql_mod_bytes < 0 || sql_mod_bytes > max_disk_bytes - db_bytes {
+        return FastPathDecision::NeedWalk { record_walk: false };
+    }
+    let est = (db_bytes as u64) + (sql_mod_bytes as u64);
+    FastPathDecision::SkipWalk { est_bytes: est }
+}
+
+pub fn decide_budget_phase(
+    phase: BudgetPhase,
+    max_disk_bytes: i64,
+    cur_bytes: i64,
+    wal_busy: bool,
+    skip_modules: bool,
+    has_prepare_cb: bool,
+) -> BudgetAction
+    ensures exact {
+        result ≡ specs.decide_budget_phase phase max_disk_bytes cur_bytes wal_busy skip_modules has_prepare_cb
+    }
+{
+    if max_disk_bytes <= 0 {
+        return BudgetAction::DoneNoop;
+    }
+    if cur_bytes <= max_disk_bytes {
+        return BudgetAction::DoneUnderBudget {
+            record_walk: !wal_busy,
+        };
+    }
+    match phase {
+        BudgetPhase::AfterExactMeasure => BudgetAction::ReclaimSlack,
+        BudgetPhase::AfterInitialReclaim => {
+            if !skip_modules && has_prepare_cb {
+                BudgetAction::PrepareModuleUpgrade
+            } else if !skip_modules {
+                BudgetAction::SweepOrphans
+            } else if wal_busy {
+                BudgetAction::StopWalBusy
+            } else {
+                BudgetAction::StartEvictionLoop
+            }
+        }
+        BudgetPhase::AfterUpgradeReclaim => {
+            if !skip_modules {
+                BudgetAction::SweepOrphans
+            } else if wal_busy {
+                BudgetAction::StopWalBusy
+            } else {
+                BudgetAction::StartEvictionLoop
+            }
+        }
+        BudgetPhase::AfterOrphanSweep => {
+            if wal_busy {
+                BudgetAction::StopWalBusy
+            } else {
+                BudgetAction::StartEvictionLoop
+            }
+        }
+    }
+}
+
+pub fn is_under_24h(now_unix: i64, last_used_unix: i64) -> bool
+    ensures { result ≡ specs.is_under_24h now_unix last_used_unix }
+{
+    if now_unix < last_used_unix {
+        return true;
+    }
+    !elapsed_ge_i64(now_unix, last_used_unix, UNDER_24H_SECS as u64)
+}
+
+pub fn should_evict_stamps_before(
+    has_stamp: bool,
+    oldest_stamp_unix: i64,
+    cand_last_used_unix: i64,
+) -> bool
+    ensures { result ≡ specs.should_evict_stamps_before has_stamp oldest_stamp_unix cand_last_used_unix }
+{
+    has_stamp && oldest_stamp_unix <= cand_last_used_unix
+}
+
+pub fn compute_batch_bounds(
+    cur_bytes: i64,
+    estimated_bytes: i64,
+    modules_freed: i64,
+    last_freelist: i64,
+    max_disk_bytes: i64,
+) -> BatchBounds
+    requires {
+        pos 0 ≤ℤ cur_bytes
+        × pos 0 ≤ℤ modules_freed
+        × pos 0 ≤ℤ last_freelist
+        × pos 0 ≤ℤ max_disk_bytes
+    }
+    ensures positive_target { 1 ≤ result.target_free × result.target_free ≤ specs.MAX_I64 }
+{
+    let after_mod = if cur_bytes >= modules_freed {
+        cur_bytes - modules_freed
+    } else {
+        0
+    };
+    let rem_est = if after_mod >= last_freelist {
+        after_mod - last_freelist
+    } else {
+        0
+    };
+    let eff_cur = if estimated_bytes < rem_est {
+        estimated_bytes
+    } else {
+        rem_est
+    };
+    let target = if eff_cur > max_disk_bytes {
+        (eff_cur - max_disk_bytes) as u64
+    } else {
+        1
+    };
+    let fl_stop = after_mod - max_disk_bytes;
+    BatchBounds {
+        target_free: target,
+        freelist_stop: fl_stop,
+    }
+}
+
+pub fn advance_evicted_estimate(raw_freed: i64) -> u64
+    ensures { 1 ≤ result × result ≤ specs.MAX_I64 }
+{
+    if raw_freed > 1 {
+        raw_freed as u64
+    } else {
+        1
+    }
+}
+
+pub fn should_stop_batch(
+    estimated_freed: i64,
+    target_free: i64,
+    page_size: i64,
+    freelist_stop: i64,
+    fl_bytes: i64,
+    modules_freed: i64,
+) -> bool
+    requires { pos 0 ≤ℤ fl_bytes × pos 0 ≤ℤ modules_freed }
+    ensures {
+        result ≡ specs.should_stop_batch estimated_freed target_free page_size freelist_stop fl_bytes modules_freed
+    }
+{
+    if estimated_freed >= target_free {
+        return true;
+    }
+    if page_size > 0 && freelist_stop > 0 {
+        if fl_bytes >= freelist_stop {
+            return true;
+        }
+        return modules_freed >= freelist_stop - fl_bytes;
+    }
+    false
+}
+
+pub fn should_flush_batch(
+    estimated_bytes: i64,
+    cur_bytes: i64,
+    modules_freed: i64,
+    last_freelist: i64,
+    max_disk_bytes: i64,
+    pending_deletes: u64,
+) -> bool
+    requires {
+        pos 0 ≤ℤ cur_bytes
+        × pos 0 ≤ℤ modules_freed
+        × pos 0 ≤ℤ last_freelist
+        × pos 0 ≤ℤ max_disk_bytes
+    }
+    ensures {
+        result ≡ specs.should_flush_batch estimated_bytes cur_bytes modules_freed last_freelist max_disk_bytes pending_deletes
+    }
+{
+    if estimated_bytes <= max_disk_bytes {
+        return true;
+    }
+    if pending_deletes >= EVICTION_FLUSH_BATCH_LIMIT {
+        return true;
+    }
+    let after_mod = cur_bytes - modules_freed;
+    if after_mod <= max_disk_bytes {
+        return true;
+    }
+    let need = after_mod - max_disk_bytes;
+    last_freelist >= need
+}
+
+#[test]
+fn test_eviction_policy() {
+    assert!(exact_walk_due(100, 200, 3600_000_000_000));
+    assert!(!exact_walk_due(100, 50, 3600_000_000_000));
+    assert!(exact_walk_due(3650, 50, 3600_000_000_000));
+    assert!(exact_walk_due(51, 50, 1));
+    assert!(is_under_24h(100, 200));
+    assert!(is_under_24h(86499, 100));
+    assert!(!is_under_24h(86500, 100));
+    assert_eq!(
+        decide_budget_phase(BudgetPhase::AfterOrphanSweep, 100, 200, true, false, false),
+        BudgetAction::StopWalBusy
+    );
+    assert_eq!(
+        decide_budget_phase(BudgetPhase::AfterExactMeasure, 0, 200, false, false, false),
+        BudgetAction::DoneNoop
+    );
+    assert_eq!(
+        eval_fast_path(1000, 3600_000_000_000, true, 100, 200, 300, 400),
+        FastPathDecision::SkipWalk { est_bytes: 700 }
+    );
+    assert_eq!(
+        eval_fast_path(1000, 3600_000_000_000, true, 100, 200, 600, 500),
+        FastPathDecision::NeedWalk { record_walk: false }
+    );
+}

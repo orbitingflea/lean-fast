@@ -1,0 +1,205 @@
+const MAX_U64: u64 = 18_446_744_073_709_551_615;
+const MAX_I64_U64: u64 = 9_223_372_036_854_775_807;
+const MIN_I64_ABS_U64: u64 = 9_223_372_036_854_775_808;
+
+#[total]
+pub fn split_tokens(line: &[u8]) -> Vec<Vec<u8>> {
+    let mut tokens: Vec<Vec<u8>> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < line.len() {
+        let b = line[i];
+        if b == b' ' || b == b'\r' {
+            if !cur.is_empty() {
+                tokens.push(cur);
+                cur = Vec::new();
+            }
+        } else {
+            cur.push(b);
+        }
+        i += 1;
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+#[total]
+pub fn parse_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        let d = (b - b'0') as u64;
+        if acc > (MAX_U64 - d) / 10 {
+            return None;
+        }
+        acc = acc * 10 + d;
+        i += 1;
+    }
+    Some(acc)
+}
+
+#[total]
+pub fn parse_i64(bytes: &[u8]) -> Option<i64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes[0] == b'-' {
+        let mag = match parse_u64(&bytes[1..bytes.len()]) {
+            Some(v) => v,
+            None => return None,
+        };
+        if mag > MIN_I64_ABS_U64 {
+            return None;
+        }
+        if mag == MIN_I64_ABS_U64 {
+            return Some(-9_223_372_036_854_775_807 - 1);
+        }
+        Some(-(mag as i64))
+    } else {
+        let mag = match parse_u64(bytes) {
+            Some(v) => v,
+            None => return None,
+        };
+        if mag > MAX_I64_U64 {
+            return None;
+        }
+        Some(mag as i64)
+    }
+}
+
+#[total]
+pub fn parse_bool(bytes: &[u8]) -> Option<bool> {
+    if bytes.len() == 1 && bytes[0] == b'0' {
+        Some(false)
+    } else if bytes.len() == 1 && bytes[0] == b'1' {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+#[total]
+fn hex_nibble(b: u8) -> Option<u8>
+    ensures { (v : ℕ) → result ≡ Some v → v < 16 }
+{
+    if b >= b'0' && b <= b'9' {
+        Some(b - b'0')
+    } else if b >= b'a' && b <= b'f' {
+        Some(b - b'a' + 10)
+    } else if b >= b'A' && b <= b'F' {
+        Some(b - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+#[total]
+pub fn decode_hex_or_dash(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() == 1 && bytes[0] == b'-' {
+        return Some(Vec::new());
+    }
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let hi = match hex_nibble(bytes[i]) {
+            Some(v) => v,
+            None => return None,
+        };
+        let lo = match hex_nibble(bytes[i + 1]) {
+            Some(v) => v,
+            None => return None,
+        };
+        out.push(hi * 16 + lo);
+        i += 2;
+    }
+    Some(out)
+}
+
+#[total]
+fn nibble_to_hex(n: u8) -> u8
+    requires { n < 16 }
+{
+    if n < 10 {
+        b'0' + n
+    } else {
+        b'a' + (n - 10)
+    }
+}
+
+#[total]
+pub fn push_bytes(out: &mut Vec<u8>, s: &[u8]) {
+    let mut i: usize = 0;
+    while i < s.len() {
+        out.push(s[i]);
+        i += 1;
+    }
+}
+
+#[total]
+pub fn push_hex(out: &mut Vec<u8>, s: &[u8]) {
+    if s.is_empty() {
+        out.push(b'-');
+        return;
+    }
+    let mut i: usize = 0;
+    while i < s.len() {
+        let b = s[i];
+        out.push(nibble_to_hex(b / 16));
+        out.push(nibble_to_hex(b % 16));
+        i += 1;
+    }
+}
+
+#[total]
+pub fn push_u64(out: &mut Vec<u8>, mut n: u64) {
+    if n == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut digits: [u8; 20] = [0; 20];
+    let mut len: usize = 0;
+    while n > 0 && len < 20 {
+        digits[len] = b'0' + (n % 10) as u8;
+        n = n / 10;
+        len += 1;
+    }
+    while len > 0 {
+        len -= 1;
+        out.push(digits[len]);
+    }
+}
+
+#[total]
+pub fn push_i64(out: &mut Vec<u8>, n: i64) {
+    if n < 0 {
+        out.push(b'-');
+        if n == -9_223_372_036_854_775_807 - 1 {
+            push_u64(out, MIN_I64_ABS_U64);
+        } else {
+            push_u64(out, (-n) as u64);
+        }
+    } else {
+        push_u64(out, n as u64);
+    }
+}
+
+#[total]
+pub fn push_bool(out: &mut Vec<u8>, b: bool) {
+    if b {
+        out.push(b'1');
+    } else {
+        out.push(b'0');
+    }
+}

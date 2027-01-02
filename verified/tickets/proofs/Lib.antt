@@ -1,0 +1,159 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from Rattle.lean_fast_tickets.specs use
+    HostLimits, InvalidInput, MAX_MIB, OpCheckInSession, OpCheckStandalone, OpConcurrencySlot,
+    OpExec, OpExecSlot, OpExclusive, OpJobExec, OpJobSession, OpKind, OpSession,
+    OpUpgradeExclusive, QueueHeads, ScanCounts, TotalRamExceeded, can_grant,
+    effective_default_exec_ram, normalize_claim, within_check_quotas, within_ram_quota
+from RattleGenerated.Prelude use Bool, Err, Ok, false, pos, true, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌
+
+-- Formal safety & progress corollaries proved directly over the verified ticket admission spec.
+
+-- I1a (Safety): While any exclusive lease is active (execs > 0), NO operation is ever granted.
+pub exclusive_blocks_all :
+    (op : OpKind) (counts : ScanCounts) (limits : HostLimits) (eff : ℕ) (heads : QueueHeads)
+    → 0 < counts.execs
+    → can_grant op counts limits eff heads ≡ false
+exclusive_blocks_all OpSession _ _ _ _ h = grind
+exclusive_blocks_all OpJobSession _ _ _ _ h = grind
+exclusive_blocks_all OpUpgradeExclusive _ _ _ _ h = grind
+exclusive_blocks_all OpCheckStandalone _ _ _ _ h = grind
+exclusive_blocks_all OpCheckInSession _ _ _ _ h = grind
+exclusive_blocks_all OpConcurrencySlot _ _ _ _ h = grind
+exclusive_blocks_all OpExec _ _ _ _ h = grind
+exclusive_blocks_all OpJobExec _ _ _ _ h = grind
+exclusive_blocks_all OpExecSlot _ _ _ _ h = grind
+exclusive_blocks_all OpExclusive _ _ _ _ h = grind
+
+-- I1b (Safety): Exclusive acquisition is granted only when zero sessions, checks, shared execs, and execs are active.
+pub exclusive_requires_idle :
+    (counts : ScanCounts) (limits : HostLimits) (eff : ℕ) (heads : QueueHeads)
+    → can_grant OpExclusive counts limits eff heads ≡ true
+    → (counts.sessions ≡ 0) × (counts.checks ≡ 0) × (counts.shared_execs ≡ 0) × (counts.execs ≡ 0) × (heads.exec_only ≡ true)
+exclusive_requires_idle counts limits eff heads h = grind
+
+-- I1b-progress: When idle and at exclusive queue head, OpExclusive MUST be granted.
+pub exclusive_granted_when_idle :
+    (counts : ScanCounts) (limits : HostLimits) (eff : ℕ) (heads : QueueHeads)
+    → counts.sessions ≡ 0
+    → counts.checks ≡ 0
+    → counts.shared_execs ≡ 0
+    → counts.execs ≡ 0
+    → heads.exec_only ≡ true
+    → can_grant OpExclusive counts limits eff heads ≡ true
+exclusive_granted_when_idle counts limits eff heads hs hc hse he hh = grind
+
+-- I1c (Safety & Progress): Session.TryUpgradeExclusive is granted iff sole session with zero checks/shared_execs/execs/exec_waits.
+pub upgrade_requires_sole_session :
+    (counts : ScanCounts) (limits : HostLimits) (eff : ℕ) (heads : QueueHeads)
+    → can_grant OpUpgradeExclusive counts limits eff heads ≡ true
+    → (counts.sessions ≡ 1) × (counts.checks ≡ 0) × (counts.shared_execs ≡ 0) × (counts.execs ≡ 0) × (counts.exec_waits ≡ 0)
+upgrade_requires_sole_session counts limits eff heads h = grind
+
+pub upgrade_granted_for_sole_session :
+    (counts : ScanCounts) (limits : HostLimits) (eff : ℕ) (heads : QueueHeads)
+    → counts.sessions ≡ 1
+    → counts.checks ≡ 0
+    → counts.shared_execs ≡ 0
+    → counts.execs ≡ 0
+    → counts.exec_waits ≡ 0
+    → can_grant OpUpgradeExclusive counts limits eff heads ≡ true
+upgrade_granted_for_sole_session counts limits eff heads hs hc hse he hew = grind
+
+-- I2a (Safety): Bounded RAM checks and shared execs never oversubscribe max_total_ram_mib (exact unbounded Nat sum).
+pub check_standalone_respects_ram :
+    (counts : ScanCounts) (limits : HostLimits) (eff : ℕ) (heads : QueueHeads)
+    → 0 < limits.max_total_ram_mib
+    → can_grant OpCheckStandalone counts limits eff heads ≡ true
+    → counts.reserved_mib + eff ≤ limits.max_total_ram_mib
+check_standalone_respects_ram counts limits eff heads hpos hok = grind
+
+pub check_in_session_respects_ram :
+    (counts : ScanCounts) (limits : HostLimits) (eff : ℕ) (heads : QueueHeads)
+    → 0 < limits.max_total_ram_mib
+    → can_grant OpCheckInSession counts limits eff heads ≡ true
+    → counts.reserved_mib + eff ≤ limits.max_total_ram_mib
+check_in_session_respects_ram counts limits eff heads hpos hok = grind
+
+pub exec_respects_ram :
+    (counts : ScanCounts) (limits : HostLimits) (eff : ℕ) (heads : QueueHeads)
+    → 0 < limits.max_total_ram_mib
+    → can_grant OpExec counts limits eff heads ≡ true
+    → counts.reserved_mib + eff ≤ limits.max_total_ram_mib
+exec_respects_ram counts limits eff heads hpos hok = grind
+
+pub job_exec_respects_ram :
+    (counts : ScanCounts) (limits : HostLimits) (eff : ℕ) (heads : QueueHeads)
+    → 0 < limits.max_total_ram_mib
+    → can_grant OpJobExec counts limits eff heads ≡ true
+    → counts.reserved_mib + eff ≤ limits.max_total_ram_mib
+job_exec_respects_ram counts limits eff heads hpos hok = grind
+
+-- I2b (Safety): Check admissions never oversubscribe max_concurrent_checks.
+pub check_standalone_respects_concurrency :
+    (counts : ScanCounts) (limits : HostLimits) (eff : ℕ) (heads : QueueHeads)
+    → 0 < limits.max_concurrent_checks
+    → can_grant OpCheckStandalone counts limits eff heads ≡ true
+    → counts.checks < limits.max_concurrent_checks
+check_standalone_respects_concurrency counts limits eff heads hpos hok = grind
+
+pub concurrency_slot_respects_concurrency :
+    (counts : ScanCounts) (limits : HostLimits) (eff : ℕ) (heads : QueueHeads)
+    → 0 < limits.max_concurrent_checks
+    → can_grant OpConcurrencySlot counts limits eff heads ≡ true
+    → counts.checks < limits.max_concurrent_checks
+concurrency_slot_respects_concurrency counts limits eff heads hpos hok = grind
+
+-- I2c (Progress): Shared exec runs concurrently with checks even when max_concurrent_checks is full.
+pub exec_ignores_concurrency_cap :
+    (counts : ScanCounts) (limits : HostLimits) (eff : ℕ) (heads : QueueHeads)
+    → counts.execs ≡ 0
+    → counts.exec_waits ≡ 0
+    → heads.combined ≡ true
+    → within_ram_quota counts.reserved_mib eff limits.max_total_ram_mib ≡ true
+    → can_grant OpExec counts limits eff heads ≡ true
+exec_ignores_concurrency_cap counts limits eff heads hex hew hh hram = grind
+
+-- I2d (Safety & Progress): Claim normalization fails fast above max_total_ram_mib and defaults 0 to max_total_ram_mib.
+pub check_zero_claim_defaults_to_max :
+    (max_ram : ℕ) → 0 < max_ram → normalize_claim OpCheckStandalone (pos 0) max_ram ≡ Ok max_ram
+check_zero_claim_defaults_to_max max_ram hpos = grind
+
+pub check_over_max_fails_fast :
+    (claim max_ram : ℕ) → 0 < max_ram → max_ram < claim
+    → normalize_claim OpCheckStandalone (pos claim) max_ram ≡ Err TotalRamExceeded
+check_over_max_fails_fast claim max_ram hpos hover = grind
+
+pub exec_zero_claim_rejected :
+    (max_ram : ℕ) → normalize_claim OpExec (pos 0) max_ram ≡ Err InvalidInput
+exec_zero_claim_rejected max_ram = grind
+
+-- I3 (Safety & Progress): Under an active exec-wait barrier, standalone check & session pause while in-session & job paths drain.
+pub exec_wait_pauses_standalone_allows_session_drain :
+    (counts : ScanCounts) (limits : HostLimits) (eff : ℕ) (heads : QueueHeads)
+    → counts.execs ≡ 0
+    → 0 < counts.exec_waits
+    → heads.slot_only ≡ true
+    → within_check_quotas counts.checks counts.reserved_mib eff limits ≡ true
+    → (can_grant OpCheckStandalone counts limits eff heads ≡ false)
+      × (can_grant OpSession counts limits eff heads ≡ false)
+      × (can_grant OpJobSession counts limits eff heads ≡ true)
+      × (can_grant OpCheckInSession counts limits eff heads ≡ true)
+      × (can_grant OpJobExec counts limits eff heads ≡ true)
+exec_wait_pauses_standalone_allows_session_drain counts limits eff heads hex hew hslot hq = grind
+
+-- I3b (Safety): FIFO head-of-line blocks queue-jumping when not at queue head.
+pub fifo_blocks_non_head_check :
+    (counts : ScanCounts) (limits : HostLimits) (eff : ℕ) (heads : QueueHeads)
+    → heads.combined ≡ false
+    → can_grant OpCheckStandalone counts limits eff heads ≡ false
+fifo_blocks_non_head_check counts limits eff heads hnot = grind
+
+pub fifo_blocks_non_head_exclusive :
+    (counts : ScanCounts) (limits : HostLimits) (eff : ℕ) (heads : QueueHeads)
+    → heads.exec_only ≡ false
+    → can_grant OpExclusive counts limits eff heads ≡ false
+fifo_blocks_non_head_exclusive counts limits eff heads hnot = grind

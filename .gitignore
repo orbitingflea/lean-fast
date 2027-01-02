@@ -5,3 +5,6 @@
 coverage.txt
 coverage.html
 .DS_Store
+/bazel-*
+/MODULE.bazel.lock
+/user.bazelrc

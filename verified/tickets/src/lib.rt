@@ -1,0 +1,300 @@
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod parser;
+
+pub const MAX_MIB: u64 = 9_223_372_036_854_775_807;
+pub const DEFAULT_EXEC_RAM_MIB: u64 = 4096;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum TicketKind {
+    Ignored,
+    Tmp,
+    ExecWait,
+    ExecRam,
+    SlotWait,
+    Session,
+    Exec,
+    Check,
+    Wait,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum OpKind {
+    OpSession,
+    OpJobSession,
+    OpUpgradeExclusive,
+    OpCheckStandalone,
+    OpCheckInSession,
+    OpConcurrencySlot,
+    OpExec,
+    OpJobExec,
+    OpExecSlot,
+    OpExclusive,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum ClaimError {
+    InvalidInput,
+    TotalRamExceeded,
+}
+
+#[derive(Copy, Clone)]
+pub struct HostLimits {
+    pub max_cache_disk_mib: u64,
+    pub max_total_ram_mib: u64,
+    pub max_concurrent_checks: u64,
+}
+
+#[derive(Copy, Clone)]
+pub struct ScanCounts {
+    pub sessions: u64,
+    pub checks: u64,
+    pub shared_execs: u64,
+    pub execs: u64,
+    pub exec_waits: u64,
+    pub reserved_mib: u64,
+}
+
+#[derive(Copy, Clone)]
+pub struct QueueHeads {
+    pub combined: bool,
+    pub slot_only: bool,
+    pub exec_only: bool,
+}
+
+pub fn effective_default_exec_ram(explicit_default: u64, max_total_ram: u64) -> u64
+    ensures exact { result ≡ specs.effective_default_exec_ram explicit_default max_total_ram }
+    ensures bounded { 0 < max_total_ram → result ≤ max_total_ram }
+{
+    if explicit_default > 0 {
+        if max_total_ram > 0 && max_total_ram < explicit_default {
+            max_total_ram
+        } else {
+            explicit_default
+        }
+    } else if max_total_ram > 0 {
+        if max_total_ram < DEFAULT_EXEC_RAM_MIB {
+            max_total_ram
+        } else {
+            DEFAULT_EXEC_RAM_MIB
+        }
+    } else {
+        0
+    }
+}
+
+pub fn add_reserved_ram(current: u64, claim: u64) -> Option<u64>
+    requires { current ≤ specs.MAX_MIB × claim ≤ specs.MAX_MIB }
+    ensures ok { (s : ℕ) → result ≡ Some s → s ≡ current + claim × s ≤ specs.MAX_MIB }
+    ensures overflow { result ≡ None → specs.MAX_MIB < current + claim }
+{
+    if current <= MAX_MIB - claim {
+        Some(current + claim)
+    } else {
+        None
+    }
+}
+
+pub fn normalize_claim(op: OpKind, claim_mib: i64, max_total_ram: u64) -> Result<u64, ClaimError>
+    requires { max_total_ram ≤ specs.MAX_MIB }
+    ensures exact { result ≡ specs.normalize_claim op claim_mib max_total_ram }
+    ensures bounded { (v : ℕ) → result ≡ Ok v → v ≤ specs.MAX_MIB }
+{
+    if claim_mib < 0 {
+        return Err(ClaimError::InvalidInput);
+    }
+    let claim = claim_mib as u64;
+    match op {
+        OpKind::OpSession
+        | OpKind::OpJobSession
+        | OpKind::OpUpgradeExclusive
+        | OpKind::OpExclusive
+        | OpKind::OpConcurrencySlot
+        | OpKind::OpExecSlot => {
+            if claim == 0 {
+                Ok(0)
+            } else {
+                Err(ClaimError::InvalidInput)
+            }
+        }
+        OpKind::OpCheckStandalone | OpKind::OpCheckInSession => {
+            if max_total_ram > 0 && claim > max_total_ram {
+                return Err(ClaimError::TotalRamExceeded);
+            }
+            if claim == 0 && max_total_ram > 0 {
+                Ok(max_total_ram)
+            } else {
+                Ok(claim)
+            }
+        }
+        OpKind::OpExec | OpKind::OpJobExec => {
+            if claim == 0 {
+                return Err(ClaimError::InvalidInput);
+            }
+            if max_total_ram > 0 && claim > max_total_ram {
+                return Err(ClaimError::TotalRamExceeded);
+            }
+            Ok(claim)
+        }
+    }
+}
+
+pub fn within_ram_quota(reserved: u64, eff: u64, max_total_ram: u64) -> bool
+    requires { eff ≤ specs.MAX_MIB }
+    ensures exact { result ≡ specs.within_ram_quota reserved eff max_total_ram }
+{
+    if max_total_ram == 0 {
+        true
+    } else {
+        reserved <= MAX_MIB - eff && reserved + eff <= max_total_ram
+    }
+}
+
+pub fn within_check_quotas(checks: u64, reserved: u64, eff: u64, limits: HostLimits) -> bool
+    requires { eff ≤ specs.MAX_MIB }
+    ensures exact { result ≡ specs.within_check_quotas checks reserved eff limits }
+{
+    if limits.max_concurrent_checks > 0 && checks >= limits.max_concurrent_checks {
+        false
+    } else {
+        within_ram_quota(reserved, eff, limits.max_total_ram_mib)
+    }
+}
+
+pub fn can_grant(
+    op: OpKind,
+    counts: ScanCounts,
+    limits: HostLimits,
+    eff: u64,
+    heads: QueueHeads,
+) -> bool
+    requires { eff ≤ specs.MAX_MIB }
+    ensures exact { result ≡ specs.can_grant op counts limits eff heads }
+{
+    match op {
+        OpKind::OpSession => counts.execs == 0 && counts.exec_waits == 0,
+        OpKind::OpJobSession => counts.execs == 0,
+        OpKind::OpUpgradeExclusive => {
+            counts.sessions == 1
+                && counts.checks == 0
+                && counts.shared_execs == 0
+                && counts.execs == 0
+                && counts.exec_waits == 0
+        }
+        OpKind::OpCheckStandalone => {
+            counts.execs == 0
+                && counts.exec_waits == 0
+                && heads.combined
+                && within_check_quotas(counts.checks, counts.reserved_mib, eff, limits)
+        }
+        OpKind::OpCheckInSession => {
+            let head_ok = if counts.exec_waits == 0 {
+                heads.combined
+            } else {
+                heads.slot_only
+            };
+            counts.execs == 0
+                && head_ok
+                && within_check_quotas(counts.checks, counts.reserved_mib, eff, limits)
+        }
+        OpKind::OpConcurrencySlot => {
+            let head_ok = if counts.exec_waits == 0 {
+                heads.combined
+            } else {
+                heads.slot_only
+            };
+            let conc_ok =
+                limits.max_concurrent_checks == 0 || counts.checks < limits.max_concurrent_checks;
+            counts.execs == 0 && head_ok && conc_ok
+        }
+        OpKind::OpExec => {
+            counts.execs == 0
+                && counts.exec_waits == 0
+                && heads.combined
+                && within_ram_quota(counts.reserved_mib, eff, limits.max_total_ram_mib)
+        }
+        OpKind::OpJobExec => {
+            let head_ok = if counts.exec_waits == 0 {
+                heads.combined
+            } else {
+                heads.slot_only
+            };
+            counts.execs == 0
+                && head_ok
+                && within_ram_quota(counts.reserved_mib, eff, limits.max_total_ram_mib)
+        }
+        OpKind::OpExecSlot => counts.execs == 0 && counts.exec_waits == 0,
+        OpKind::OpExclusive => {
+            counts.sessions == 0
+                && counts.checks == 0
+                && counts.shared_execs == 0
+                && counts.execs == 0
+                && heads.exec_only
+        }
+    }
+}
+
+pub fn wait_kind(op: OpKind) -> TicketKind
+    ensures { result ≡ specs.wait_kind op }
+{
+    match op {
+        OpKind::OpSession
+        | OpKind::OpJobSession
+        | OpKind::OpUpgradeExclusive
+        | OpKind::OpExecSlot => TicketKind::Ignored,
+        OpKind::OpCheckStandalone | OpKind::OpExec | OpKind::OpJobExec => TicketKind::Wait,
+        OpKind::OpCheckInSession | OpKind::OpConcurrencySlot => TicketKind::SlotWait,
+        OpKind::OpExclusive => TicketKind::ExecWait,
+    }
+}
+
+pub fn grant_kind(op: OpKind) -> TicketKind
+    ensures { result ≡ specs.grant_kind op }
+{
+    match op {
+        OpKind::OpSession | OpKind::OpJobSession => TicketKind::Session,
+        OpKind::OpUpgradeExclusive | OpKind::OpExclusive => TicketKind::Exec,
+        OpKind::OpCheckStandalone | OpKind::OpCheckInSession | OpKind::OpConcurrencySlot => {
+            TicketKind::Check
+        }
+        OpKind::OpExec | OpKind::OpJobExec | OpKind::OpExecSlot => TicketKind::ExecRam,
+    }
+}
+
+#[test]
+fn test_admission_and_limits() {
+    let lim = HostLimits {
+        max_cache_disk_mib: 0,
+        max_total_ram_mib: 4,
+        max_concurrent_checks: 2,
+    };
+    let empty = ScanCounts {
+        sessions: 0,
+        checks: 0,
+        shared_execs: 0,
+        execs: 0,
+        exec_waits: 0,
+        reserved_mib: 0,
+    };
+    let head = QueueHeads {
+        combined: true,
+        slot_only: true,
+        exec_only: true,
+    };
+    assert!(can_grant(OpKind::OpExclusive, empty, lim, 0, head));
+    assert_eq!(normalize_claim(OpKind::OpCheckStandalone, 0, 4), Ok(4));
+    assert_eq!(
+        normalize_claim(OpKind::OpCheckStandalone, 5, 4),
+        Err(ClaimError::TotalRamExceeded)
+    );
+    assert_eq!(
+        normalize_claim(OpKind::OpExec, 0, 4),
+        Err(ClaimError::InvalidInput)
+    );
+    assert_eq!(effective_default_exec_ram(0, 0), 0);
+    assert_eq!(effective_default_exec_ram(0, 2048), 2048);
+    assert_eq!(effective_default_exec_ram(0, 8192), 4096);
+    assert_eq!(effective_default_exec_ram(1024, 2048), 1024);
+    assert_eq!(effective_default_exec_ram(8192, 2048), 2048);
+}

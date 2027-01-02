@@ -1,0 +1,101 @@
+from Prim.Native.Nat use suc, zero
+pub from Rattle.lean_fast_eviction.types use
+    AfterExactMeasure, AfterInitialReclaim, AfterOrphanSweep, AfterUpgradeReclaim, BudgetAction,
+    BudgetPhase, DoneNoop, DoneUnderBudget, FastPathDecision, NeedWalk, PrepareModuleUpgrade,
+    ReclaimSlack, SkipWalk, StartEvictionLoop, StopWalBusy, SweepOrphans
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, cond, eqb, false, leb, length, ltb, max, min, not, pos, true, ℕ,
+    ℤ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌||◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌
+from RattleIntegers.Integer use negsuc
+
+abbrev pub ltbℤ : ℤ → ℤ → Bool
+ltbℤ (pos a) (pos b) = ltb a b
+ltbℤ (pos _) (negsuc _) = false
+ltbℤ (negsuc _) (pos _) = true
+ltbℤ (negsuc a) (negsuc b) = ltb b a
+
+abbrev pub lebℤ : ℤ → ℤ → Bool
+lebℤ (pos a) (pos b) = leb a b
+lebℤ (pos _) (negsuc _) = false
+lebℤ (negsuc _) (pos _) = true
+lebℤ (negsuc a) (negsuc b) = leb b a
+
+abbrev pub NS_PER_SEC : ℕ
+NS_PER_SEC = 1000000000
+
+abbrev pub UNDER_24H_SECS : ℕ
+UNDER_24H_SECS = 86400
+
+abbrev pub EVICTION_FLUSH_BATCH_LIMIT : ℕ
+EVICTION_FLUSH_BATCH_LIMIT = 4096
+
+abbrev pub MAX_I64 : ℕ
+MAX_I64 = 9223372036854775807
+
+abbrev pub interval_threshold_secs : ℕ → ℕ
+interval_threshold_secs ns =
+    ns / NS_PER_SEC + cond (eqb (ns % NS_PER_SEC) 0) 0 1
+
+abbrev pub exact_walk_due : ℤ → ℤ → ℤ → Bool
+exact_walk_due now_unix last_walk_unix interval_ns =
+    elim interval_ns [
+      | pos ns ↦
+          cond (eqb ns 0) true
+            (ltbℤ now_unix last_walk_unix
+             || lebℤ (last_walk_unix +ℤ pos (interval_threshold_secs ns)) now_unix)
+      | negsuc _ ↦ true
+    ]
+
+abbrev pub eval_fast_path : ℤ → ℤ → Bool → ℤ → ℤ → ℤ → ℤ → FastPathDecision
+eval_fast_path max_disk_bytes interval_ns has_last_walk last_walk_unix now_unix db_bytes sql_mod_bytes =
+    cond (lebℤ interval_ns (pos 0) || lebℤ max_disk_bytes (pos 0)) (NeedWalk false)
+      (cond (not has_last_walk || exact_walk_due now_unix last_walk_unix interval_ns) (NeedWalk true)
+        (elim db_bytes [
+          | pos db ↦
+              elim sql_mod_bytes [
+                | pos sm ↦
+                    cond (lebℤ (pos db) max_disk_bytes && lebℤ (pos sm) (max_disk_bytes -ℤ pos db))
+                      (SkipWalk (db + sm))
+                      (NeedWalk false)
+                | negsuc _ ↦ NeedWalk false
+              ]
+          | negsuc _ ↦ NeedWalk false
+        ]))
+
+abbrev pub is_under_24h : ℤ → ℤ → Bool
+is_under_24h now_unix last_used_unix =
+    ltbℤ now_unix (last_used_unix +ℤ pos UNDER_24H_SECS)
+
+abbrev pub should_evict_stamps_before : Bool → ℤ → ℤ → Bool
+should_evict_stamps_before has_stamp oldest_stamp_unix cand_last_used_unix =
+    has_stamp && lebℤ oldest_stamp_unix cand_last_used_unix
+
+abbrev pub decide_budget_phase : BudgetPhase → ℤ → ℤ → Bool → Bool → Bool → BudgetAction
+decide_budget_phase phase max_disk_bytes cur_bytes wal_busy skip_modules has_prepare_cb =
+    cond (lebℤ max_disk_bytes (pos 0)) DoneNoop
+      (cond (lebℤ cur_bytes max_disk_bytes) (DoneUnderBudget (not wal_busy))
+        (elim phase [
+          | AfterExactMeasure ↦ ReclaimSlack
+          | AfterInitialReclaim ↦
+              cond (not skip_modules && has_prepare_cb) PrepareModuleUpgrade
+                (cond (not skip_modules) SweepOrphans
+                  (cond wal_busy StopWalBusy StartEvictionLoop))
+          | AfterUpgradeReclaim ↦
+              cond (not skip_modules) SweepOrphans
+                (cond wal_busy StopWalBusy StartEvictionLoop)
+          | AfterOrphanSweep ↦
+              cond wal_busy StopWalBusy StartEvictionLoop
+        ]))
+
+abbrev pub should_stop_batch : ℤ → ℤ → ℤ → ℤ → ℤ → ℤ → Bool
+should_stop_batch estimated_freed target_free page_size freelist_stop fl_bytes modules_freed =
+    lebℤ target_free estimated_freed
+    || (ltbℤ (pos 0) page_size
+        && ltbℤ (pos 0) freelist_stop
+        && lebℤ freelist_stop (fl_bytes +ℤ modules_freed))
+
+abbrev pub should_flush_batch : ℤ → ℤ → ℤ → ℤ → ℤ → ℕ → Bool
+should_flush_batch estimated_bytes cur_bytes modules_freed last_freelist max_disk_bytes pending_deletes =
+    lebℤ estimated_bytes max_disk_bytes
+    || lebℤ (cur_bytes -ℤ modules_freed -ℤ last_freelist) max_disk_bytes
+    || leb EVICTION_FLUSH_BATCH_LIMIT pending_deletes

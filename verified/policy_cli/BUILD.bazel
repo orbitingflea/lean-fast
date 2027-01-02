@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+
+rattle_binary(
+    name = "lean_fast_policy",
+    o3 = True,
+    deps = [
+        "//verified/eviction:lean_fast_eviction",
+        "//verified/tickets:lean_fast_tickets",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "lean_fast_policy_test",
+    crate = ":lean_fast_policy",
+)

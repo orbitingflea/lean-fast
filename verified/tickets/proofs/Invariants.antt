@@ -1,0 +1,83 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.lean_fast_tickets.crate.given use
+    parser-cmp_bytes-given, parser-ends_with-given, parser-parse_host_json-given,
+    parser-parse_json_key-given, parser-parse_non_neg_i64-given, parser-parse_raw_token-given,
+    parser-skip_ws-given, parser-starts_with-given, parser-trim_ascii_ws-given,
+    parser-validate_dynamic_multiplier-given
+from Rattle.lean_fast_tickets.specs use MAX_MIB
+from RattleGenerated.Prelude use length, ℕ, ◌+◌, ◌-◌, ◌≤◌
+
+abbrev pub parser-cmp_bytes {𝓁} : parser-cmp_bytes-given {𝓁, _}
+parser-cmp_bytes = record {
+  loop-i = λ now. now.i ≤ now.min_len;
+  loop-i-measure = λ now. now.min_len - now.i;
+}
+
+abbrev pub parser-starts_with {𝓁} : parser-starts_with-given {𝓁, _}
+parser-starts_with = record {
+  loop-i = λ now. now.i ≤ length now.prefix.now;
+  loop-i-measure = λ now. length now.prefix - now.i;
+}
+
+abbrev pub parser-ends_with {𝓁} : parser-ends_with-given {𝓁, _}
+parser-ends_with = record {
+  loop-i = λ now. now.i ≤ length now.suffix.now;
+  loop-i-measure = λ now. length now.suffix - now.i;
+}
+
+abbrev pub parser-parse_non_neg_i64 {𝓁} : parser-parse_non_neg_i64-given {𝓁, _}
+parser-parse_non_neg_i64 = record {
+  loop-i = λ now. (now.i ≤ length now.bytes.now) × (now.acc ≤ MAX_MIB);
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub parser-trim_ascii_ws {𝓁} : parser-trim_ascii_ws-given {𝓁, _}
+parser-trim_ascii_ws = record {
+  loop-start = λ now. now.start ≤ length now.bytes.now;
+  loop-start-measure = λ now. length now.bytes - now.start;
+  loop-end = λ now. (now.start ≤ now.end) × (now.end ≤ length now.bytes.now);
+  loop-end-measure = λ now. now.end - now.start;
+}
+
+abbrev pub parser-validate_dynamic_multiplier {𝓁} : parser-validate_dynamic_multiplier-given {𝓁, _}
+parser-validate_dynamic_multiplier = record {
+  loop-i = λ now. (now.i ≤ length now.bytes.now) × (now.dot ≤ length now.bytes.now);
+  loop-i-measure = λ now. length now.bytes - now.i;
+  loop-j = λ now. (now.j ≤ now.dot) × (now.int_val ≤ 1010);
+  loop-j-measure = λ now. now.dot - now.j;
+  loop-k = λ now. now.k ≤ length now.bytes.now;
+  loop-k-measure = λ now. length now.bytes - now.k;
+}
+
+abbrev pub parser-skip_ws {𝓁} : parser-skip_ws-given {𝓁, _}
+parser-skip_ws = record {
+  loop-pos = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ length now.bytes.now);
+  loop-pos-measure = λ now. length now.bytes - now.pos;
+}
+
+abbrev pub parser-parse_json_key {𝓁} : parser-parse_json_key-given {𝓁, _}
+parser-parse_json_key = record {
+  loop-i = λ now. (now.pos + 1 ≤ now.i) × (now.i ≤ length now.bytes.now) × (now.len ≤ 32);
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub parser-parse_raw_token {𝓁} : parser-parse_raw_token-given {𝓁, _}
+parser-parse_raw_token = record {
+  loop-i = λ now. (now.args.pos ≤ now.i) × (now.i ≤ length now.bytes.now);
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub parser-parse_host_json {𝓁} : parser-parse_host_json-given {𝓁, _}
+parser-parse_host_json = record {
+  fields = λ now.
+      (now.pos ≤ length now.bytes.now)
+      × (now.out.cache_disk ≤ MAX_MIB)
+      × (now.out.total_ram ≤ MAX_MIB)
+      × (now.out.max_conc ≤ MAX_MIB)
+      × (now.out.default_exec ≤ MAX_MIB)
+      × (now.out.mult_start ≤ now.out.mult_end)
+      × (now.out.mult_end ≤ length now.bytes.now);
+  fields-measure = λ now. length now.bytes - now.pos;
+}

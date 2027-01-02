@@ -1,0 +1,877 @@
+#![targets("x86_64-linux")]
+
+mod codec;
+
+use codec::{
+    decode_hex_or_dash, parse_bool, parse_i64, parse_u64, push_bool, push_bytes, push_hex,
+    push_i64, push_u64, split_tokens,
+};
+use lean_fast_eviction::{
+    advance_evicted_estimate, compute_batch_bounds, decide_budget_phase, eval_fast_path,
+    is_under_24h, should_evict_stamps_before, should_flush_batch, should_stop_batch, BudgetAction,
+    BudgetPhase, FastPathDecision,
+};
+use lean_fast_tickets::parser::{
+    bytes_eq, is_queue_head, min_id, parse_host_json, parse_non_neg_i64, parse_ticket_name,
+    trim_ascii_ws, validate_dynamic_multiplier,
+};
+use lean_fast_tickets::{
+    add_reserved_ram, can_grant, effective_default_exec_ram, grant_kind, normalize_claim,
+    wait_kind, ClaimError, HostLimits, OpKind, QueueHeads, ScanCounts, TicketKind, MAX_MIB,
+};
+use std::io;
+
+const EINTR: u16 = 4;
+
+#[total]
+fn err_line(msg: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    push_bytes(&mut out, b"ERR ");
+    push_bytes(&mut out, msg);
+    out.push(b'\n');
+    out
+}
+
+#[total]
+fn parse_op_kind(s: &[u8]) -> Option<OpKind> {
+    if bytes_eq(s, b"session") {
+        Some(OpKind::OpSession)
+    } else if bytes_eq(s, b"job-session") {
+        Some(OpKind::OpJobSession)
+    } else if bytes_eq(s, b"upgrade-exclusive") {
+        Some(OpKind::OpUpgradeExclusive)
+    } else if bytes_eq(s, b"check") {
+        Some(OpKind::OpCheckStandalone)
+    } else if bytes_eq(s, b"check-session") {
+        Some(OpKind::OpCheckInSession)
+    } else if bytes_eq(s, b"conc-slot") {
+        Some(OpKind::OpConcurrencySlot)
+    } else if bytes_eq(s, b"exec") {
+        Some(OpKind::OpExec)
+    } else if bytes_eq(s, b"job-exec") {
+        Some(OpKind::OpJobExec)
+    } else if bytes_eq(s, b"exec-slot") {
+        Some(OpKind::OpExecSlot)
+    } else if bytes_eq(s, b"exclusive") {
+        Some(OpKind::OpExclusive)
+    } else {
+        None
+    }
+}
+
+#[total]
+fn kind_name(k: TicketKind) -> &'static [u8] {
+    match k {
+        TicketKind::Ignored => b"-",
+        TicketKind::Tmp => b".tmp",
+        TicketKind::ExecWait => b"exec-wait",
+        TicketKind::ExecRam => b"exec-ram",
+        TicketKind::SlotWait => b"slot-wait",
+        TicketKind::Session => b"session",
+        TicketKind::Exec => b"exec",
+        TicketKind::Check => b"check",
+        TicketKind::Wait => b"wait",
+    }
+}
+
+#[total]
+fn copy_vec(s: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    push_bytes(&mut out, s);
+    out
+}
+
+#[total]
+fn aggregate_entries(
+    tokens: &[Vec<u8>],
+    start: usize,
+    count: usize,
+) -> Option<(ScanCounts, Vec<u8>, Vec<u8>, Vec<u8>)>
+    requires { start + count * 2 ≤ length tokens.now }
+{
+    let mut counts = ScanCounts {
+        sessions: 0,
+        checks: 0,
+        shared_execs: 0,
+        execs: 0,
+        exec_waits: 0,
+        reserved_mib: 0,
+    };
+    let mut oldest_wait: Vec<u8> = Vec::new();
+    let mut oldest_slot_wait: Vec<u8> = Vec::new();
+    let mut oldest_exec_wait: Vec<u8> = Vec::new();
+    let mut idx: usize = 0;
+    while idx < count {
+        let pos = start + idx * 2;
+        if pos + 1 >= tokens.len() {
+            return None;
+        }
+        let name = match decode_hex_or_dash(&tokens[pos]) {
+            Some(v) => v,
+            None => return None,
+        };
+        let claim = match parse_non_neg_i64(&tokens[pos + 1]) {
+            Some(v) => v,
+            None => return None,
+        };
+        let (kind, off) = parse_ticket_name(&name);
+        match kind {
+            TicketKind::Ignored | TicketKind::Tmp => {}
+            TicketKind::Check => {
+                let next_res = match add_reserved_ram(counts.reserved_mib, claim) {
+                    Some(v) => v,
+                    None => return None,
+                };
+                counts.reserved_mib = next_res;
+                if counts.checks >= MAX_MIB {
+                    return None;
+                }
+                counts.checks += 1;
+            }
+            TicketKind::ExecRam => {
+                let next_res = match add_reserved_ram(counts.reserved_mib, claim) {
+                    Some(v) => v,
+                    None => return None,
+                };
+                counts.reserved_mib = next_res;
+                if counts.shared_execs >= MAX_MIB {
+                    return None;
+                }
+                counts.shared_execs += 1;
+            }
+            TicketKind::Session => {
+                if counts.sessions >= MAX_MIB {
+                    return None;
+                }
+                counts.sessions += 1;
+            }
+            TicketKind::Exec => {
+                if counts.execs >= MAX_MIB {
+                    return None;
+                }
+                counts.execs += 1;
+            }
+            TicketKind::Wait => {
+                let id = &name[off..name.len() - 5];
+                let m = copy_vec(min_id(&oldest_wait, id));
+                oldest_wait = m;
+            }
+            TicketKind::SlotWait => {
+                let id = &name[off..name.len() - 5];
+                let m = copy_vec(min_id(&oldest_slot_wait, id));
+                oldest_slot_wait = m;
+            }
+            TicketKind::ExecWait => {
+                if counts.exec_waits >= MAX_MIB {
+                    return None;
+                }
+                counts.exec_waits += 1;
+                let id = &name[off..name.len() - 5];
+                let m = copy_vec(min_id(&oldest_exec_wait, id));
+                oldest_exec_wait = m;
+            }
+        }
+        idx += 1;
+    }
+    Some((counts, oldest_wait, oldest_slot_wait, oldest_exec_wait))
+}
+
+#[total]
+fn scan_action_name(kind: TicketKind, reap: bool) -> &'static [u8] {
+    match kind {
+        TicketKind::Check => b"check",
+        TicketKind::ExecRam => b"exec-ram",
+        TicketKind::Exec => b"probe",
+        TicketKind::Ignored => b"-",
+        TicketKind::Tmp
+        | TicketKind::Session
+        | TicketKind::Wait
+        | TicketKind::SlotWait
+        | TicketKind::ExecWait => {
+            if reap {
+                b"probe"
+            } else {
+                b"-"
+            }
+        }
+    }
+}
+
+#[total]
+fn handle_tp(tokens: &[Vec<u8>]) -> Vec<u8> {
+    if tokens.len() < 3 {
+        return err_line(b"bad_args");
+    }
+    let reap = match parse_bool(&tokens[1]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let count_u64 = match parse_u64(&tokens[2]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    if count_u64 > 1_000_000 {
+        return err_line(b"bad_args");
+    }
+    let count = count_u64 as usize;
+    if tokens.len() != 3 + count {
+        return err_line(b"bad_args");
+    }
+    let mut out: Vec<u8> = Vec::new();
+    push_bytes(&mut out, b"OK");
+    let mut idx: usize = 0;
+    while idx < count {
+        let name = match decode_hex_or_dash(&tokens[3 + idx]) {
+            Some(v) => v,
+            None => return err_line(b"bad_args"),
+        };
+        let (kind, _) = parse_ticket_name(&name);
+        out.push(b' ');
+        push_bytes(&mut out, scan_action_name(kind, reap));
+        idx += 1;
+    }
+    out.push(b'\n');
+    out
+}
+
+#[total]
+fn handle_tv(tokens: &[Vec<u8>]) -> Vec<u8> {
+    if tokens.len() != 4 {
+        return err_line(b"bad_args");
+    }
+    let op = match parse_op_kind(&tokens[1]) {
+        Some(v) => v,
+        None => return err_line(b"invalid_input"),
+    };
+    let claim = match parse_i64(&tokens[2]) {
+        Some(v) => v,
+        None => return err_line(b"invalid_input"),
+    };
+    let max_ram = match parse_non_neg_i64(&tokens[3]) {
+        Some(v) => v,
+        None => return err_line(b"invalid_input"),
+    };
+    let eff = match normalize_claim(op, claim, max_ram) {
+        Ok(v) => v,
+        Err(ClaimError::InvalidInput) => return err_line(b"invalid_input"),
+        Err(ClaimError::TotalRamExceeded) => return err_line(b"total_ram_exceeded"),
+    };
+    let mut out: Vec<u8> = Vec::new();
+    push_bytes(&mut out, b"OK ");
+    push_u64(&mut out, eff);
+    out.push(b' ');
+    push_bytes(&mut out, kind_name(wait_kind(op)));
+    out.push(b' ');
+    push_bytes(&mut out, kind_name(grant_kind(op)));
+    out.push(b'\n');
+    out
+}
+
+#[total]
+fn handle_td(tokens: &[Vec<u8>]) -> Vec<u8> {
+    if tokens.len() < 7 {
+        return err_line(b"bad_args");
+    }
+    let op = match parse_op_kind(&tokens[1]) {
+        Some(v) => v,
+        None => return err_line(b"invalid_input"),
+    };
+    let claim = match parse_i64(&tokens[2]) {
+        Some(v) => v,
+        None => return err_line(b"invalid_input"),
+    };
+    let max_ram = match parse_non_neg_i64(&tokens[3]) {
+        Some(v) => v,
+        None => return err_line(b"invalid_input"),
+    };
+    let max_conc = match parse_non_neg_i64(&tokens[4]) {
+        Some(v) => v,
+        None => return err_line(b"invalid_input"),
+    };
+    let my_id = match decode_hex_or_dash(&tokens[5]) {
+        Some(v) => v,
+        None => return err_line(b"invalid_input"),
+    };
+    let count_u64 = match parse_u64(&tokens[6]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    if count_u64 > 1_000_000 {
+        return err_line(b"bad_args");
+    }
+    let count = count_u64 as usize;
+    if tokens.len() != 7 + count * 2 {
+        return err_line(b"bad_args");
+    }
+    let eff = match normalize_claim(op, claim, max_ram) {
+        Ok(v) => v,
+        Err(ClaimError::InvalidInput) => return err_line(b"invalid_input"),
+        Err(ClaimError::TotalRamExceeded) => return err_line(b"total_ram_exceeded"),
+    };
+    let (counts, ow, osw, oew) = match aggregate_entries(tokens, 7, count) {
+        Some(v) => v,
+        None => return err_line(b"overflow"),
+    };
+    let combined = min_id(&ow, &osw);
+    let heads = QueueHeads {
+        combined: is_queue_head(combined, &my_id),
+        slot_only: is_queue_head(&osw, &my_id),
+        exec_only: is_queue_head(&oew, &my_id),
+    };
+    let limits = HostLimits {
+        max_cache_disk_mib: 0,
+        max_total_ram_mib: max_ram,
+        max_concurrent_checks: max_conc,
+    };
+    let grant = can_grant(op, counts, limits, eff, heads);
+    let mut out: Vec<u8> = Vec::new();
+    push_bytes(&mut out, b"OK ");
+    push_bool(&mut out, grant);
+    out.push(b' ');
+    push_u64(&mut out, eff);
+    out.push(b' ');
+    push_bytes(&mut out, kind_name(wait_kind(op)));
+    out.push(b' ');
+    push_bytes(&mut out, kind_name(grant_kind(op)));
+    out.push(b' ');
+    push_u64(&mut out, counts.checks);
+    out.push(b' ');
+    push_u64(&mut out, counts.shared_execs);
+    out.push(b' ');
+    push_u64(&mut out, counts.reserved_mib);
+    out.push(b' ');
+    push_u64(&mut out, counts.execs);
+    out.push(b'\n');
+    out
+}
+
+#[total]
+fn handle_ti(tokens: &[Vec<u8>]) -> Vec<u8> {
+    if tokens.len() < 2 {
+        return err_line(b"bad_args");
+    }
+    let count_u64 = match parse_u64(&tokens[1]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    if count_u64 > 1_000_000 {
+        return err_line(b"bad_args");
+    }
+    let count = count_u64 as usize;
+    if tokens.len() != 2 + count * 2 {
+        return err_line(b"bad_args");
+    }
+    let (counts, _, _, _) = match aggregate_entries(tokens, 2, count) {
+        Some(v) => v,
+        None => return err_line(b"overflow"),
+    };
+    let mut out: Vec<u8> = Vec::new();
+    push_bytes(&mut out, b"OK ");
+    push_u64(&mut out, counts.checks);
+    out.push(b' ');
+    push_u64(&mut out, counts.shared_execs);
+    out.push(b' ');
+    push_u64(&mut out, counts.reserved_mib);
+    out.push(b' ');
+    push_u64(&mut out, counts.execs);
+    out.push(b'\n');
+    out
+}
+
+#[total]
+fn resolve_int_field(has_json: bool, json_val: u64, env_set: bool, env_bytes: &[u8]) -> Option<u64> {
+    if has_json {
+        Some(json_val)
+    } else if env_set {
+        parse_non_neg_i64(trim_ascii_ws(env_bytes))
+    } else {
+        Some(0)
+    }
+}
+
+#[total]
+fn handle_hl(tokens: &[Vec<u8>]) -> Vec<u8> {
+    if tokens.len() != 13 {
+        return err_line(b"bad_args");
+    }
+    let json_present = match parse_bool(&tokens[1]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let json_bytes = match decode_hex_or_dash(&tokens[2]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let e0_set = match parse_bool(&tokens[3]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let e0_raw = match decode_hex_or_dash(&tokens[4]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let e1_set = match parse_bool(&tokens[5]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let e1_raw = match decode_hex_or_dash(&tokens[6]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let e2_set = match parse_bool(&tokens[7]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let e2_raw = match decode_hex_or_dash(&tokens[8]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let e3_set = match parse_bool(&tokens[9]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let e3_raw = match decode_hex_or_dash(&tokens[10]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let e4_set = match parse_bool(&tokens[11]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let e4_raw = match decode_hex_or_dash(&tokens[12]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+
+    let parsed = if json_present {
+        match parse_host_json(&json_bytes) {
+            Ok(p) => p,
+            Err(()) => return err_line(b"invalid_input"),
+        }
+    } else {
+        lean_fast_tickets::parser::ParsedHostJSON {
+            has_cache_disk: false,
+            cache_disk: 0,
+            has_total_ram: false,
+            total_ram: 0,
+            has_max_conc: false,
+            max_conc: 0,
+            has_default_exec: false,
+            default_exec: 0,
+            has_mult: false,
+            mult_start: 0,
+            mult_end: 0,
+        }
+    };
+
+    let cache_disk = match resolve_int_field(parsed.has_cache_disk, parsed.cache_disk, e0_set, &e0_raw) {
+        Some(v) => v,
+        None => return err_line(b"invalid_input"),
+    };
+    let total_ram = match resolve_int_field(parsed.has_total_ram, parsed.total_ram, e1_set, &e1_raw) {
+        Some(v) => v,
+        None => return err_line(b"invalid_input"),
+    };
+    let max_conc = match resolve_int_field(parsed.has_max_conc, parsed.max_conc, e2_set, &e2_raw) {
+        Some(v) => v,
+        None => return err_line(b"invalid_input"),
+    };
+    let mult_slice: &[u8] = if parsed.has_mult {
+        &json_bytes[parsed.mult_start..parsed.mult_end]
+    } else if e3_set {
+        let trimmed = trim_ascii_ws(&e3_raw);
+        if !validate_dynamic_multiplier(trimmed) {
+            return err_line(b"invalid_input");
+        }
+        trimmed
+    } else {
+        b"2.0"
+    };
+    let default_exec = match resolve_int_field(parsed.has_default_exec, parsed.default_exec, e4_set, &e4_raw) {
+        Some(v) => v,
+        None => return err_line(b"invalid_input"),
+    };
+    let eff_default = effective_default_exec_ram(default_exec, total_ram);
+
+    let mut out: Vec<u8> = Vec::new();
+    push_bytes(&mut out, b"OK ");
+    push_u64(&mut out, cache_disk);
+    out.push(b' ');
+    push_u64(&mut out, total_ram);
+    out.push(b' ');
+    push_u64(&mut out, max_conc);
+    out.push(b' ');
+    push_u64(&mut out, default_exec);
+    out.push(b' ');
+    push_u64(&mut out, eff_default);
+    out.push(b' ');
+    push_hex(&mut out, mult_slice);
+    out.push(b'\n');
+    out
+}
+
+#[total]
+fn handle_he(tokens: &[Vec<u8>]) -> Vec<u8> {
+    if tokens.len() != 3 {
+        return err_line(b"bad_args");
+    }
+    let explicit = match parse_i64(&tokens[1]) {
+        Some(v) => if v > 0 { v as u64 } else { 0 },
+        None => return err_line(b"bad_args"),
+    };
+    let max_ram = match parse_i64(&tokens[2]) {
+        Some(v) => if v > 0 { v as u64 } else { 0 },
+        None => return err_line(b"bad_args"),
+    };
+    let val = effective_default_exec_ram(explicit, max_ram);
+    let mut out: Vec<u8> = Vec::new();
+    push_bytes(&mut out, b"OK ");
+    push_u64(&mut out, val);
+    out.push(b'\n');
+    out
+}
+
+#[total]
+fn handle_ef(tokens: &[Vec<u8>]) -> Vec<u8> {
+    if tokens.len() != 8 {
+        return err_line(b"bad_args");
+    }
+    let max_disk = match parse_i64(&tokens[1]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let interval_ns = match parse_i64(&tokens[2]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let has_last = match parse_bool(&tokens[3]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let last_walk = match parse_i64(&tokens[4]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let now_unix = match parse_i64(&tokens[5]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let db_bytes = match parse_i64(&tokens[6]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let sql_mod = match parse_i64(&tokens[7]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let mut out: Vec<u8> = Vec::new();
+    match eval_fast_path(max_disk, interval_ns, has_last, last_walk, now_unix, db_bytes, sql_mod) {
+        FastPathDecision::SkipWalk { est_bytes } => {
+            push_bytes(&mut out, b"SKIP ");
+            push_u64(&mut out, est_bytes);
+        }
+        FastPathDecision::NeedWalk { record_walk } => {
+            push_bytes(&mut out, b"WALK ");
+            push_bool(&mut out, record_walk);
+        }
+    }
+    out.push(b'\n');
+    out
+}
+
+#[total]
+fn handle_ep(tokens: &[Vec<u8>]) -> Vec<u8> {
+    if tokens.len() != 7 {
+        return err_line(b"bad_args");
+    }
+    let phase = match parse_u64(&tokens[1]) {
+        Some(0) => BudgetPhase::AfterExactMeasure,
+        Some(1) => BudgetPhase::AfterInitialReclaim,
+        Some(2) => BudgetPhase::AfterUpgradeReclaim,
+        Some(3) => BudgetPhase::AfterOrphanSweep,
+        _ => return err_line(b"bad_args"),
+    };
+    let max_disk = match parse_i64(&tokens[2]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let cur_bytes = match parse_i64(&tokens[3]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let wal_busy = match parse_bool(&tokens[4]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let skip_mod = match parse_bool(&tokens[5]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let has_cb = match parse_bool(&tokens[6]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let mut out: Vec<u8> = Vec::new();
+    match decide_budget_phase(phase, max_disk, cur_bytes, wal_busy, skip_mod, has_cb) {
+        BudgetAction::DoneNoop => push_bytes(&mut out, b"NOOP"),
+        BudgetAction::DoneUnderBudget { record_walk } => {
+            push_bytes(&mut out, b"UNDER ");
+            push_bool(&mut out, record_walk);
+        }
+        BudgetAction::StopWalBusy => push_bytes(&mut out, b"WAL_BUSY"),
+        BudgetAction::ReclaimSlack => push_bytes(&mut out, b"RECLAIM"),
+        BudgetAction::PrepareModuleUpgrade => push_bytes(&mut out, b"UPGRADE"),
+        BudgetAction::SweepOrphans => push_bytes(&mut out, b"ORPHANS"),
+        BudgetAction::StartEvictionLoop => push_bytes(&mut out, b"EVICT"),
+    }
+    out.push(b'\n');
+    out
+}
+
+#[total]
+fn handle_eb(tokens: &[Vec<u8>]) -> Vec<u8> {
+    if tokens.len() != 6 {
+        return err_line(b"bad_args");
+    }
+    let cur_bytes = match parse_i64(&tokens[1]) {
+        Some(v) => if v >= 0 { v } else { return err_line(b"bad_args") },
+        None => return err_line(b"bad_args"),
+    };
+    let est_bytes = match parse_i64(&tokens[2]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let mod_freed = match parse_i64(&tokens[3]) {
+        Some(v) => if v >= 0 { v } else { return err_line(b"bad_args") },
+        None => return err_line(b"bad_args"),
+    };
+    let last_fl = match parse_i64(&tokens[4]) {
+        Some(v) => if v >= 0 { v } else { return err_line(b"bad_args") },
+        None => return err_line(b"bad_args"),
+    };
+    let max_disk = match parse_i64(&tokens[5]) {
+        Some(v) => if v >= 0 { v } else { return err_line(b"bad_args") },
+        None => return err_line(b"bad_args"),
+    };
+    let bounds = compute_batch_bounds(cur_bytes, est_bytes, mod_freed, last_fl, max_disk);
+    let mut out: Vec<u8> = Vec::new();
+    push_bytes(&mut out, b"OK ");
+    push_u64(&mut out, bounds.target_free);
+    out.push(b' ');
+    push_i64(&mut out, bounds.freelist_stop);
+    out.push(b'\n');
+    out
+}
+
+#[total]
+fn handle_ec(tokens: &[Vec<u8>]) -> Vec<u8> {
+    if tokens.len() != 5 {
+        return err_line(b"bad_args");
+    }
+    let now_unix = match parse_i64(&tokens[1]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let last_used = match parse_i64(&tokens[2]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let has_stamp = match parse_bool(&tokens[3]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let oldest_stamp = match parse_i64(&tokens[4]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let mut out: Vec<u8> = Vec::new();
+    push_bytes(&mut out, b"OK ");
+    push_bool(&mut out, should_evict_stamps_before(has_stamp, oldest_stamp, last_used));
+    out.push(b' ');
+    push_bool(&mut out, is_under_24h(now_unix, last_used));
+    out.push(b'\n');
+    out
+}
+
+#[total]
+fn handle_es(tokens: &[Vec<u8>]) -> Vec<u8> {
+    if tokens.len() != 8 {
+        return err_line(b"bad_args");
+    }
+    let raw_freed = match parse_i64(&tokens[1]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let est_before = match parse_i64(&tokens[2]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let target_free = match parse_i64(&tokens[3]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let page_size = match parse_i64(&tokens[4]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let fl_stop = match parse_i64(&tokens[5]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let fl_bytes = match parse_i64(&tokens[6]) {
+        Some(v) => if v >= 0 { v } else { return err_line(b"bad_args") },
+        None => return err_line(b"bad_args"),
+    };
+    let mod_freed = match parse_i64(&tokens[7]) {
+        Some(v) => if v >= 0 { v } else { return err_line(b"bad_args") },
+        None => return err_line(b"bad_args"),
+    };
+    let step_est = advance_evicted_estimate(raw_freed);
+    let step_i64 = step_est as i64;
+    let est_after = if est_before <= 9_223_372_036_854_775_807 - step_i64 {
+        est_before + step_i64
+    } else {
+        9_223_372_036_854_775_807
+    };
+    let stop = should_stop_batch(est_after, target_free, page_size, fl_stop, fl_bytes, mod_freed);
+    let mut out: Vec<u8> = Vec::new();
+    push_bytes(&mut out, b"OK ");
+    push_u64(&mut out, step_est);
+    out.push(b' ');
+    push_bool(&mut out, stop);
+    out.push(b'\n');
+    out
+}
+
+#[total]
+fn handle_el(tokens: &[Vec<u8>]) -> Vec<u8> {
+    if tokens.len() != 7 {
+        return err_line(b"bad_args");
+    }
+    let est_bytes = match parse_i64(&tokens[1]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let cur_bytes = match parse_i64(&tokens[2]) {
+        Some(v) => if v >= 0 { v } else { return err_line(b"bad_args") },
+        None => return err_line(b"bad_args"),
+    };
+    let mod_freed = match parse_i64(&tokens[3]) {
+        Some(v) => if v >= 0 { v } else { return err_line(b"bad_args") },
+        None => return err_line(b"bad_args"),
+    };
+    let last_fl = match parse_i64(&tokens[4]) {
+        Some(v) => if v >= 0 { v } else { return err_line(b"bad_args") },
+        None => return err_line(b"bad_args"),
+    };
+    let max_disk = match parse_i64(&tokens[5]) {
+        Some(v) => if v >= 0 { v } else { return err_line(b"bad_args") },
+        None => return err_line(b"bad_args"),
+    };
+    let pending = match parse_u64(&tokens[6]) {
+        Some(v) => v,
+        None => return err_line(b"bad_args"),
+    };
+    let flush = should_flush_batch(est_bytes, cur_bytes, mod_freed, last_fl, max_disk, pending);
+    let mut out: Vec<u8> = Vec::new();
+    push_bytes(&mut out, b"OK ");
+    push_bool(&mut out, flush);
+    out.push(b'\n');
+    out
+}
+
+#[total]
+pub fn handle_command(line: &[u8]) -> Vec<u8> {
+    let tokens = split_tokens(line);
+    if tokens.is_empty() {
+        return err_line(b"empty");
+    }
+    let cmd = &tokens[0];
+    if bytes_eq(cmd, b"TP") {
+        handle_tp(&tokens)
+    } else if bytes_eq(cmd, b"TV") {
+        handle_tv(&tokens)
+    } else if bytes_eq(cmd, b"TD") {
+        handle_td(&tokens)
+    } else if bytes_eq(cmd, b"TI") {
+        handle_ti(&tokens)
+    } else if bytes_eq(cmd, b"HL") {
+        handle_hl(&tokens)
+    } else if bytes_eq(cmd, b"HE") {
+        handle_he(&tokens)
+    } else if bytes_eq(cmd, b"EF") {
+        handle_ef(&tokens)
+    } else if bytes_eq(cmd, b"EP") {
+        handle_ep(&tokens)
+    } else if bytes_eq(cmd, b"EB") {
+        handle_eb(&tokens)
+    } else if bytes_eq(cmd, b"EC") {
+        handle_ec(&tokens)
+    } else if bytes_eq(cmd, b"ES") {
+        handle_es(&tokens)
+    } else if bytes_eq(cmd, b"EL") {
+        handle_el(&tokens)
+    } else {
+        err_line(b"unknown_cmd")
+    }
+}
+
+#[unconfined]
+#[never_panics]
+fn main() -> u8 {
+    let mut buf: [u8; 4096] = [0; 4096];
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        match io::read(0, &mut buf) {
+            Ok(0) => {
+                if !line.is_empty() {
+                    let resp = handle_command(&line);
+                    if io::write_all(1, &resp).is_err() {
+                        return 1;
+                    }
+                }
+                return 0;
+            }
+            Ok(n) => {
+                let mut i: usize = 0;
+                while i < n {
+                    let b = buf[i];
+                    if b == b'\n' {
+                        let resp = handle_command(&line);
+                        line.clear();
+                        if io::write_all(1, &resp).is_err() {
+                            return 1;
+                        }
+                    } else {
+                        line.push(b);
+                    }
+                    i += 1;
+                }
+            }
+            Err(errno) => {
+                if errno.0 == EINTR {
+                    continue;
+                }
+                return 1;
+            }
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn test_cli_protocol() {
+    assert!(bytes_eq(&handle_command(b"TP 0 3 636865636b2d312e6c6f636b 73657373696f6e2d312e6c6f636b 636865636b696e2e6c6f636b"), b"OK check - -\n"));
+    assert!(bytes_eq(&handle_command(b"TP 1 3 636865636b2d312e6c6f636b 73657373696f6e2d312e6c6f636b 636865636b696e2e6c6f636b"), b"OK check probe -\n"));
+    assert!(bytes_eq(&handle_command(b"TV check 0 4"), b"OK 4 wait check\n"));
+    assert!(bytes_eq(&handle_command(b"TV check 5 4"), b"ERR total_ram_exceeded\n"));
+    assert!(bytes_eq(&handle_command(b"TD exclusive 0 4 2 - 0"), b"OK 1 0 exec-wait exec 0 0 0 0\n"));
+    assert!(bytes_eq(&handle_command(b"HE 0 2048"), b"OK 2048\n"));
+    assert!(bytes_eq(&handle_command(b"HE 0 8192"), b"OK 4096\n"));
+    assert!(bytes_eq(&handle_command(b"EF 1000 3600000000000 1 100 200 300 400"), b"SKIP 700\n"));
+    assert!(bytes_eq(&handle_command(b"EP 3 100 200 1 0 0"), b"WAL_BUSY\n"));
+    assert!(bytes_eq(&handle_command(b"EC 100 200 1 150"), b"OK 1 1\n"));
+    assert!(bytes_eq(&handle_command(b"EB 1000 900 100 50 500"), b"OK 350 400\n"));
+    assert!(bytes_eq(&handle_command(b"ES 0 0 10 4096 100 0 0"), b"OK 1 0\n"));
+    assert!(bytes_eq(&handle_command(b"EL 400 1000 100 50 500 1"), b"OK 1\n"));
+}

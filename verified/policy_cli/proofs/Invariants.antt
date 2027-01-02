@@ -1,0 +1,60 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.lean_fast_policy.crate.given use
+    aggregate_entries-given, codec-decode_hex_or_dash-given, codec-parse_u64-given,
+    codec-push_bytes-given, codec-push_hex-given, codec-push_u64-given, codec-split_tokens-given,
+    handle_tp-given
+from RattleGenerated.Prelude use length, ℕ, ◌%◌, ◌-◌, ◌≡◌, ◌≤◌
+
+abbrev pub codec-split_tokens {𝓁} : codec-split_tokens-given {𝓁, _}
+codec-split_tokens = record {
+  loop-i = λ now. now.i ≤ length now.line.now;
+  loop-i-measure = λ now. length now.line - now.i;
+}
+
+abbrev pub codec-parse_u64 {𝓁} : codec-parse_u64-given {𝓁, _}
+codec-parse_u64 = record {
+  loop-i = λ now. now.i ≤ length now.bytes.now;
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub codec-decode_hex_or_dash {𝓁} : codec-decode_hex_or_dash-given {𝓁, _}
+codec-decode_hex_or_dash = record {
+  loop-i = λ now. (now.i ≤ length now.bytes.now) × (now.i % 2 ≡ 0);
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub codec-push_bytes {𝓁} : codec-push_bytes-given {𝓁, _}
+codec-push_bytes = record {
+  loop-i = λ now. now.i ≤ length now.s.now;
+  loop-i-measure = λ now. length now.s - now.i;
+}
+
+abbrev pub codec-push_hex {𝓁} : codec-push_hex-given {𝓁, _}
+codec-push_hex = record {
+  loop-i = λ now. now.i ≤ length now.s.now;
+  loop-i-measure = λ now. length now.s - now.i;
+}
+
+abbrev pub codec-push_u64 {𝓁} : codec-push_u64-given {𝓁, _}
+codec-push_u64 = record {
+  loop-n = λ now. now.len ≤ 20;
+  loop-n-measure = λ now. 20 - now.len;
+  loop-len = λ now. now.len ≤ 20;
+  loop-len-measure = λ now. now.len;
+}
+
+abbrev pub aggregate_entries {𝓁} : aggregate_entries-given {𝓁, _}
+aggregate_entries = record {
+  loop-idx = λ now.
+      (now.idx ≤ now.count)
+      × (now.counts.reserved_mib ≤ 9223372036854775807);
+  loop-idx-measure = λ now. now.count - now.idx;
+}
+
+abbrev pub handle_tp {𝓁} : handle_tp-given {𝓁, _}
+handle_tp = record {
+  loop-idx = λ now. now.idx ≤ now.count;
+  loop-idx-measure = λ now. now.count - now.idx;
+}

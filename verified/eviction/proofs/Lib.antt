@@ -1,0 +1,97 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from Rattle.lean_fast_eviction.specs use
+    AfterExactMeasure, AfterInitialReclaim, AfterOrphanSweep, AfterUpgradeReclaim, BudgetAction,
+    BudgetPhase, DoneNoop, DoneUnderBudget, FastPathDecision, NeedWalk, PrepareModuleUpgrade,
+    ReclaimSlack, SkipWalk, StartEvictionLoop, StopWalBusy, SweepOrphans, decide_budget_phase,
+    eval_fast_path, exact_walk_due, is_under_24h, should_evict_stamps_before
+from RattleGenerated.Prelude use Bool, false, pos, true, ℕ, ℤ, ◌+◌, ◌+ℤ◌, ◌<ℤ◌, ◌≡◌, ◌≢◌, ◌≤ℤ◌
+
+-- Formal safety & progress corollaries proved directly over the verified eviction spec.
+
+-- E1 (Safety): Clock skew (now_unix < last_walk_unix) always forces exact walk reconciliation.
+pub clock_skew_forces_exact_walk :
+    (now_unix last_walk_unix interval_ns : ℤ)
+    → now_unix <ℤ last_walk_unix
+    → exact_walk_due now_unix last_walk_unix interval_ns ≡ true
+clock_skew_forces_exact_walk now_unix last_walk_unix interval_ns h = grind
+
+-- E2 (Progress): Fresh under-budget cache skips exact walk and returns exact estimated bytes.
+pub fresh_under_budget_skips_walk :
+    (max_disk interval_ns last_walk now_unix : ℤ) (db sm : ℕ)
+    → pos 0 <ℤ max_disk
+    → pos 0 <ℤ interval_ns
+    → exact_walk_due now_unix last_walk interval_ns ≡ false
+    → pos (db + sm) ≤ℤ max_disk
+    → eval_fast_path max_disk interval_ns true last_walk now_unix (pos db) (pos sm) ≡ SkipWalk (db + sm)
+fresh_under_budget_skips_walk max_disk interval_ns last_walk now_unix db sm hm hi hdue hsum = grind
+
+-- E2b (Safety): Over-budget fast path never skips walk (falls back to exact walk without false eviction).
+pub over_budget_fast_path_forces_walk :
+    (max_disk interval_ns last_walk now_unix : ℤ) (db sm : ℕ)
+    → max_disk <ℤ pos (db + sm)
+    → eval_fast_path max_disk interval_ns true last_walk now_unix (pos db) (pos sm) ≢ SkipWalk (db + sm)
+over_budget_fast_path_forces_walk max_disk interval_ns last_walk now_unix db sm hover = grind
+
+-- E3 (Safety): Unlimited budget (max_disk_bytes <= 0) always terminates as DoneNoop without eviction.
+pub unlimited_budget_is_noop :
+    (phase : BudgetPhase) (max_disk cur : ℤ) (wal_busy skip_mod has_cb : Bool)
+    → max_disk ≤ℤ pos 0
+    → decide_budget_phase phase max_disk cur wal_busy skip_mod has_cb ≡ DoneNoop
+unlimited_budget_is_noop phase max_disk cur wal_busy skip_mod has_cb h = grind
+
+-- E4 (Safety): Whenever cur_bytes <= max_disk_bytes, eviction loop is never started.
+pub under_budget_never_evicts :
+    (phase : BudgetPhase) (max_disk cur : ℤ) (wal_busy skip_mod has_cb : Bool)
+    → cur ≤ℤ max_disk
+    → decide_budget_phase phase max_disk cur wal_busy skip_mod has_cb ≢ StartEvictionLoop
+under_budget_never_evicts phase max_disk cur wal_busy skip_mod has_cb h = grind
+
+-- E5 (Safety): When a concurrent reader pins the WAL (wal_busy = true), AfterOrphanSweep stops instead of evicting.
+pub wal_busy_stops_eviction :
+    (max_disk cur : ℤ) (skip_mod has_cb : Bool)
+    → pos 0 <ℤ max_disk
+    → max_disk <ℤ cur
+    → decide_budget_phase AfterOrphanSweep max_disk cur true skip_mod has_cb ≡ StopWalBusy
+wal_busy_stops_eviction max_disk cur skip_mod has_cb hm hover = grind
+
+-- E6 (Safety): When skip_modules = true, neither PrepareModuleUpgrade nor SweepOrphans is ever scheduled.
+pub skip_modules_never_touches_modules :
+    (phase : BudgetPhase) (max_disk cur : ℤ) (wal_busy has_cb : Bool)
+    → (decide_budget_phase phase max_disk cur wal_busy true has_cb ≢ PrepareModuleUpgrade)
+      × (decide_budget_phase phase max_disk cur wal_busy true has_cb ≢ SweepOrphans)
+skip_modules_never_touches_modules AfterExactMeasure max_disk cur wal_busy has_cb = grind
+skip_modules_never_touches_modules AfterInitialReclaim max_disk cur wal_busy has_cb = grind
+skip_modules_never_touches_modules AfterUpgradeReclaim max_disk cur wal_busy has_cb = grind
+skip_modules_never_touches_modules AfterOrphanSweep max_disk cur wal_busy has_cb = grind
+
+-- E7 (Progress): Over-budget state machine advances monotonically through reclaim -> upgrade -> orphans -> eviction.
+pub over_budget_phase_progress :
+    (max_disk cur : ℤ)
+    → pos 0 <ℤ max_disk
+    → max_disk <ℤ cur
+    → (decide_budget_phase AfterExactMeasure max_disk cur false false true ≡ ReclaimSlack)
+      × (decide_budget_phase AfterInitialReclaim max_disk cur false false true ≡ PrepareModuleUpgrade)
+      × (decide_budget_phase AfterInitialReclaim max_disk cur false false false ≡ SweepOrphans)
+      × (decide_budget_phase AfterUpgradeReclaim max_disk cur false false true ≡ SweepOrphans)
+      × (decide_budget_phase AfterOrphanSweep max_disk cur false false true ≡ StartEvictionLoop)
+      × (decide_budget_phase AfterInitialReclaim max_disk cur false true true ≡ StartEvictionLoop)
+over_budget_phase_progress max_disk cur hm hover = grind
+
+-- E8 (Safety): Clock skew (now_unix < last_used_unix) always classifies evicted items as under 24h (recent).
+pub clock_skew_counts_under_24h :
+    (now_unix last_used_unix : ℤ)
+    → now_unix <ℤ last_used_unix
+    → is_under_24h now_unix last_used_unix ≡ true
+clock_skew_counts_under_24h now_unix last_used_unix h = grind
+
+-- E9 (Safety & Progress): Interleaved stamp eviction fires iff a stamp exists and is as old as or older than candidate.
+pub stamp_interleaving_exact :
+    (oldest_stamp cand_last : ℤ)
+    → (oldest_stamp ≤ℤ cand_last → should_evict_stamps_before true oldest_stamp cand_last ≡ true)
+      × (cand_last <ℤ oldest_stamp → should_evict_stamps_before true oldest_stamp cand_last ≡ false)
+      × (should_evict_stamps_before false oldest_stamp cand_last ≡ false)
+stamp_interleaving_exact oldest_stamp cand_last = (λ h. grind, λ h. grind, grind)

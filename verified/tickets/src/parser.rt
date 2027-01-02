@@ -1,0 +1,537 @@
+use crate::{TicketKind, MAX_MIB};
+
+pub fn cmp_bytes(a: &[u8], b: &[u8]) -> i8 {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() };
+    let mut i: usize = 0;
+    while i < min_len {
+        if a[i] < b[i] {
+            return -1;
+        }
+        if a[i] > b[i] {
+            return 1;
+        }
+        i += 1;
+    }
+    if a.len() < b.len() {
+        -1
+    } else if a.len() > b.len() {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn min_id<'a>(a: &'a [u8], b: &'a [u8]) -> &'a [u8] {
+    if a.is_empty() {
+        b
+    } else if !b.is_empty() && cmp_bytes(b, a) < 0 {
+        b
+    } else {
+        a
+    }
+}
+
+pub fn is_queue_head(oldest: &[u8], my_id: &[u8]) -> bool {
+    if oldest.is_empty() {
+        true
+    } else if my_id.is_empty() {
+        false
+    } else {
+        cmp_bytes(oldest, my_id) >= 0
+    }
+}
+
+pub fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    cmp_bytes(a, b) == 0
+}
+
+pub fn starts_with(haystack: &[u8], prefix: &[u8]) -> bool
+    ensures { result ≡ true → length prefix.now ≤ length haystack.now }
+{
+    if haystack.len() < prefix.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < prefix.len() {
+        if haystack[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn ends_with(haystack: &[u8], suffix: &[u8]) -> bool
+    ensures { result ≡ true → length suffix.now ≤ length haystack.now }
+{
+    if haystack.len() < suffix.len() {
+        return false;
+    }
+    let start = haystack.len() - suffix.len();
+    let mut i: usize = 0;
+    while i < suffix.len() {
+        if haystack[start + i] != suffix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn parse_ticket_name(name: &[u8]) -> (TicketKind, usize)
+    ensures { result.0 ≢ types.Ignored → result.1 + 5 ≤ length name.now }
+{
+    if bytes_eq(name, b"checkin.lock") {
+        return (TicketKind::Ignored, 0);
+    }
+    if !ends_with(name, b".lock") {
+        return (TicketKind::Ignored, 0);
+    }
+    let stem = &name[0..name.len() - 5];
+    if starts_with(stem, b".tmp-") {
+        return (TicketKind::Tmp, 5);
+    }
+    if starts_with(stem, b"exec-wait-") {
+        return (TicketKind::ExecWait, 10);
+    }
+    if starts_with(stem, b"exec-ram-") {
+        return (TicketKind::ExecRam, 9);
+    }
+    if starts_with(stem, b"slot-wait-") {
+        return (TicketKind::SlotWait, 10);
+    }
+    if starts_with(stem, b"session-") {
+        return (TicketKind::Session, 8);
+    }
+    if starts_with(stem, b"exec-") {
+        return (TicketKind::Exec, 5);
+    }
+    if starts_with(stem, b"check-") {
+        return (TicketKind::Check, 6);
+    }
+    if starts_with(stem, b"wait-") {
+        return (TicketKind::Wait, 5);
+    }
+    (TicketKind::Ignored, 0)
+}
+
+pub fn parse_non_neg_i64(bytes: &[u8]) -> Option<u64>
+    ensures { (v : ℕ) → result ≡ Some v → v ≤ specs.MAX_MIB }
+{
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        let digit = (b - b'0') as u64;
+        if acc > (MAX_MIB - digit) / 10 {
+            return None;
+        }
+        acc = acc * 10 + digit;
+        i += 1;
+    }
+    Some(acc)
+}
+
+pub fn trim_ascii_ws(bytes: &[u8]) -> &[u8] {
+    let mut start: usize = 0;
+    while start < bytes.len() && is_ws(bytes[start]) {
+        start += 1;
+    }
+    let mut end: usize = bytes.len();
+    while end > start && is_ws(bytes[end - 1]) {
+        end -= 1;
+    }
+    &bytes[start..end]
+}
+
+fn is_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\n' || b == b'\r'
+}
+
+pub fn validate_dynamic_multiplier(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut dot: usize = bytes.len();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'.' {
+            dot = i;
+            break;
+        }
+        i += 1;
+    }
+    if dot == 0 {
+        return false;
+    }
+    if dot > 1 && bytes[0] == b'0' {
+        return false;
+    }
+    let mut int_val: u64 = 0;
+    let mut j: usize = 0;
+    while j < dot {
+        let b = bytes[j];
+        if b < b'0' || b > b'9' {
+            return false;
+        }
+        let d = (b - b'0') as u64;
+        if int_val <= 100 {
+            int_val = int_val * 10 + d;
+        }
+        j += 1;
+    }
+    let mut frac_nonzero = false;
+    if dot < bytes.len() {
+        let frac_start = dot + 1;
+        if frac_start == bytes.len() {
+            return false;
+        }
+        let mut k: usize = frac_start;
+        while k < bytes.len() {
+            let b = bytes[k];
+            if b < b'0' || b > b'9' {
+                return false;
+            }
+            if b != b'0' {
+                frac_nonzero = true;
+            }
+            k += 1;
+        }
+    }
+    if int_val == 0 {
+        !frac_nonzero
+    } else if int_val < 100 {
+        true
+    } else if int_val == 100 {
+        !frac_nonzero
+    } else {
+        false
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct ParsedHostJSON {
+    pub has_cache_disk: bool,
+    pub cache_disk: u64,
+    pub has_total_ram: bool,
+    pub total_ram: u64,
+    pub has_max_conc: bool,
+    pub max_conc: u64,
+    pub has_default_exec: bool,
+    pub default_exec: u64,
+    pub has_mult: bool,
+    pub mult_start: usize,
+    pub mult_end: usize,
+}
+
+fn skip_ws(bytes: &[u8], mut pos: usize) -> usize
+    requires { pos ≤ length bytes.now }
+    ensures { pos ≤ result × result ≤ length bytes.now }
+{
+    while pos < bytes.len() && is_ws(bytes[pos]) {
+        pos += 1;
+    }
+    pos
+}
+
+fn parse_json_non_neg_i64(s: &[u8]) -> Option<u64>
+    ensures { (v : ℕ) → result ≡ Some v → v ≤ specs.MAX_MIB }
+{
+    if s.len() > 1 && s[0] == b'0' {
+        return None;
+    }
+    parse_non_neg_i64(s)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    if b >= b'0' && b <= b'9' {
+        Some(b - b'0')
+    } else if b >= b'a' && b <= b'f' {
+        Some(b - b'a' + 10)
+    } else if b >= b'A' && b <= b'F' {
+        Some(b - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+fn parse_json_key(bytes: &[u8], pos: usize) -> Option<([u8; 32], usize, bool, usize)>
+    requires { pos ≤ length bytes.now }
+    ensures {
+        (buf : _) → (n : ℕ) → (ov : Bool) → (next : ℕ) → result ≡ Some (buf, n, ov, next) →
+            pos < next × n ≤ 32 × next ≤ length bytes.now
+    }
+{
+    if pos >= bytes.len() || bytes[pos] != b'"' {
+        return None;
+    }
+    let mut buf: [u8; 32] = [0; 32];
+    let mut len: usize = 0;
+    let mut overflow = false;
+    let mut i = pos + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            return Some((buf, len, overflow, i + 1));
+        }
+        if b < 0x20 {
+            return None;
+        }
+        if b == b'\\' {
+            if i + 1 >= bytes.len() {
+                return None;
+            }
+            let esc = bytes[i + 1];
+            let decoded: u8 = if esc == b'"' || esc == b'\\' || esc == b'/' {
+                i += 2;
+                esc
+            } else if esc == b'b' {
+                i += 2;
+                0x08
+            } else if esc == b'f' {
+                i += 2;
+                0x0c
+            } else if esc == b'n' {
+                i += 2;
+                b'\n'
+            } else if esc == b'r' {
+                i += 2;
+                b'\r'
+            } else if esc == b't' {
+                i += 2;
+                b'\t'
+            } else if esc == b'u' {
+                if i + 5 >= bytes.len() {
+                    return None;
+                }
+                let h0 = match hex_val(bytes[i + 2]) {
+                    Some(v) => v as u32,
+                    None => return None,
+                };
+                let h1 = match hex_val(bytes[i + 3]) {
+                    Some(v) => v as u32,
+                    None => return None,
+                };
+                let h2 = match hex_val(bytes[i + 4]) {
+                    Some(v) => v as u32,
+                    None => return None,
+                };
+                let h3 = match hex_val(bytes[i + 5]) {
+                    Some(v) => v as u32,
+                    None => return None,
+                };
+                let cp = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3;
+                i += 6;
+                if cp < 0x80 {
+                    cp as u8
+                } else {
+                    0x80
+                }
+            } else {
+                return None;
+            };
+            if len < 32 {
+                buf[len] = decoded;
+                len += 1;
+            } else {
+                overflow = true;
+            }
+        } else {
+            if len < 32 {
+                buf[len] = b;
+                len += 1;
+            } else {
+                overflow = true;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+fn parse_raw_token(bytes: &[u8], pos: usize) -> Option<(usize, usize)>
+    requires { pos ≤ length bytes.now }
+    ensures {
+        (s : ℕ) → (e : ℕ) → result ≡ Some (s, e) →
+            pos ≡ s × s < e × e ≤ length bytes.now
+    }
+{
+    let mut i = pos;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if is_ws(b) || b == b',' || b == b'}' {
+            break;
+        }
+        i += 1;
+    }
+    if i == pos {
+        None
+    } else {
+        Some((pos, i))
+    }
+}
+
+pub fn parse_host_json(bytes: &[u8]) -> Result<ParsedHostJSON, ()>
+    ensures {
+        (r : _) → result ≡ Ok r →
+            r.cache_disk ≤ specs.MAX_MIB
+            × r.total_ram ≤ specs.MAX_MIB
+            × r.max_conc ≤ specs.MAX_MIB
+            × r.default_exec ≤ specs.MAX_MIB
+            × r.mult_start ≤ r.mult_end
+            × r.mult_end ≤ length bytes.now
+    }
+{
+    let mut out = ParsedHostJSON {
+        has_cache_disk: false,
+        cache_disk: 0,
+        has_total_ram: false,
+        total_ram: 0,
+        has_max_conc: false,
+        max_conc: 0,
+        has_default_exec: false,
+        default_exec: 0,
+        has_mult: false,
+        mult_start: 0,
+        mult_end: 0,
+    };
+    let mut pos = skip_ws(bytes, 0);
+    if pos >= bytes.len() || bytes[pos] != b'{' {
+        return Err(());
+    }
+    pos = skip_ws(bytes, pos + 1);
+    if pos < bytes.len() && bytes[pos] == b'}' {
+        pos = skip_ws(bytes, pos + 1);
+        if pos == bytes.len() {
+            return Ok(out);
+        }
+        return Err(());
+    }
+    'fields: while pos < bytes.len() {
+        let (kbuf, klen, kov, next_pos) = match parse_json_key(bytes, pos) {
+            Some(v) => v,
+            None => return Err(()),
+        };
+        if kov {
+            return Err(());
+        }
+        let key = &kbuf[0..klen];
+        pos = skip_ws(bytes, next_pos);
+        if pos >= bytes.len() || bytes[pos] != b':' {
+            return Err(());
+        }
+        pos = skip_ws(bytes, pos + 1);
+        let (vs, ve) = match parse_raw_token(bytes, pos) {
+            Some(v) => v,
+            None => return Err(()),
+        };
+        let val = &bytes[vs..ve];
+        if bytes_eq(key, b"max_cache_disk_mib") {
+            if out.has_cache_disk {
+                return Err(());
+            }
+            match parse_json_non_neg_i64(val) {
+                Some(v) => {
+                    out.has_cache_disk = true;
+                    out.cache_disk = v;
+                }
+                None => return Err(()),
+            }
+        } else if bytes_eq(key, b"max_total_ram_mib") {
+            if out.has_total_ram {
+                return Err(());
+            }
+            match parse_json_non_neg_i64(val) {
+                Some(v) => {
+                    out.has_total_ram = true;
+                    out.total_ram = v;
+                }
+                None => return Err(()),
+            }
+        } else if bytes_eq(key, b"max_concurrent_checks") {
+            if out.has_max_conc {
+                return Err(());
+            }
+            match parse_json_non_neg_i64(val) {
+                Some(v) => {
+                    out.has_max_conc = true;
+                    out.max_conc = v;
+                }
+                None => return Err(()),
+            }
+        } else if bytes_eq(key, b"default_exec_ram_mib") {
+            if out.has_default_exec {
+                return Err(());
+            }
+            match parse_json_non_neg_i64(val) {
+                Some(v) => {
+                    out.has_default_exec = true;
+                    out.default_exec = v;
+                }
+                None => return Err(()),
+            }
+        } else if bytes_eq(key, b"dynamic_ram_multiplier") {
+            if out.has_mult || !validate_dynamic_multiplier(val) {
+                return Err(());
+            }
+            out.has_mult = true;
+            out.mult_start = vs;
+            out.mult_end = ve;
+        } else {
+            return Err(());
+        }
+        pos = skip_ws(bytes, ve);
+        if pos >= bytes.len() {
+            return Err(());
+        }
+        if bytes[pos] == b',' {
+            pos = skip_ws(bytes, pos + 1);
+            continue;
+        }
+        if bytes[pos] == b'}' {
+            pos = skip_ws(bytes, pos + 1);
+            if pos == bytes.len() {
+                return Ok(out);
+            }
+            return Err(());
+        }
+        return Err(());
+    }
+    Err(())
+}
+
+#[test]
+#[partial]
+fn test_parsers() {
+    assert_eq!(parse_ticket_name(b"checkin.lock"), (TicketKind::Ignored, 0));
+    assert_eq!(parse_ticket_name(b"exec-wait-123.lock"), (TicketKind::ExecWait, 10));
+    assert_eq!(parse_ticket_name(b"exec-ram-123.lock"), (TicketKind::ExecRam, 9));
+    assert_eq!(parse_ticket_name(b"exec-123.lock"), (TicketKind::Exec, 5));
+    assert_eq!(parse_ticket_name(b"slot-wait-123.lock"), (TicketKind::SlotWait, 10));
+    assert_eq!(parse_ticket_name(b"wait-123.lock"), (TicketKind::Wait, 5));
+    assert_eq!(parse_non_neg_i64(b"0"), Some(0));
+    assert_eq!(parse_non_neg_i64(b"-0"), None);
+    assert_eq!(parse_non_neg_i64(b"+1"), None);
+    assert!(validate_dynamic_multiplier(b"0"));
+    assert!(validate_dynamic_multiplier(b"0.0"));
+    assert!(validate_dynamic_multiplier(b"1.5"));
+    assert!(validate_dynamic_multiplier(b"100.0"));
+    assert!(!validate_dynamic_multiplier(b"0.5"));
+    assert!(!validate_dynamic_multiplier(b"0.000000000000000000001"));
+    assert!(!validate_dynamic_multiplier(b"100.1"));
+    assert!(!validate_dynamic_multiplier(b"02"));
+    assert!(parse_host_json(b"{}").is_ok());
+    assert!(parse_host_json(b"{\"max_total_ram_mib\": 512, \"dynamic_ram_multiplier\": 2.5}").is_ok());
+    assert!(parse_host_json(b"{\"max_total_ram_\\u006dib\": 512}").is_ok());
+    assert!(parse_host_json(b"{\"max_cache_disk_mib\": 0}").is_ok());
+    assert!(parse_host_json(b"{\"max_cache_disk_mib\": 01}").is_err());
+    assert!(parse_host_json(b"{\"max_total_ram_mib\": 1, \"max_total_ram_mib\": 2}").is_err());
+    assert!(parse_host_json(b"{\"unknown\": 1}").is_err());
+    assert!(parse_host_json(b"{} {}").is_err());
+}

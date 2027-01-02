@@ -1,0 +1,128 @@
+from Prim.Native.Nat use suc, zero
+pub from Rattle.lean_fast_tickets.types use
+    Check, ClaimError, Exec, ExecRam, ExecWait, HostLimits, Ignored, InvalidInput,
+    OpCheckInSession, OpCheckStandalone, OpConcurrencySlot, OpExec, OpExecSlot, OpExclusive,
+    OpJobExec, OpJobSession, OpKind, OpSession, OpUpgradeExclusive, QueueHeads, ScanCounts,
+    Session, SlotWait, TicketKind, Tmp, TotalRamExceeded, Wait
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, inl, inr, leb, length,
+    ltb, max, min, not, pos, refl, true, ℕ, ℤ, ⊤, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌||◌,
+    ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+abbrev pub MAX_MIB : ℕ
+MAX_MIB = 9223372036854775807
+
+abbrev pub DEFAULT_EXEC_RAM_MIB : ℕ
+DEFAULT_EXEC_RAM_MIB = 4096
+
+abbrev pub effective_default_exec_ram : ℕ → ℕ → ℕ
+effective_default_exec_ram explicit_default max_total_ram =
+    cond (ltb 0 explicit_default)
+      (cond (ltb 0 max_total_ram) (min explicit_default max_total_ram) explicit_default)
+      (cond (ltb 0 max_total_ram) (min DEFAULT_EXEC_RAM_MIB max_total_ram) 0)
+
+abbrev pub within_ram_quota : ℕ → ℕ → ℕ → Bool
+within_ram_quota reserved eff max_total_ram =
+    eqb max_total_ram 0 || (leb (reserved + eff) MAX_MIB && leb (reserved + eff) max_total_ram)
+
+abbrev pub within_check_quotas : ℕ → ℕ → ℕ → HostLimits → Bool
+within_check_quotas checks reserved eff limits =
+    (eqb limits.max_concurrent_checks 0 || ltb checks limits.max_concurrent_checks)
+    && within_ram_quota reserved eff limits.max_total_ram_mib
+
+abbrev pub normalize_claim : OpKind → ℤ → ℕ → Result ℕ ClaimError
+normalize_claim op claim max_total_ram =
+    elim claim [
+      | pos n ↦
+          elim op [
+            | OpSession ↦ cond (eqb n 0) (Ok 0) (Err InvalidInput)
+            | OpJobSession ↦ cond (eqb n 0) (Ok 0) (Err InvalidInput)
+            | OpUpgradeExclusive ↦ cond (eqb n 0) (Ok 0) (Err InvalidInput)
+            | OpExclusive ↦ cond (eqb n 0) (Ok 0) (Err InvalidInput)
+            | OpConcurrencySlot ↦ cond (eqb n 0) (Ok 0) (Err InvalidInput)
+            | OpExecSlot ↦ cond (eqb n 0) (Ok 0) (Err InvalidInput)
+            | OpCheckStandalone ↦
+                cond (ltb 0 max_total_ram && ltb max_total_ram n)
+                  (Err TotalRamExceeded)
+                  (Ok (cond (eqb n 0 && ltb 0 max_total_ram) max_total_ram n))
+            | OpCheckInSession ↦
+                cond (ltb 0 max_total_ram && ltb max_total_ram n)
+                  (Err TotalRamExceeded)
+                  (Ok (cond (eqb n 0 && ltb 0 max_total_ram) max_total_ram n))
+            | OpExec ↦
+                cond (eqb n 0)
+                  (Err InvalidInput)
+                  (cond (ltb 0 max_total_ram && ltb max_total_ram n) (Err TotalRamExceeded) (Ok n))
+            | OpJobExec ↦
+                cond (eqb n 0)
+                  (Err InvalidInput)
+                  (cond (ltb 0 max_total_ram && ltb max_total_ram n) (Err TotalRamExceeded) (Ok n))
+          ]
+      | _ ↦ Err InvalidInput
+    ]
+
+abbrev pub can_grant : OpKind → ScanCounts → HostLimits → ℕ → QueueHeads → Bool
+can_grant OpSession counts _ _ _ =
+    eqb counts.execs 0 && eqb counts.exec_waits 0
+can_grant OpJobSession counts _ _ _ =
+    eqb counts.execs 0
+can_grant OpUpgradeExclusive counts _ _ _ =
+    eqb counts.sessions 1
+    && eqb counts.checks 0
+    && eqb counts.shared_execs 0
+    && eqb counts.execs 0
+    && eqb counts.exec_waits 0
+can_grant OpCheckStandalone counts limits eff heads =
+    eqb counts.execs 0
+    && eqb counts.exec_waits 0
+    && heads.combined
+    && within_check_quotas counts.checks counts.reserved_mib eff limits
+can_grant OpCheckInSession counts limits eff heads =
+    eqb counts.execs 0
+    && cond (eqb counts.exec_waits 0) heads.combined heads.slot_only
+    && within_check_quotas counts.checks counts.reserved_mib eff limits
+can_grant OpConcurrencySlot counts limits _ heads =
+    eqb counts.execs 0
+    && cond (eqb counts.exec_waits 0) heads.combined heads.slot_only
+    && (eqb limits.max_concurrent_checks 0 || ltb counts.checks limits.max_concurrent_checks)
+can_grant OpExec counts limits eff heads =
+    eqb counts.execs 0
+    && eqb counts.exec_waits 0
+    && heads.combined
+    && within_ram_quota counts.reserved_mib eff limits.max_total_ram_mib
+can_grant OpJobExec counts limits eff heads =
+    eqb counts.execs 0
+    && cond (eqb counts.exec_waits 0) heads.combined heads.slot_only
+    && within_ram_quota counts.reserved_mib eff limits.max_total_ram_mib
+can_grant OpExecSlot counts _ _ _ =
+    eqb counts.execs 0 && eqb counts.exec_waits 0
+can_grant OpExclusive counts _ _ heads =
+    eqb counts.sessions 0
+    && eqb counts.checks 0
+    && eqb counts.shared_execs 0
+    && eqb counts.execs 0
+    && heads.exec_only
+
+abbrev pub wait_kind : OpKind → TicketKind
+wait_kind OpSession = Ignored
+wait_kind OpJobSession = Ignored
+wait_kind OpUpgradeExclusive = Ignored
+wait_kind OpCheckStandalone = Wait
+wait_kind OpCheckInSession = SlotWait
+wait_kind OpConcurrencySlot = SlotWait
+wait_kind OpExec = Wait
+wait_kind OpJobExec = Wait
+wait_kind OpExecSlot = Ignored
+wait_kind OpExclusive = ExecWait
+
+abbrev pub grant_kind : OpKind → TicketKind
+grant_kind OpSession = Session
+grant_kind OpJobSession = Session
+grant_kind OpUpgradeExclusive = Exec
+grant_kind OpCheckStandalone = Check
+grant_kind OpCheckInSession = Check
+grant_kind OpConcurrencySlot = Check
+grant_kind OpExec = ExecRam
+grant_kind OpJobExec = ExecRam
+grant_kind OpExecSlot = ExecRam
+grant_kind OpExclusive = Exec
