@@ -1461,6 +1461,9 @@ func TestEnforceBudgetPrepareModuleEvictionRetriesWALAfterUpgrade(t *testing.T) 
 }
 
 func TestEnforceBudgetInodeTrackerHardlinksAndMultiRound(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX hardlinks require Unix")
+	}
 	ctx := context.Background()
 	clk := newFakeClock(1_700_000_000)
 	s, err := Open(t.TempDir(), WithNow(clk.Now), WithOrphanTempGrace(0))

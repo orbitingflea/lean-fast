@@ -564,11 +564,9 @@ func TestNestedModuleRelDirOverlapSafety(t *testing.T) {
 	if err := s.RegisterModule(ctx, "eb-child", "eb/child", eb); err != nil {
 		t.Fatal(err)
 	}
-	// Extra unshared older proof pushes one-step budget flush safely while keeping eb-child alive if not hit,
-	// or force eb-parent deletion while checking eb-child stays intact after evictOldestCandidateTx.
-	step, ok, err := s.evictOldestCandidateTx(ctx, clk.Now().Unix())
-	if err != nil || !ok || step.staged {
-		t.Fatalf("expected eb-parent evicted without staging shared eb tree: step=%+v ok=%v err=%v", step, ok, err)
+	batch, err := s.evictCandidatesBatchTx(ctx, clk.Now().Unix(), 1, 0, 1, 0, 0, false)
+	if err != nil || batch.evictedCount != 1 || len(batch.staged) != 0 {
+		t.Fatalf("expected eb-parent evicted without staging shared eb tree: batch=%+v err=%v", batch, err)
 	}
 	if _, err := os.Stat(filepath.Join(s.ModulesDir(), "eb", "child", "module.olean")); err != nil {
 		t.Fatalf("evicting parent deleted live nested child directory: %v", err)

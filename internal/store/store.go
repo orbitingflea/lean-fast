@@ -839,18 +839,6 @@ func (s *Store) rlock() error {
 	return nil
 }
 
-func (s *Store) lock() error {
-	if s == nil {
-		return ErrClosed
-	}
-	s.opMu.Lock()
-	if s.closed {
-		s.opMu.Unlock()
-		return ErrClosed
-	}
-	return nil
-}
-
 func (s *Store) rlockWrite() error {
 	if err := s.rlock(); err != nil {
 		return err
@@ -863,8 +851,13 @@ func (s *Store) rlockWrite() error {
 }
 
 func (s *Store) lockWrite() error {
-	if err := s.lock(); err != nil {
-		return err
+	if s == nil {
+		return ErrClosed
+	}
+	s.opMu.Lock()
+	if s.closed {
+		s.opMu.Unlock()
+		return ErrClosed
 	}
 	if s.writeDB == nil {
 		s.opMu.Unlock()
